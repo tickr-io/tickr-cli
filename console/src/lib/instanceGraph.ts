@@ -12,6 +12,14 @@ import { detectChainsCore, type ChainFold, type LayoutGraph } from './hyperGraph
 import { routingVarNames } from './routingVars';
 import { buildProducerGateAdjacency, type SelectionGraph } from './producerGates';
 import { detectRingLanes, sequenceLoopEdges, type RingLane } from './loopLane';
+import {
+  buildRoutingVariableAliases,
+  detectPredicateDecisions,
+  type PredicateBranchEdgeInput,
+  type PredicateConditionInput,
+  type PredicateDecision,
+  type RoutingVariableAlias,
+} from './predicateBranches';
 
 export interface LiveGateBadge {
   kind: GateView['kind'];
@@ -98,6 +106,10 @@ export interface InstanceGraphModel {
   tasks: LiveTaskNodeView[];
   junctions: LiveJunctionView[];
   edges: LiveEdgeView[];
+  /** Stable short aliases used by task chips and the graph-level legend. */
+  routingAliases: RoutingVariableAlias[];
+  /** Display-only rails for simple, mutually exclusive predicate forks. */
+  decisions: PredicateDecision[];
   /** Detected loop rings oriented as lanes (entry first, deterministic) — the
    * renderer collapses each multi-member lane into one dagre placeholder and
    * expands it as a single horizontal row, identical to the static tab. */
@@ -122,6 +134,17 @@ export function gateLabel(g: GateView): string {
 
 function liveGates(gates: GateView[]): LiveGateBadge[] {
   return gates.map((g) => ({ kind: g.kind, state: g.state, label: gateLabel(g) }));
+}
+
+function predicateCondition(gate: GateView): PredicateConditionInput | null {
+  if (gate.kind !== 'predicate' || !gate.routing_var || !gate.op) return null;
+  return {
+    routingVar: gate.routing_var,
+    op: gate.op,
+    value: gate.value,
+    expression: gate.predicate ?? undefined,
+    state: gate.state,
+  };
 }
 
 /**
@@ -197,6 +220,21 @@ export function buildInstanceGraphModel(
       ground: node?.ground,
     };
   });
+  const routingAliases = buildRoutingVariableAliases(
+    tasks.flatMap((task) => task.routingVars),
+    snapshot.routing_variables,
+  );
+  const producerRoutingVars = new Map(
+    tasks.map((task) => [task.id, new Set(task.routingVars)]),
+  );
+  const branchEdges: PredicateBranchEdgeInput[] = graph.edges.map((edge) => ({
+    id: edge.id,
+    sources: edge.sources.filter((source) => taskIds.has(source)),
+    targets: edge.targets.filter((target) => taskIds.has(target)),
+    isLoop: edge.kind === 'loop',
+    gates: edge.gates.map(predicateCondition),
+  }));
+  const decisions = detectPredicateDecisions(branchEdges, producerRoutingVars, routingAliases);
 
   const layoutNodes = new Set<string>(taskIds);
   const layoutEdges: { from: string; to: string }[] = [];
@@ -324,6 +362,8 @@ export function buildInstanceGraphModel(
     tasks,
     junctions,
     edges,
+    routingAliases,
+    decisions,
     selection,
     ringLanes,
     chains,

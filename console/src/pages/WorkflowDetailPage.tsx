@@ -213,8 +213,8 @@ export function WorkflowDetailPage() {
           bound to the workflow-aggregate latest-run state, the namespace.slug
           identity, and a copyable UUID. */}
       <div className="space-y-1">
-        <div className="flex items-center gap-3">
-          <h1 className="text-2xl font-semibold tracking-tight">{name ?? 'Workflow'}</h1>
+        <div className="flex min-w-0 flex-wrap items-center gap-3">
+          <h1 className="min-w-0 break-words text-2xl font-semibold tracking-tight">{name ?? 'Workflow'}</h1>
           {data?.latest_run_state && <StateBadge state={data.latest_run_state} />}
         </div>
         {data && (
@@ -223,8 +223,8 @@ export function WorkflowDetailPage() {
           </p>
         )}
         {workflowId && (
-          <span className="inline-flex items-center gap-1.5">
-            <span className="mono text-xs text-muted-foreground">{workflowId}</span>
+          <span className="inline-flex max-w-full items-start gap-1.5">
+            <span className="mono break-all text-xs text-muted-foreground">{workflowId}</span>
             <CopyButton value={workflowId} label="Copy workflow id" />
           </span>
         )}

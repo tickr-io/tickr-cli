@@ -16,6 +16,14 @@
 import { routingVarNames } from './routingVars';
 import { buildProducerGateAdjacency, type SelectionGraph } from './producerGates';
 import { detectRingLanes, sequenceLoopEdges, type RingLane } from './loopLane';
+import {
+  buildRoutingVariableAliases,
+  detectPredicateDecisions,
+  type PredicateBranchEdgeInput,
+  type PredicateConditionInput,
+  type PredicateDecision,
+  type RoutingVariableAlias,
+} from './predicateBranches';
 
 export type { SelectionGraph } from './producerGates';
 
@@ -68,6 +76,10 @@ export interface HyperGraphLayoutModel {
   layout: LayoutGraph;
   render: RenderGraph;
   selection: SelectionGraph;
+  /** Stable short aliases used by task chips and the graph-level legend. */
+  routingAliases: RoutingVariableAlias[];
+  /** Display-only rails for simple, mutually exclusive predicate forks. */
+  decisions: PredicateDecision[];
   /** Detected loop rings, oriented as lanes (entry first, deterministic). The
    * renderer collapses each multi-member lane into one dagre placeholder and
    * expands it as a single horizontal row. */
@@ -82,16 +94,22 @@ interface RawEdge {
   sources?: string[];
   targets?: string[];
   gates?: unknown[];
-  /** Author-declared edge role: `Control` | `Data` | `Loop` (PascalCase on the
-   *  definition wire). Chain detection reads it to never fold across a loop
-   *  back-edge; the rest of the model ignores it. */
+  /** Author-declared edge role: `Control` | `Data` | `Loop` after the API
+   * boundary's `normalizeWorkflowDefinition` conversion. */
   kind?: string;
 }
 
-/** Classify a substrate gate (a serde-tagged enum object) into a render kind.
- *  The variant names are the wire's `Gate` enum (`server/src/task_graph/edge.rs`):
- *  `SignalReceived` / `PredicateHolds` / `TimerElapsed`, plus `Satisfied` (a
- *  signal gate already satisfied — still signal-kinded). */
+function gatePayload(gate: unknown, variant: string): Record<string, unknown> | undefined {
+  if (!gate || typeof gate !== 'object' || Array.isArray(gate)) return undefined;
+  // Workflow definitions are normalized once in `useWorkflowDetail`; this
+  // assertion names that boundary invariant instead of recreating wire parsing.
+  const normalizedGate = gate as Record<string, unknown>;
+  const payload = normalizedGate[variant];
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return undefined;
+  return payload as Record<string, unknown>;
+}
+
+/** Classify a normalized substrate gate by its `Gate` enum variant. */
 function gateBadge(gates: unknown[] | undefined): GateBadge | undefined {
   if (!gates || gates.length === 0) return undefined;
   if (gates.length > 1) {
@@ -99,31 +117,37 @@ function gateBadge(gates: unknown[] | undefined): GateBadge | undefined {
     // constructor emits more than one today. Surface the case if it ever lands.
     console.warn(`edge has ${gates.length} gates; rendering the first (multi-gate UX deferred)`);
   }
-  const g = gates[0];
+  const gate = gates[0];
   let kind: GateKind = 'unknown';
-  if (g && typeof g === 'object') {
-    const key = Object.keys(g as Record<string, unknown>)[0];
+  if (gate && typeof gate === 'object' && !Array.isArray(gate)) {
+    const normalizedGate = gate as Record<string, unknown>;
+    const key = Object.keys(normalizedGate)[0];
     if (key === 'SignalReceived' || key === 'Satisfied') kind = 'signal';
     else if (key === 'TimerElapsed') kind = 'timer';
     else if (key === 'PredicateHolds') kind = 'predicate';
   }
-  return { kind, raw: g };
+  return { kind, raw: gate };
 }
 
-/** Extract the routing-var a predicate gate reads — the wire's
- *  `PredicateHolds.routing_var` (a single string; the single-producer rule
- *  means one var per predicate gate). */
+/** Extract the routing variable read by a normalized predicate gate. */
 function gateReads(gates: unknown[] | undefined): string[] {
   if (!gates) return [];
   const out: string[] = [];
-  for (const g of gates) {
-    const pred = (g as Record<string, unknown> | null)?.['PredicateHolds'] as
-      | Record<string, unknown>
-      | undefined;
-    const rv = pred?.['routing_var'];
-    if (typeof rv === 'string') out.push(rv);
+  for (const gate of gates) {
+    const routingVar = gatePayload(gate, 'PredicateHolds')?.routing_var;
+    if (typeof routingVar === 'string') out.push(routingVar);
   }
   return out;
+}
+
+function predicateCondition(gate: unknown): PredicateConditionInput | null {
+  const predicate = gatePayload(gate, 'PredicateHolds');
+  if (!predicate) return null;
+  const routingVar = predicate.routing_var;
+  const rawOp = predicate.op;
+  if (typeof routingVar !== 'string') return null;
+  const op = rawOp === 0 ? 'Eq' : typeof rawOp === 'string' ? rawOp : `ProtoOp:${String(rawOp)}`;
+  return { routingVar, op, value: predicate.value };
 }
 
 export function buildHyperGraphModel(
@@ -140,6 +164,20 @@ export function buildHyperGraphModel(
     nix: (t.nix_expression_path as string) ?? '',
     routingVars: routingVarNames(t.routing_vars),
   }));
+  const routingAliases = buildRoutingVariableAliases(tasks.flatMap((task) => task.routingVars));
+  const producerRoutingVars = new Map(
+    tasks.map((task) => [task.id, new Set(task.routingVars)]),
+  );
+  const branchEdges: PredicateBranchEdgeInput[] = Object.entries(edgesRaw).map(
+    ([edgeId, edge]) => ({
+      id: edgeId,
+      sources: (edge.sources ?? []).filter((source) => taskIds.has(source)),
+      targets: (edge.targets ?? []).filter((target) => taskIds.has(target)),
+      isLoop: (edge.kind ?? '').toLowerCase() === 'loop',
+      gates: (edge.gates ?? []).map(predicateCondition),
+    }),
+  );
+  const decisions = detectPredicateDecisions(branchEdges, producerRoutingVars, routingAliases);
 
   const layoutNodes = new Set<string>(taskIds);
   const layoutEdges: { from: string; to: string }[] = [];
@@ -154,9 +192,9 @@ export function buildHyperGraphModel(
   // sentinel filtering) because the entry edge usually comes FROM the start
   // sentinel and would otherwise be invisible here.
   const entryHints = new Set<string>();
-  for (const e of Object.values(edgesRaw)) {
-    if ((e.kind ?? '').toLowerCase() === 'loop') continue;
-    for (const t of e.targets ?? []) if (taskIds.has(t)) entryHints.add(t);
+  for (const edge of Object.values(edgesRaw)) {
+    if ((edge.kind ?? '').toLowerCase() === 'loop') continue;
+    for (const target of edge.targets ?? []) if (taskIds.has(target)) entryHints.add(target);
   }
 
   for (const [edgeId, e] of Object.entries(edgesRaw)) {
@@ -221,10 +259,8 @@ export function buildHyperGraphModel(
   }
 
   // selection-graph: routing-var producer (task) ↔ predicate gate edge reading
-  // it. Derived through the shared adjacency helper — the same liveness-
-  // invariant projection the live instance graph reads — so the two surfaces
-  // can't drift on which gate a producer arms. This surface extracts the
-  // per-edge `reads` from the raw blob's `Predicate.reads` shape.
+  // it. `useWorkflowDetail` has already normalized the canonical protobuf JSON
+  // into the named-variant shape consumed by `gateReads`.
   const selection: SelectionGraph = buildProducerGateAdjacency(
     tasks,
     Object.entries(edgesRaw).map(([edgeId, e]) => ({ id: edgeId, reads: gateReads(e.gates) })),
@@ -234,6 +270,8 @@ export function buildHyperGraphModel(
     layout: { nodes: [...layoutNodes], edges: layoutEdges },
     render: { tasks, junctions, edges: renderEdges },
     selection,
+    routingAliases,
+    decisions,
     ringLanes,
     chains: detectChains(definition),
   };
@@ -266,13 +304,12 @@ export type SerpKind = 'h-lr' | 'h-rl' | 'turn-r' | 'turn-l';
 /**
  * Detect maximal linear chains over the RAW definition blob (chain detection
  * needs `edge.kind` and true source/target arity, both dropped by
- * `buildHyperGraphModel`'s layout projection). A chain interior node has exactly
- * one simple (1→1, non-loop) in-edge and one simple out-edge and touches no
- * hyperedge or loop edge; a chain's endpoints may attach to anything (that is how
- * the spine joins a fan or a loop). A mid-chain gate does NOT break the chain (a
- * gate is an edge property, not a structural fan). Only runs of `minLen`+ fold.
- * Loop-ring members never fold: every `mkLoop` ring step is tagged `kind:Loop`,
- * so each member touches a loop edge and is excluded here.
+ * `buildHyperGraphModel`'s layout projection). Branch points, join points, and
+ * hyperedge/loop boundaries remain explicit layout nodes; the maximal linear
+ * regions between them fold independently. A mid-chain gate does NOT break the
+ * chain (a gate is an edge property, not a structural fan). Only runs of
+ * `minLen`+ fold. Loop-ring members never fold: every `mkLoop` ring step is
+ * tagged `kind:Loop`, so each member touches a loop edge and is excluded here.
  */
 export function detectChains(
   definition: Record<string, unknown> | undefined,
@@ -282,10 +319,10 @@ export function detectChains(
   const tg = (definition?.task_graph as Record<string, unknown>) ?? {};
   const edgesRaw = (tg.edges as Record<string, RawEdge>) ?? {};
   const taskIds = new Set(Object.keys(tasksRaw));
-  const edges: NormChainEdge[] = Object.values(edgesRaw).map((e) => ({
-    sources: e.sources ?? [],
-    targets: e.targets ?? [],
-    isLoop: (e.kind ?? '').toLowerCase() === 'loop',
+  const edges: NormChainEdge[] = Object.values(edgesRaw).map((edge) => ({
+    sources: edge.sources ?? [],
+    targets: edge.targets ?? [],
+    isLoop: (edge.kind ?? '').toLowerCase() === 'loop',
   }));
   return detectChainsCore(edges, taskIds, Object.keys(tasksRaw), minLen);
 }
@@ -301,9 +338,10 @@ export interface NormChainEdge {
 }
 
 /**
- * Chain detection over already-normalized edges. `taskIds` bounds the endpoints
- * (sentinels are excluded); `taskOrder` is the deterministic head-iteration
- * order so the fold is stable regardless of map/array ordering.
+ * Chain detection over already-normalized edges. It first identifies explicit
+ * structural boundaries (forks, joins, hyperedges, loops), then walks maximal
+ * linear regions between them. `taskIds` bounds the endpoints (sentinels are
+ * excluded); `taskOrder` makes head iteration deterministic.
  */
 export function detectChainsCore(
   edges: NormChainEdge[],
@@ -335,28 +373,27 @@ export function detectChainsCore(
 
   const outDeg = (id: string) => (simpleOut.get(id) ?? []).length;
   const inDeg = (id: string) => (simpleIn.get(id) ?? []).length;
-  // An interior node is a pure 1→1 pass-through untouched by any fan/loop.
-  const interiorEligible = (id: string) =>
-    inDeg(id) === 1 && outDeg(id) === 1 && !touchesHyperOrLoop.has(id);
+  const isBoundary = (id: string) =>
+    inDeg(id) > 1 || outDeg(id) > 1 || touchesHyperOrLoop.has(id);
+  const isFoldMember = (id: string) => !isBoundary(id);
 
   const visited = new Set<string>();
   const chains: ChainFold[] = [];
-  // Deterministic head order so the fold is stable regardless of map iteration.
-  for (const s of taskOrder) {
-    if (visited.has(s)) continue;
-    // A head has one simple out but cannot itself be a chain interior (in-deg ≠ 1,
-    // or it is a fan/loop endpoint) — i.e. the linear run starts here.
-    if (outDeg(s) !== 1 || interiorEligible(s)) continue;
-    const chain = [s];
-    visited.add(s);
-    let cur = s;
-    while (outDeg(cur) === 1) {
-      const nxt = simpleOut.get(cur)![0];
-      if (visited.has(nxt)) break; // cycle / consumed
-      chain.push(nxt);
-      visited.add(nxt);
-      if (interiorEligible(nxt)) cur = nxt;
-      else break; // nxt is the tail (fan/loop endpoint or branches)
+  // A maximal region begins where there is no eligible predecessor: at the
+  // graph's head or immediately after an explicit fork/join/loop boundary.
+  for (const start of taskOrder) {
+    if (visited.has(start) || !isFoldMember(start)) continue;
+    const predecessors = simpleIn.get(start) ?? [];
+    if (predecessors.length === 1 && isFoldMember(predecessors[0])) continue;
+
+    const chain: string[] = [];
+    let current = start;
+    while (!visited.has(current) && isFoldMember(current)) {
+      chain.push(current);
+      visited.add(current);
+      const successors = simpleOut.get(current) ?? [];
+      if (successors.length !== 1 || !isFoldMember(successors[0])) break;
+      current = successors[0];
     }
     if (chain.length >= minLen) chains.push({ members: chain });
   }

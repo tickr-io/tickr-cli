@@ -80,8 +80,10 @@ export function Layout() {
     <div className="flex h-screen w-screen overflow-hidden bg-background text-foreground">
       <aside
         className={cn(
-          'flex h-full flex-col border-r border-border bg-card transition-[width] duration-200',
-          collapsed ? 'w-[var(--sidebar-width-collapsed)]' : 'w-[var(--sidebar-width)]',
+          'flex h-full w-[var(--sidebar-width-collapsed)] flex-col border-r border-border bg-card transition-[width] duration-200',
+          collapsed
+            ? 'md:w-[var(--sidebar-width-collapsed)]'
+            : 'md:w-[var(--sidebar-width)]',
         )}
       >
         <Link
@@ -91,7 +93,7 @@ export function Layout() {
         >
           <Logo size={28} />
           {!collapsed && (
-            <span className="text-xl font-semibold tracking-tight">Tickr</span>
+            <span className="hidden text-xl font-semibold tracking-tight md:inline">Tickr</span>
           )}
         </Link>
         <Separator />
@@ -99,7 +101,7 @@ export function Layout() {
           {navGroups.map((group) => (
             <div key={group.label} className="mb-4">
               {!collapsed && (
-                <div className="px-4 pb-1 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                <div className="hidden px-4 pb-1 text-[11px] font-medium uppercase tracking-wider text-muted-foreground md:block">
                   {group.label}
                 </div>
               )}
@@ -110,7 +112,7 @@ export function Layout() {
                     <>
                       <Icon size={18} className="shrink-0" />
                       {!collapsed && (
-                        <span className="flex-1 truncate text-left text-sm">{item.label}</span>
+                        <span className="hidden flex-1 truncate text-left text-sm md:block">{item.label}</span>
                       )}
                     </>
                   );
@@ -150,23 +152,24 @@ export function Layout() {
           ))}
         </div>
         <Separator />
-        <div className="flex items-center justify-between p-2">
+        <div className="flex items-center justify-center p-2 md:justify-between">
           <Button
             variant="ghost"
             size="icon"
+            className="hidden md:inline-flex"
             onClick={() => setCollapsed((v) => !v)}
             aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
           >
             {collapsed ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}
           </Button>
-          {!collapsed && <ThemeToggle />}
+          {!collapsed && <div className="hidden md:block"><ThemeToggle /></div>}
         </div>
       </aside>
 
       <main className="flex h-full flex-1 flex-col overflow-hidden">
         <header className="flex h-16 items-center justify-between border-b border-border bg-background/60 px-6 backdrop-blur">
           <Breadcrumb />
-          {collapsed && <ThemeToggle />}
+          <div className={collapsed ? undefined : 'md:hidden'}><ThemeToggle /></div>
         </header>
         <div className="flex-1 overflow-y-auto p-6">
           <Outlet />

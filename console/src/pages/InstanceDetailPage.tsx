@@ -465,8 +465,8 @@ export function InstanceDetailPage() {
   return (
     <div className="space-y-6">
       <div className="space-y-1">
-        <div className="flex items-center gap-3">
-          <h1 className="text-2xl font-semibold tracking-tight">{inst.data?.name ?? '—'}</h1>
+        <div className="flex min-w-0 flex-wrap items-center gap-3">
+          <h1 className="min-w-0 break-words text-2xl font-semibold tracking-tight">{inst.data?.name ?? '—'}</h1>
           {inst.data && <StateBadge state={inst.data.state} />}
           {cancellable && (
             <Button
@@ -481,8 +481,8 @@ export function InstanceDetailPage() {
           )}
         </div>
         {instanceId && (
-          <span className="inline-flex items-center gap-1.5">
-            <span className="font-mono text-xs text-muted-foreground">{instanceId}</span>
+          <span className="inline-flex max-w-full flex-wrap items-center gap-1.5">
+            <span className="break-all font-mono text-xs text-muted-foreground">{instanceId}</span>
             <CopyButton value={instanceId} label="Copy instance id" />
             {handle && (
               <span className="text-xs text-muted-foreground tabular-nums">· {handle}</span>

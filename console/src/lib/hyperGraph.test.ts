@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import { normalizeWorkflowDefinition } from '../api/workflowDefinition';
 import {
   buildHyperGraphModel,
   detectChains,
@@ -93,6 +94,63 @@ describe('buildHyperGraphModel', () => {
     expect(m.selection.gateToTask['e4']).toBe('A');
   });
 
+  it('renders a predicate decision after canonical protobuf JSON normalization', () => {
+    const normalized = normalizeWorkflowDefinition({
+      tasks: [
+        { id: 'route', name: 'route', routing_vars: [{ name: 'region', var_type: 0 }] },
+        { id: 'east', name: 'deploy-east', routing_vars: [] },
+        { id: 'west', name: 'deploy-west', routing_vars: [] },
+      ],
+      task_graph: {
+        edges: [
+          {
+            id: 'east-arm',
+            kind: 0,
+            sources: ['route'],
+            targets: ['east'],
+            gates: [{
+              kind: {
+                PredicateHolds: {
+                  routing_var: 'region',
+                  op: 0,
+                  value: { String: 'east' },
+                },
+              },
+            }],
+          },
+          {
+            id: 'west-arm',
+            kind: 0,
+            sources: ['route'],
+            targets: ['west'],
+            gates: [{
+              kind: {
+                PredicateHolds: {
+                  routing_var: 'region',
+                  op: 0,
+                  value: { String: 'west' },
+                },
+              },
+            }],
+          },
+        ],
+      },
+    });
+
+    const canonicalModel = buildHyperGraphModel(normalized);
+    expect(canonicalModel.decisions).toEqual([
+      expect.objectContaining({
+        source: 'route',
+        routingVar: 'region',
+        alias: 'R1',
+        arms: [
+          expect.objectContaining({ edgeId: 'east-arm', label: 'east' }),
+          expect.objectContaining({ edgeId: 'west-arm', label: 'west' }),
+        ],
+      }),
+    ]);
+  });
+
   it('handles an empty / missing definition without throwing', () => {
     const empty = buildHyperGraphModel(undefined);
     expect(empty.layout.nodes).toEqual([]);
@@ -130,19 +188,26 @@ describe('detectChains', () => {
     expect(detectChains(short)).toEqual([]); // 4 < 5
   });
 
-  it('stops the chain at a node that feeds a fan (hyperedge endpoint)', () => {
-    // E and G fan into H; the spine ends at E (its tail), the fan stays out.
+  it('keeps a hyperedge endpoint explicit while folding the linear region before it', () => {
+    // E and G fan into H; E stays outside the fold while the five-node region
+    // leading to it folds independently.
     const def = chainDef(
-      { ...spine, fan: { sources: ['E', 'G'], targets: ['H'] } },
-      ['A', 'B', 'C', 'D', 'E', 'G', 'H'],
+      {
+        ab: { sources: ['A'], targets: ['B'] },
+        bc: { sources: ['B'], targets: ['C'] },
+        cd: { sources: ['C'], targets: ['D'] },
+        dx: { sources: ['D'], targets: ['X'] },
+        xe: { sources: ['X'], targets: ['E'] },
+        fan: { sources: ['E', 'G'], targets: ['H'] },
+      },
+      ['A', 'B', 'C', 'D', 'X', 'E', 'G', 'H'],
     );
-    expect(detectChains(def)).toEqual([{ members: ['A', 'B', 'C', 'D', 'E'] }]);
+    expect(detectChains(def)).toEqual([{ members: ['A', 'B', 'C', 'D', 'X'] }]);
   });
 
-  it('never folds across a loop back-edge', () => {
-    // E→A closes a ring as kind:Loop; the linear spine still folds unchanged.
+  it('keeps loop boundaries explicit rather than folding across the back-edge', () => {
     const def = chainDef({ ...spine, back: { sources: ['E'], targets: ['A'], kind: 'Loop' } });
-    expect(detectChains(def)).toEqual([{ members: ['A', 'B', 'C', 'D', 'E'] }]);
+    expect(detectChains(def)).toEqual([]);
   });
 
   it('never folds a mkLoop ring — every member touches a loop edge', () => {
@@ -186,6 +251,32 @@ describe('detectChains', () => {
       ['A', 'B', 'C', 'D', 'E', 'F'],
     );
     expect(detectChains(def)).toEqual([]);
+  });
+
+  it('folds long branch arms independently while keeping the fork and join explicit', () => {
+    const arm = (prefix: string) =>
+      Object.fromEntries(
+        Array.from({ length: 4 }, (_, index) => [
+          `${prefix}${index + 1}-${prefix}${index + 2}`,
+          { sources: [`${prefix}${index + 1}`], targets: [`${prefix}${index + 2}`] },
+        ]),
+      );
+    const def = chainDef(
+      {
+        'route-a1': { sources: ['route'], targets: ['a1'] },
+        ...arm('a'),
+        'a5-join': { sources: ['a5'], targets: ['join'] },
+        'route-b1': { sources: ['route'], targets: ['b1'] },
+        ...arm('b'),
+        'b5-join': { sources: ['b5'], targets: ['join'] },
+      },
+      ['route', 'a1', 'a2', 'a3', 'a4', 'a5', 'b1', 'b2', 'b3', 'b4', 'b5', 'join'],
+    );
+
+    expect(detectChains(def)).toEqual([
+      { members: ['a1', 'a2', 'a3', 'a4', 'a5'] },
+      { members: ['b1', 'b2', 'b3', 'b4', 'b5'] },
+    ]);
   });
 });
 

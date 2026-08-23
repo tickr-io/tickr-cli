@@ -16,6 +16,7 @@ import {
   type VersionEntry,
 } from '@/lib/patchHistory';
 import { bezier, computeGraphLayout, gateChipBox, loopArc, type RingLayout } from '@/lib/graphLayout';
+import { formatRoutingValue } from '@/lib/predicateBranches';
 import {
   GATE_STATE_TOKEN,
   STATE_LABEL,
@@ -273,13 +274,14 @@ export function InstanceGraphTab({
     return () => clearInterval(t);
   }, [anyRunning]);
 
-  const { pos, width, height, internalSeg, arcLanes, rings, edgeRoutes } = useMemo(
+  const { pos, width, height, internalSeg, arcLanes, rings, edgeRoutes, decisionRails } = useMemo(
     () =>
       computeGraphLayout({
         nodes: model.layout.nodes,
         layoutEdges: model.layout.edges,
         renderEdges: model.edges,
         ringLanes: model.ringLanes,
+        decisions: model.decisions,
         chains: model.chains,
         junctionIds: new Set(model.junctions.map((j) => j.id)),
         junctionBox: new Map(
@@ -349,6 +351,16 @@ export function InstanceGraphTab({
   const ringActive = (rg: RingLayout) =>
     (hovered != null && rg.members.includes(hovered)) || rg.edgeIds.some((id) => activeEdges.has(id));
   const ringDim = (rg: RingLayout) => hovered != null && !ringActive(rg);
+  const decisionEdgeIds = new Set(
+    decisionRails.flatMap((rail) => rail.arms.map((arm) => arm.edgeId)),
+  );
+  const decisionArmByEdge = new Map(
+    decisionRails.flatMap((rail) => rail.arms.map((arm) => [arm.edgeId, arm])),
+  );
+  const routingAliasByName = new Map(
+    model.routingAliases.map((entry) => [entry.name, entry.alias]),
+  );
+  const edgeById = new Map(model.edges.map((edge) => [edge.id, edge]));
 
   const bez = (from: string, to: string) => bezier(pos, from, to);
   const arc = (id: string, from: string, to: string) => loopArc(pos, arcLanes, id, from, to);
@@ -357,6 +369,8 @@ export function InstanceGraphTab({
   // and a plain edge falls back to its bezier. The identity-code chip rides this
   // point (nudged clear of any gate chip above it).
   const edgeMid = (e: LiveEdgeView): { x: number; y: number } | undefined => {
+    const decisionArm = decisionArmByEdge.get(e.id);
+    if (decisionArm) return decisionArm.mid;
     const fold = internalSeg.get(e.id);
     if (fold?.mid) return fold.mid;
     if (e.loopArc) return arc(e.id, e.from, e.to)?.mid;
@@ -548,6 +562,60 @@ export function InstanceGraphTab({
                   </g>
                 );
               })}
+              {/* Simple, mutually exclusive predicate forks share one decision
+                  rail. This is display geometry only; each arm retains its real
+                  edge id, state, frontier, and patch-delta semantics. */}
+              {decisionRails.map((rail) => {
+                const active = rail.arms.some((arm) => activeEdges.has(arm.edgeId));
+                const dimmed =
+                  hovered != null &&
+                  !active &&
+                  !activeNodes.has(rail.source) &&
+                  !rail.arms.some((arm) => activeNodes.has(arm.target));
+                const sharedStroke = active
+                  ? 'hsl(var(--primary))'
+                  : 'hsl(var(--muted-foreground) / .55)';
+                return (
+                  <g
+                    key={rail.id}
+                    data-decision-rail={rail.routingVar}
+                    opacity={dimmed ? 0.3 : 1}
+                  >
+                    <path d={rail.sourcePath} fill="none" stroke={sharedStroke} strokeWidth={active ? 2 : 1.5} />
+                    {rail.spinePath && (
+                      <path d={rail.spinePath} fill="none" stroke={sharedStroke} strokeWidth={active ? 2 : 1.5} />
+                    )}
+                    {rail.arms.map((arm) => {
+                      const edge = edgeById.get(arm.edgeId);
+                      const armActive = activeEdges.has(arm.edgeId);
+                      const added = edge ? addedEdge(edge.id) : false;
+                      const stroke = armActive
+                        ? 'hsl(var(--primary))'
+                        : added
+                          ? 'hsl(var(--success))'
+                          : edge?.frontier
+                            ? 'hsl(var(--foreground) / .85)'
+                            : 'hsl(var(--muted-foreground) / .55)';
+                      return (
+                        <path
+                          key={arm.edgeId}
+                          data-edge={arm.edgeId}
+                          data-decision-arm={arm.label}
+                          data-frontier={edge?.frontier ? 'true' : undefined}
+                          data-active={armActive ? 'true' : undefined}
+                          data-added={added ? 'true' : undefined}
+                          className={cx(added && 'hg-edge-added')}
+                          d={arm.path}
+                          fill="none"
+                          stroke={stroke}
+                          strokeWidth={armActive || added || edge?.frontier ? 2 : 1.5}
+                          markerEnd={`url(#${armActive ? 'ihg-ah-a' : 'ihg-ah'})`}
+                        />
+                      );
+                    })}
+                  </g>
+                );
+              })}
               {/* plain dependency edges and serpentine connectors. A ring step
                   carries an empty internal path (the circle draws it) and is
                   skipped; a serpentine connector carries a real folded path.
@@ -555,6 +623,7 @@ export function InstanceGraphTab({
                   are statically brightened — no animation; honest under the 5s
                   poll. */}
               {model.edges.map((e) => {
+                if (decisionEdgeIds.has(e.id)) return null;
                 if (e.loopArc) return null;
                 const fold = internalSeg.get(e.id);
                 const seg = fold ?? edgeRoutes.get(e.id) ?? bez(e.from, e.to);
@@ -620,6 +689,7 @@ export function InstanceGraphTab({
                 drops it: the ring turning already says "continue". The one
                 explicit loop gate (`== done`) rides the exit junction below. */}
             {model.edges.map((e) => {
+              if (decisionEdgeIds.has(e.id)) return null;
               if (e.gates.length === 0 || e.isLoop) return null;
               const anchorMid = internalSeg.get(e.id)?.mid;
               const seg = anchorMid
@@ -643,6 +713,47 @@ export function InstanceGraphTab({
                 </div>
               );
             })}
+
+            {decisionRails.map((rail) => (
+              <div key={`${rail.id}-labels`}>
+                <span
+                  className="hg-node hg-decision"
+                  data-decision={rail.routingVar}
+                  role="group"
+                  aria-label={`Decision ${rail.alias}, routing variable ${rail.routingVar}`}
+                  title={`${rail.alias} — ${rail.routingVar}`}
+                  style={{ left: rail.marker.x, top: rail.marker.y }}
+                >
+                  <Diamond size={12} aria-hidden />
+                  {rail.alias}
+                </span>
+                {rail.arms.map((arm) => {
+                  const state = arm.state ? resolvedGateState(arm.state) : null;
+                  const token = state ? TOKEN_VAR[GATE_STATE_TOKEN[state]] : 'var(--primary)';
+                  return (
+                    <span
+                      key={`${arm.edgeId}-label`}
+                      className={cx(
+                        'hg-node hg-decision-arm',
+                        state === 'dispatched' && 'hg-gate-dispatched',
+                        dimEdge(arm.edgeId) && 'dim',
+                      )}
+                      data-decision-arm-label={arm.label}
+                      data-gate-state={arm.state?.toLowerCase()}
+                      title={`${arm.expression}${arm.state ? ` — ${arm.state}` : ''}`}
+                      aria-label={`${arm.expression}${arm.state ? `, ${arm.state}` : ''}`}
+                      style={{
+                        left: arm.mid.x,
+                        top: arm.mid.y - 15,
+                        '--gate-tok': token,
+                      } as React.CSSProperties}
+                    >
+                      {arm.label}
+                    </span>
+                  );
+                })}
+              </div>
+            ))}
 
             {/* the loop-control node holding each ring's center (DC-0018): it
                 owns the loop's control — names `loop_control` and carries the
@@ -815,12 +926,20 @@ export function InstanceGraphTab({
                       ) : null}
                       {t.routingVars
                         .filter((v) => !(ringMemberIds.has(t.id) && v === LOOP_CONTROL))
-                        .map((v) => (
-                          <span key={v} className="hg-var" title="routing variable">
-                            <Braces size={10} aria-hidden />
-                            {v}
-                          </span>
-                        ))}
+                        .map((v) => {
+                          const alias = routingAliasByName.get(v) ?? v;
+                          return (
+                            <span
+                              key={v}
+                              className="hg-var"
+                              data-routing-alias={alias}
+                              title={`routing variable ${alias} — ${v}`}
+                            >
+                              <Braces size={10} aria-hidden />
+                              {alias}
+                            </span>
+                          );
+                        })}
                     </span>
                   </span>
                 </button>
@@ -886,6 +1005,21 @@ export function InstanceGraphTab({
               })}
           </div>
         </div>
+        {model.routingAliases.length > 0 && (
+          <div className="hg-routing-legend" aria-label="Routing variable aliases">
+            {model.routingAliases.map((entry) => (
+              <span key={entry.name} className="hg-routing-entry">
+                <span className="hg-routing-alias">{entry.alias}</span>
+                <span>{entry.name}</span>
+                {entry.currentValue !== undefined && (
+                  <span className="hg-routing-value">
+                    = {formatRoutingValue(entry.currentValue)}
+                  </span>
+                )}
+              </span>
+            ))}
+          </div>
+        )}
           </>
         )}
       </CardContent>

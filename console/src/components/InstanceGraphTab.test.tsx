@@ -45,17 +45,17 @@ function mkTi(id: string, taskId: string, state: string, cancelReason?: string) 
   };
 }
 
-function mkPredicateGate(routingVar: string) {
+function mkPredicateGate(routingVar: string, value: unknown = 1, state = 'Idle') {
   return {
     kind: 'predicate',
-    state: 'Idle',
+    state,
     signal_id: null,
     signal_name: null,
-    predicate: `${routingVar} == 1`,
+    predicate: `${routingVar} == ${JSON.stringify(value)}`,
     captures: [],
     routing_var: routingVar,
     op: '==',
-    value: { kind: 'int', value: 1 },
+    value: { kind: typeof value, value },
     timeout_secs: null,
     duration_secs: null,
     transitions: [],
@@ -360,6 +360,46 @@ describe('InstanceGraphTab', () => {
     expect(gateWrap().getAttribute('data-active')).toBeNull();
   });
 
+
+  it('renders a live exclusive predicate fork as one decision rail without losing gate state', () => {
+    const targets = ['west', 'east', 'central'];
+    const snapshot = {
+      id: 'wi',
+      workflow_id: 'wf',
+      name: 'regional deploy',
+      graph: {
+        start: 'n-start',
+        end: 'n-end',
+        nodes: ['route', ...targets].map((id) => ({
+          id,
+          kind: 'task',
+          ground: 'pending',
+          grounded_at: null,
+        })),
+        edges: targets.map((target) => ({
+          id: `to-${target}`,
+          sources: ['route'],
+          targets: [target],
+          kind: 'data',
+          gates: [mkPredicateGate('region', target, target === 'east' ? 'Dispatched' : 'Idle')],
+        })),
+      },
+      tasks: [
+        { ...mkDef('route', 'route'), routing_vars: [{ name: 'region', var_type: 'string' }] },
+        ...targets.map((target) => mkDef(target, target)),
+      ],
+      task_instances: [],
+      routing_variables: { region: { kind: 'string', value: 'east' } },
+    } as unknown as InstanceSnapshot;
+
+    const { container, getByLabelText } = renderTab(snapshot);
+    expect(container.querySelectorAll('[data-decision-rail="region"]')).toHaveLength(1);
+    expect(container.querySelectorAll('path[data-decision-arm]')).toHaveLength(3);
+    expect(container.querySelectorAll('[data-gate-edge]')).toHaveLength(0);
+    expect(container.querySelector('[data-routing-alias="R1"]')).toHaveTextContent('R1');
+    expect(container.querySelector('[data-gate-state="dispatched"]')).toHaveClass('hg-gate-dispatched');
+    expect(getByLabelText('Routing variable aliases')).toHaveTextContent('R1region= "east"');
+  });
   it('opens the task instance detail page when a minted node is clicked', () => {
     const { container, getByTestId } = render(
       <MemoryRouter initialEntries={['/start']}>

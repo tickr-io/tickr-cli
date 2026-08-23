@@ -237,6 +237,15 @@
 .hg-leg-loop { width: 18px; height: 0; border-top: 2px dashed hsl(var(--warning) / .8); }
 .hg-leg-signal { width: 12px; height: 12px; border-radius: 9999px; border: 1.5px solid hsl(var(--warning)); }
 .hg-leg-timer, .hg-leg-predicate { width: 12px; height: 12px; border-radius: 9999px; border: 1.5px solid hsl(var(--primary)); }
+/* Predicate decision rail: a display-only compact fork marker plus one short
+   value label per arm. The real edge ids remain on the SVG arms; this pill is
+   deliberately not styled like a runtime junction HyperNode. */
+.hg-decision { display: inline-flex; align-items: center; gap: 4px; height: 28px; min-width: 44px; padding: 0 8px; border-radius: 7px; border: 1.5px solid hsl(var(--primary) / .7); background: hsl(var(--card)); color: hsl(var(--primary)); font-family: var(--font-mono); font-size: 10px; font-weight: 700; cursor: default; pointer-events: none; box-shadow: 0 1px 3px 0 rgb(0 0 0 / .12); }
+.hg-decision-arm { display: inline-flex; align-items: center; height: 20px; padding: 0 7px; border-radius: 9999px; border: 1px solid hsl(var(--gate-tok, var(--primary)) / .6); background: hsl(var(--card)); color: hsl(var(--gate-tok, var(--primary))); font-family: var(--font-mono); font-size: 10px; font-weight: 600; cursor: default; pointer-events: none; white-space: nowrap; box-shadow: 0 1px 2px 0 rgb(0 0 0 / .08); }
+.hg-routing-legend { display: flex; flex-wrap: wrap; gap: 8px 14px; margin-top: 12px; padding-top: 10px; border-top: 1px solid hsl(var(--border)); color: hsl(var(--muted-foreground)); font-family: var(--font-mono); font-size: 10px; }
+.hg-routing-entry { display: inline-flex; align-items: center; gap: 5px; }
+.hg-routing-alias { color: hsl(var(--primary)); font-weight: 700; }
+.hg-routing-value { color: hsl(var(--foreground)); }
 /* Live-graph legend swatches — colour comes inline from the shared tables. */
 .hg-leg-dot { width: 11px; height: 11px; border-radius: 9999px; }
 .hg-leg-gate { width: 12px; height: 12px; border-radius: 9999px; border: 2px solid hsl(var(--muted-foreground)); }

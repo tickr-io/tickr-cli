@@ -7,16 +7,34 @@ const Tabs = TabsPrimitive.Root;
 const TabsList = React.forwardRef<
   React.ComponentRef<typeof TabsPrimitive.List>,
   React.ComponentPropsWithoutRef<typeof TabsPrimitive.List>
->(({ className, ...props }, ref) => (
-  <TabsPrimitive.List
-    ref={ref}
-    className={cn(
-      'inline-flex h-10 items-center justify-center rounded-md bg-muted p-1 text-muted-foreground',
-      className,
-    )}
-    {...props}
-  />
-));
+>(({ className, ...props }, forwardedRef) => {
+  const listRef = React.useRef<React.ComponentRef<typeof TabsPrimitive.List>>(null);
+  React.useImperativeHandle(forwardedRef, () => listRef.current!);
+
+  React.useLayoutEffect(() => {
+    const list = listRef.current;
+    const active = list?.querySelector<HTMLElement>('[data-state="active"]');
+    if (!list || !active) return;
+    const listRect = list.getBoundingClientRect();
+    const activeRect = active.getBoundingClientRect();
+    if (activeRect.left < listRect.left) {
+      list.scrollLeft -= listRect.left - activeRect.left;
+    } else if (activeRect.right > listRect.right) {
+      list.scrollLeft += activeRect.right - listRect.right;
+    }
+  });
+
+  return (
+    <TabsPrimitive.List
+      ref={listRef}
+      className={cn(
+        'inline-flex h-10 max-w-full items-center justify-start overflow-x-auto rounded-md bg-muted p-1 text-muted-foreground',
+        className,
+      )}
+      {...props}
+    />
+  );
+});
 TabsList.displayName = TabsPrimitive.List.displayName;
 
 const TabsTrigger = React.forwardRef<

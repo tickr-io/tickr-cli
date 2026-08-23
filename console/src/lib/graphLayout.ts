@@ -32,10 +32,13 @@ import {
   type Box,
   type RingLane,
 } from './loopLane';
+import type { PredicateDecision } from './predicateBranches';
 
 export const TASK_W = 178;
 export const TASK_H = 54;
 export const JUNCTION = 20;
+const DECISION_W = 58;
+const DECISION_H = 28;
 const SERP_GAP_X = 56;
 const SERP_GAP_Y = 48;
 const SERP_TURN = 42;
@@ -64,6 +67,27 @@ export interface RingLayout {
   backEdgeId: string;
 }
 
+export interface DecisionRailArmLayout {
+  edgeId: string;
+  target: string;
+  path: string;
+  mid: { x: number; y: number };
+  label: string;
+  expression: string;
+  state?: string;
+}
+
+export interface DecisionRailLayout {
+  id: string;
+  source: string;
+  routingVar: string;
+  alias: string;
+  marker: { x: number; y: number };
+  sourcePath: string;
+  spinePath: string;
+  arms: DecisionRailArmLayout[];
+}
+
 /** Minimal render-edge shape the layout needs: the id keys ring steps and arc
  *  lanes; `loopArc` marks an over-the-top arc kept out of the dagre layout. */
 export interface LayoutEdgeInput {
@@ -85,6 +109,8 @@ export interface GraphLayoutInput {
   ringLanes: RingLane[];
   /** Detected linear chains (fold into serpentine blocks). */
   chains: ChainFold[];
+  /** Simple predicate forks collapsed into display-only decision rails. */
+  decisions?: PredicateDecision[];
   /** Which layout nodes are synthetic hyperedge junctions (sized small). */
   junctionIds: Set<string>;
   /** Real footprint per junction, keyed by junction id. A gated junction
@@ -101,6 +127,8 @@ export interface GraphLayout {
   height: number;
   arcLanes: Map<string, number>;
   rings: RingLayout[];
+  /** Display-only decision rail geometry shared by both graph painters. */
+  decisionRails: DecisionRailLayout[];
   /** Serpentine connector paths + ring-step chip anchors, keyed by edge id. */
   internalSeg: Map<string, Seg>;
   /** Edge ids that are a ring step — drawn by the circle, never as a path. */
@@ -307,7 +335,18 @@ export function computeEdgeRoutes(
  * is not clipped.
  */
 export function computeGraphLayout(input: GraphLayoutInput): GraphLayout {
-  const { nodes, layoutEdges, renderEdges, ringLanes, chains, junctionIds, junctionBox } = input;
+  const {
+    nodes,
+    layoutEdges,
+    renderEdges,
+    ringLanes,
+    chains,
+    junctionIds,
+    junctionBox,
+    decisions = [],
+  } = input;
+  const decisionIds = new Set(decisions.map((decision) => decision.id));
+  const allNodes = [...nodes, ...decisionIds];
 
   // Stage 1 — the groups to fold: chains (serpentine) and multi-member rings
   // (circles). Ring members never chain-fold (chain detection excludes them).
@@ -346,11 +385,15 @@ export function computeGraphLayout(input: GraphLayoutInput): GraphLayout {
   // Stage 2 — collapse: non-member nodes as-is; each group one placeholder. A
   // gated junction is sized to its gate-chip pill (via junctionBox) so dagre
   // reserves the room and edge touchdowns land on the pill's real perimeter.
-  for (const n of nodes) {
+  // A predicate decision is a smaller display-only rank between its producer
+  // and mutually exclusive targets; it never becomes a runtime HyperNode.
+  for (const n of allNodes) {
     if (memberToGroup.has(n)) continue;
     const box = junctionIds.has(n)
       ? junctionBox?.get(n) ?? { width: JUNCTION, height: JUNCTION }
-      : { width: TASK_W, height: TASK_H };
+      : decisionIds.has(n)
+        ? { width: DECISION_W, height: DECISION_H }
+        : { width: TASK_W, height: TASK_H };
     g.setNode(n, box);
   }
   groups.forEach((_, gi) => {
@@ -358,10 +401,23 @@ export function computeGraphLayout(input: GraphLayoutInput): GraphLayout {
     g.setNode(placeholderId(gi), { width: box.width, height: box.height });
   });
 
+
+  const decisionArmPairs = new Set(
+    decisions.flatMap((decision) =>
+      decision.arms.map((arm) => `${decision.source} ${arm.target}`),
+    ),
+  );
+  const skeletonEdges = layoutEdges.filter(
+    (edge) => !decisionArmPairs.has(`${edge.from} ${edge.to}`),
+  );
+  for (const decision of decisions) {
+    skeletonEdges.push({ from: decision.source, to: decision.id });
+    for (const arm of decision.arms) skeletonEdges.push({ from: decision.id, to: arm.target });
+  }
   // Drop intra-group edges; reroute a member endpoint to its placeholder; dedupe.
   const mapNode = (id: string) => (memberToGroup.has(id) ? placeholderId(memberToGroup.get(id)!) : id);
   const seen = new Set<string>();
-  for (const e of layoutEdges) {
+  for (const e of skeletonEdges) {
     const ca = memberToGroup.get(e.from);
     const cb = memberToGroup.get(e.to);
     if (ca !== undefined && ca === cb) continue; // internal — drawn inside the block
@@ -377,7 +433,7 @@ export function computeGraphLayout(input: GraphLayoutInput): GraphLayout {
   dagre.layout(g);
 
   const p: Record<string, Box> = {};
-  for (const n of nodes) {
+  for (const n of allNodes) {
     if (memberToGroup.has(n)) continue;
     const node = g.node(n);
     if (node) p[n] = { x: node.x, y: node.y, width: node.width, height: node.height };
@@ -485,10 +541,68 @@ export function computeGraphLayout(input: GraphLayoutInput): GraphLayout {
   }
 
   // Route plain edges with fan-spread + loop-bow, then grow the canvas so a
-  // curve bowed outside the node extents is not clipped.
-  const { routes: edgeRoutes, maxX, maxY } = computeEdgeRoutes(renderEdges, p, rings, ringStepIds, internalSeg);
+  // curve bowed outside the node extents is not clipped. Decision arms are
+  // omitted: their shared rail geometry below is their only rendered route.
+  const decisionEdgeIds = new Set(decisions.flatMap((decision) => decision.arms.map((arm) => arm.edgeId)));
+  const { routes: edgeRoutes, maxX, maxY } = computeEdgeRoutes(
+    renderEdges.filter((edge) => !decisionEdgeIds.has(edge.id)),
+    p,
+    rings,
+    ringStepIds,
+    internalSeg,
+  );
   width = Math.max(width, maxX + 24);
   height = Math.max(height, maxY + 24);
 
-  return { pos: p, width, height, arcLanes, rings, internalSeg, ringStepIds, edgeRoutes };
+  const decisionRails: DecisionRailLayout[] = [];
+  for (const decision of decisions) {
+    const source = p[decision.source];
+    const decisionNode = p[decision.id];
+    const targets = decision.arms.map((arm) => p[arm.target]);
+    if (!source || !decisionNode || targets.some((target) => !target)) continue;
+
+    const railX = decisionNode.x;
+    const marker = { x: railX, y: source.y };
+    const sourceDirection = Math.sign(railX - source.x) || 1;
+    const sourceX = source.x + sourceDirection * source.width / 2;
+    const sourceBend = Math.max(18, Math.abs(railX - sourceX) * 0.45);
+    const sourcePath = `M ${sourceX} ${source.y} C ${sourceX + sourceDirection * sourceBend} ${source.y}, ${railX - sourceDirection * sourceBend} ${source.y}, ${railX} ${source.y}`;
+    const targetYs = targets.map((target) => target!.y);
+    const minY = Math.min(source.y, ...targetYs);
+    const maxY = Math.max(source.y, ...targetYs);
+    const spinePath = minY === maxY ? '' : `M ${railX} ${minY} L ${railX} ${maxY}`;
+    const arms = decision.arms.map((arm, index) => {
+      const target = targets[index]!;
+      const direction = Math.sign(target.x - railX) || 1;
+      const targetX = target.x - direction * target.width / 2;
+      const bend = Math.max(18, Math.abs(targetX - railX) * 0.42);
+      return {
+        ...arm,
+        path: `M ${railX} ${target.y} C ${railX + direction * bend} ${target.y}, ${targetX - direction * bend} ${target.y}, ${targetX} ${target.y}`,
+        mid: { x: (railX + targetX) / 2, y: target.y },
+      };
+    });
+    decisionRails.push({
+      id: decision.id,
+      source: decision.source,
+      routingVar: decision.routingVar,
+      alias: decision.alias,
+      marker,
+      sourcePath,
+      spinePath,
+      arms,
+    });
+  }
+
+  return {
+    pos: p,
+    width,
+    height,
+    arcLanes,
+    rings,
+    internalSeg,
+    ringStepIds,
+    edgeRoutes,
+    decisionRails,
+  };
 }

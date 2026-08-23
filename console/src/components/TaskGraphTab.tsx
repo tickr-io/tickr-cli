@@ -42,13 +42,14 @@ export function TaskGraphTab({ definition }: { definition: Record<string, unknow
   const model = useMemo(() => buildHyperGraphModel(definition), [definition]);
   const [selected, setSelected] = useState<string | null>(null);
 
-  const { pos, width, height, internalSeg, arcLanes, rings, edgeRoutes } = useMemo(
+  const { pos, width, height, internalSeg, arcLanes, rings, edgeRoutes, decisionRails } = useMemo(
     () =>
       computeGraphLayout({
         nodes: model.layout.nodes,
         layoutEdges: model.layout.edges,
         renderEdges: model.render.edges,
         ringLanes: model.ringLanes,
+        decisions: model.decisions,
         chains: model.chains,
         junctionIds: new Set(model.render.junctions.map((j) => j.id)),
         junctionBox: new Map(
@@ -99,6 +100,12 @@ export function TaskGraphTab({ definition }: { definition: Record<string, unknow
   // Ring members carry their loop control in the ring's center node (DC-0018), so
   // `loop_control` is folded out of their per-node routing-var badges.
   const ringMemberIds = new Set(rings.flatMap((rg) => rg.members));
+  const decisionEdgeIds = new Set(
+    decisionRails.flatMap((rail) => rail.arms.map((arm) => arm.edgeId)),
+  );
+  const routingAliasByName = new Map(
+    model.routingAliases.map((entry) => [entry.name, entry.alias]),
+  );
 
   const bez = (from: string, to: string) => bezier(pos, from, to);
   const arc = (id: string, from: string, to: string) => loopArc(pos, arcLanes, id, from, to);
@@ -169,9 +176,55 @@ export function TaskGraphTab({ definition }: { definition: Record<string, unknow
                   </g>
                 );
               })}
+              {/* A qualifying predicate fork shares one source-to-rail segment
+                  and one vertical decision spine. Only the arms carry
+                  arrowheads; the rail is display geometry, not a HyperNode. */}
+              {decisionRails.map((rail) => {
+                const active = rail.arms.some((arm) => activeEdges.has(arm.edgeId));
+                const dimmed =
+                  selected != null &&
+                  !active &&
+                  !activeNodes.has(rail.source) &&
+                  !rail.arms.some((arm) => activeNodes.has(arm.target));
+                const stroke = active
+                  ? 'hsl(var(--primary))'
+                  : 'hsl(var(--muted-foreground) / .55)';
+                return (
+                  <g
+                    key={rail.id}
+                    data-decision-rail={rail.routingVar}
+                    opacity={dimmed ? 0.3 : 1}
+                  >
+                    <path d={rail.sourcePath} fill="none" stroke={stroke} strokeWidth={active ? 2 : 1.5} />
+                    {rail.spinePath && (
+                      <path d={rail.spinePath} fill="none" stroke={stroke} strokeWidth={active ? 2 : 1.5} />
+                    )}
+                    {rail.arms.map((arm) => {
+                      const armActive = activeEdges.has(arm.edgeId);
+                      return (
+                        <path
+                          key={arm.edgeId}
+                          data-edge={arm.edgeId}
+                          data-decision-arm={arm.label}
+                          d={arm.path}
+                          fill="none"
+                          stroke={
+                            armActive
+                              ? 'hsl(var(--primary))'
+                              : 'hsl(var(--muted-foreground) / .55)'
+                          }
+                          strokeWidth={armActive ? 2 : 1.5}
+                          markerEnd={`url(#${armActive ? 'hg-ah-a' : 'hg-ah'})`}
+                        />
+                      );
+                    })}
+                  </g>
+                );
+              })}
               {/* plain dependency edges and serpentine connectors (ring steps
                   have an empty internal path — the circle draws them) */}
               {model.render.edges.map((e) => {
+                if (decisionEdgeIds.has(e.id)) return null;
                 if (e.loopArc) return null;
                 const fold = internalSeg.get(e.id);
                 const seg = fold ?? edgeRoutes.get(e.id) ?? bez(e.from, e.to);
@@ -228,6 +281,7 @@ export function TaskGraphTab({ definition }: { definition: Record<string, unknow
                 drops it: the dashed ring already says "continue". The one
                 explicit loop gate (`== done`) rides the exit junction below. */}
             {model.render.edges.map((e) => {
+              if (decisionEdgeIds.has(e.id)) return null;
               if (!e.gate || e.isLoop) return null;
               const seg = edgeSeg(e);
               if (!seg) return null;
@@ -241,6 +295,34 @@ export function TaskGraphTab({ definition }: { definition: Record<string, unknow
                 </div>
               );
             })}
+
+            {decisionRails.map((rail) => (
+              <div key={`${rail.id}-labels`}>
+                <span
+                  className="hg-node hg-decision"
+                  data-decision={rail.routingVar}
+                  role="group"
+                  aria-label={`Decision ${rail.alias}, routing variable ${rail.routingVar}`}
+                  title={`${rail.alias} — ${rail.routingVar}`}
+                  style={{ left: rail.marker.x, top: rail.marker.y }}
+                >
+                  <Diamond size={12} aria-hidden />
+                  {rail.alias}
+                </span>
+                {rail.arms.map((arm) => (
+                  <span
+                    key={`${arm.edgeId}-label`}
+                    className={cx('hg-node hg-decision-arm', dimEdge(arm.edgeId) && 'dim')}
+                    data-decision-arm-label={arm.label}
+                    title={arm.expression}
+                    aria-label={arm.expression}
+                    style={{ left: arm.mid.x, top: arm.mid.y - 15 }}
+                  >
+                    {arm.label}
+                  </span>
+                ))}
+              </div>
+            ))}
 
             {/* the loop-control node holding each ring's center (DC-0018): it
                 owns the loop's control — names `loop_control`. Continue is
@@ -293,12 +375,20 @@ export function TaskGraphTab({ definition }: { definition: Record<string, unknow
                       <span className="hg-nix">{t.nix}</span>
                       {t.routingVars
                         .filter((v) => !(ringMemberIds.has(t.id) && v === LOOP_CONTROL))
-                        .map((v) => (
-                          <span key={v} className="hg-var" title="routing variable">
-                            <Braces size={10} />
-                            {v}
-                          </span>
-                        ))}
+                        .map((v) => {
+                          const alias = routingAliasByName.get(v) ?? v;
+                          return (
+                            <span
+                              key={v}
+                              className="hg-var"
+                              data-routing-alias={alias}
+                              title={`routing variable ${alias} — ${v}`}
+                            >
+                              <Braces size={10} />
+                              {alias}
+                            </span>
+                          );
+                        })}
                     </span>
                   </span>
                 </button>
@@ -306,6 +396,16 @@ export function TaskGraphTab({ definition }: { definition: Record<string, unknow
             })}
           </div>
         </div>
+        {model.routingAliases.length > 0 && (
+          <div className="hg-routing-legend" aria-label="Routing variable aliases">
+            {model.routingAliases.map((entry) => (
+              <span key={entry.name} className="hg-routing-entry">
+                <span className="hg-routing-alias">{entry.alias}</span>
+                <span>{entry.name}</span>
+              </span>
+            ))}
+          </div>
+        )}
       </CardContent>
     </Card>
   );
