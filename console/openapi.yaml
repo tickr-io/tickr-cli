@@ -171,10 +171,13 @@ components:
           type: string
         workflow_id:
           type: string
+        workflow_instance_code:
+          type: string
         workflow_name:
           type: string
       required:
       - id
+      - workflow_instance_code
       - workflow_id
       - name
       - workflow_name
@@ -274,6 +277,10 @@ components:
           type: string
         tenant_id:
           type: string
+        workflow_instance_code:
+          type:
+          - string
+          - 'null'
         workflow_instance_id:
           type:
           - string
@@ -362,10 +369,13 @@ components:
           items:
             $ref: '#/components/schemas/CtxEntry'
           type: array
+        signal_code:
+          type: string
         signal_id:
           type: string
       required:
       - signal_id
+      - signal_code
       - entries
       type: object
     DataPlaneSqlHealth:
@@ -434,11 +444,14 @@ components:
         seq:
           format: int64
           type: integer
+        server_event_code:
+          type: string
         ts:
           type: string
       required:
       - seq
       - id
+      - server_event_code
       - ts
       - event_type
       - payload
@@ -563,6 +576,10 @@ components:
           - string
           - 'null'
         routing_var:
+          type:
+          - string
+          - 'null'
+        signal_code:
           type:
           - string
           - 'null'
@@ -905,6 +922,8 @@ components:
           - 'null'
         workflow_id:
           type: string
+        workflow_instance_code:
+          type: string
         workflow_name:
           type: string
         workflow_version:
@@ -912,6 +931,7 @@ components:
           type: integer
       required:
       - id
+      - workflow_instance_code
       - workflow_id
       - name
       - workflow_name
@@ -1015,11 +1035,14 @@ components:
           type: string
         source_format:
           type: string
+        workflow_instance_code:
+          type: string
         workflow_instance_id:
           type: string
       required:
       - patch_id
       - workflow_instance_id
+      - workflow_instance_code
       - source
       - source_format
       type: object
@@ -1045,6 +1068,8 @@ components:
           $ref: '#/components/schemas/PatchLifecycleStatus'
         updated_at:
           type: string
+        workflow_instance_code:
+          type: string
         workflow_instance_id:
           format: uuid
           type: string
@@ -1056,6 +1081,7 @@ components:
       - status
       - updated_at
       - workflow_instance_id
+      - workflow_instance_code
       type: object
     PathCancelBody:
       description: Public API contract.
@@ -1183,10 +1209,13 @@ components:
           items:
             type: string
           type: array
+        replay_instance_code:
+          type: string
         replay_instance_id:
           type: string
       required:
       - replay_instance_id
+      - replay_instance_code
       - doomed
       type: object
     ReplayRow:
@@ -1198,6 +1227,8 @@ components:
           type:
           - string
           - 'null'
+        replay_instance_code:
+          type: string
         replay_instance_id:
           type: string
         resume_from:
@@ -1208,13 +1239,17 @@ components:
           items:
             type: string
           type: array
+        source_instance_code:
+          type: string
         source_instance_id:
           type: string
         status:
           type: string
       required:
       - replay_instance_id
+      - replay_instance_code
       - source_instance_id
+      - source_instance_code
       - status
       - resume_from
       - shadowed_keys
@@ -1265,6 +1300,8 @@ components:
           type:
           - string
           - 'null'
+        signal_code:
+          type: string
         signal_id:
           format: uuid
           type: string
@@ -1275,6 +1312,10 @@ components:
           type:
           - string
           - 'null'
+        workflow_instance_code:
+          type:
+          - string
+          - 'null'
         workflow_instance_id:
           format: uuid
           type:
@@ -1282,6 +1323,7 @@ components:
           - 'null'
       required:
       - signal_id
+      - signal_code
       - status
       type: object
     SnapshotEdgeDoc:
@@ -1446,6 +1488,8 @@ components:
           type: string
         task_id:
           type: string
+        task_instance_code:
+          type: string
         task_type:
           type: string
         transitions:
@@ -1454,6 +1498,7 @@ components:
           type: array
       required:
       - id
+      - task_instance_code
       - task_id
       - name
       - task_type
@@ -1518,17 +1563,23 @@ components:
           type: string
         task_id:
           type: string
+        task_instance_code:
+          type: string
         task_type:
           description: Public API contract.
           type: string
         workflow_id:
           type: string
+        workflow_instance_code:
+          type: string
         workflow_instance_id:
           type: string
       required:
       - id
+      - task_instance_code
       - task_id
       - workflow_instance_id
+      - workflow_instance_code
       - workflow_id
       - name
       - task_type
@@ -1636,11 +1687,14 @@ components:
           type: integer
         workflow_id:
           type: string
+        workflow_instance_code:
+          type: string
         workflow_version:
           format: int64
           type: integer
       required:
       - id
+      - workflow_instance_code
       - workflow_id
       - workflow_version
       - name
@@ -1708,6 +1762,10 @@ components:
           type:
           - array
           - 'null'
+        signal_code:
+          type:
+          - string
+          - 'null'
         signal_id:
           type:
           - string
@@ -1715,7 +1773,7 @@ components:
         source_instance:
           oneOf:
           - type: 'null'
-          - $ref: '#/components/schemas/IdentityRefDoc'
+          - $ref: '#/components/schemas/WorkflowInstanceIdentityRef'
       required:
       - kind
       type: object
@@ -1747,12 +1805,15 @@ components:
           - 'null'
         workflow_id:
           type: string
+        workflow_instance_code:
+          type: string
         workflow_instance_id:
           type: string
         workflow_name:
           type: string
       required:
       - workflow_instance_id
+      - workflow_instance_code
       - workflow_id
       - workflow_name
       type: object
@@ -1920,16 +1981,29 @@ components:
           type: integer
         workflow_id:
           type: string
+        workflow_instance_code:
+          type: string
         workflow_version:
           description: Public API contract.
           format: int64
           type: integer
       required:
       - id
+      - workflow_instance_code
       - workflow_id
       - state
       - task_count
       - completed_tasks
+      type: object
+    WorkflowInstanceIdentityRef:
+      properties:
+        code:
+          type: string
+        id:
+          type: string
+      required:
+      - id
+      - code
       type: object
 info:
   description: Public API contract.

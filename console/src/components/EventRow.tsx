@@ -4,6 +4,7 @@
 // so no surface grows a parallel row component.
 
 import type { Event as ApiEvent } from '@/api/client';
+import { OperatorCode } from '@/components/OperatorCode';
 import { eventToken, type EventLogToken, describeEvent, clockTime, relTime } from '@/lib/events';
 import { cn } from '@/lib/utils';
 
@@ -45,7 +46,7 @@ export function EventRow({
   return (
     <div
       className={cn(
-        'flex items-center gap-3 border-b border-border/60 px-4 py-2 text-sm',
+        'flex flex-wrap items-center gap-3 border-b border-border/60 px-4 py-2 text-sm md:flex-nowrap',
         isNew && 'animate-in fade-in slide-in-from-top-1 duration-300',
       )}
       data-testid="event-row"
@@ -54,6 +55,12 @@ export function EventRow({
         {clockTime(ev.ts)}
       </span>
       <span className={cn('h-2 w-2 shrink-0 rounded-full', TOKEN_DOT[token])} />
+      <OperatorCode
+        code={ev.server_event_code}
+        uuid={ev.id}
+        label={`Server Event ${ev.seq}`}
+        className="shrink-0"
+      />
       <span className={cn('w-44 shrink-0 truncate font-mono text-xs', TOKEN_TEXT[token])}>
         {ev.event_type}
       </span>

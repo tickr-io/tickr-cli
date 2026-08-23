@@ -709,6 +709,7 @@ export interface components {
             scheduled_at?: string | null;
             state: string;
             workflow_id: string;
+            workflow_instance_code: string;
             workflow_name: string;
         };
         /** @description Public API contract. */
@@ -747,6 +748,7 @@ export interface components {
             source_reference: string;
             state: string;
             tenant_id: string;
+            workflow_instance_code?: string | null;
             workflow_instance_id?: string | null;
         };
         CompactionRedriveResponse: {
@@ -783,6 +785,7 @@ export interface components {
         /** @description Public API contract. */
         CtxGateScopeView: {
             entries: components["schemas"]["CtxEntry"][];
+            signal_code: string;
             signal_id: string;
         };
         /** @description Public API contract. */
@@ -820,6 +823,7 @@ export interface components {
             payload: unknown;
             /** Format: int64 */
             seq: number;
+            server_event_code: string;
             ts: string;
         };
         /**
@@ -866,6 +870,7 @@ export interface components {
             op?: string | null;
             predicate?: string | null;
             routing_var?: string | null;
+            signal_code?: string | null;
             signal_id?: string | null;
             signal_name?: string | null;
             state: string;
@@ -1002,6 +1007,7 @@ export interface components {
                 [key: string]: components["schemas"]["SnapshotGraph"];
             } | null;
             workflow_id: string;
+            workflow_instance_code: string;
             workflow_name: string;
             /** Format: int64 */
             workflow_version: number;
@@ -1042,6 +1048,7 @@ export interface components {
             patch_id: string;
             source: string;
             source_format: string;
+            workflow_instance_code: string;
             workflow_instance_id: string;
         };
         PatchStatusResponse: {
@@ -1053,6 +1060,7 @@ export interface components {
             reason: string | null;
             status: components["schemas"]["PatchLifecycleStatus"];
             updated_at: string;
+            workflow_instance_code: string;
             /** Format: uuid */
             workflow_instance_id: string;
         };
@@ -1111,15 +1119,18 @@ export interface components {
         ReplayResult: {
             deduplicated?: boolean | null;
             doomed: string[];
+            replay_instance_code: string;
             replay_instance_id: string;
         };
         /** @description Public API contract. */
         ReplayRow: {
             created_at: string;
             name?: string | null;
+            replay_instance_code: string;
             replay_instance_id: string;
             resume_from: components["schemas"]["IdentityRef"][];
             shadowed_keys: string[];
+            source_instance_code: string;
             source_instance_id: string;
             status: string;
         };
@@ -1147,11 +1158,13 @@ export interface components {
             matched_workflows?: number | null;
             /** @description Public API contract. */
             name?: string | null;
+            signal_code: string;
             /** Format: uuid */
             signal_id: string;
             status: string;
             /** Format: uuid */
             workflow_id?: string | null;
+            workflow_instance_code?: string | null;
             /** Format: uuid */
             workflow_instance_id?: string | null;
         };
@@ -1205,6 +1218,7 @@ export interface components {
             started_at?: string | null;
             state: string;
             task_id: string;
+            task_instance_code: string;
             task_type: string;
             transitions: components["schemas"]["StateTransitionViewDoc"][];
         };
@@ -1231,9 +1245,11 @@ export interface components {
             name: string;
             state: string;
             task_id: string;
+            task_instance_code: string;
             /** @description Public API contract. */
             task_type: string;
             workflow_id: string;
+            workflow_instance_code: string;
             workflow_instance_id: string;
         };
         /** @description Public API contract. */
@@ -1277,6 +1293,7 @@ export interface components {
             state: string;
             task_count: number;
             workflow_id: string;
+            workflow_instance_code: string;
             /** Format: int64 */
             workflow_version: number;
         };
@@ -1302,8 +1319,9 @@ export interface components {
             kind: string;
             name?: string | null;
             resume_from?: components["schemas"]["IdentityRefDoc"][] | null;
+            signal_code?: string | null;
             signal_id?: string | null;
-            source_instance?: null | components["schemas"]["IdentityRefDoc"];
+            source_instance?: null | components["schemas"]["WorkflowInstanceIdentityRef"];
         };
         /** @description Public API contract. */
         TriggerResult: {
@@ -1318,6 +1336,7 @@ export interface components {
             name?: string;
             next_run_at?: string | null;
             workflow_id: string;
+            workflow_instance_code: string;
             workflow_instance_id: string;
             workflow_name: string;
         };
@@ -1394,11 +1413,16 @@ export interface components {
             state: string;
             task_count: number;
             workflow_id: string;
+            workflow_instance_code: string;
             /**
              * Format: int64
              * @description Public API contract.
              */
             workflow_version?: number;
+        };
+        WorkflowInstanceIdentityRef: {
+            code: string;
+            id: string;
         };
     };
     responses: never;

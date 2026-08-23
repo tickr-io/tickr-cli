@@ -12,6 +12,7 @@ use utoipa::ToSchema;
 #[schema(as = InstanceSnapshot)]
 pub(crate) struct InstanceSnapshotDoc {
     id: String,
+    workflow_instance_code: String,
     workflow_id: String,
     name: String,
     workflow_name: String,
@@ -48,13 +49,21 @@ pub(crate) struct StateTransitionViewDoc {
 pub(crate) struct TriggerProvenanceViewDoc {
     kind: String,
     signal_id: Option<String>,
+    signal_code: Option<String>,
     name: Option<String>,
-    source_instance: Option<IdentityRefDoc>,
+    source_instance: Option<WorkflowInstanceIdentityRefDoc>,
     resume_from: Option<Vec<IdentityRefDoc>>,
 }
 
 #[derive(ToSchema)]
 pub(crate) struct IdentityRefDoc {
+    id: String,
+    code: String,
+}
+
+#[derive(ToSchema)]
+#[schema(as = WorkflowInstanceIdentityRef)]
+pub(crate) struct WorkflowInstanceIdentityRefDoc {
     id: String,
     code: String,
 }
@@ -103,6 +112,7 @@ pub(crate) struct TaskEmitViewDoc {
 #[schema(as = SnapshotTaskInstance)]
 pub(crate) struct SnapshotTaskInstanceDoc {
     id: String,
+    task_instance_code: String,
     task_id: String,
     name: String,
     task_type: String,
@@ -150,6 +160,7 @@ pub(crate) struct GateViewDoc {
     kind: String,
     state: String,
     signal_id: Option<String>,
+    signal_code: Option<String>,
     signal_name: Option<String>,
     predicate: Option<String>,
     captures: Vec<String>,
@@ -196,6 +207,7 @@ pub(crate) struct PatchOpViewDoc {
 pub(crate) struct PatchSourceDoc {
     patch_id: String,
     workflow_instance_id: String,
+    workflow_instance_code: String,
     source: String,
     source_format: String,
     applied_version: Option<i64>,
@@ -205,6 +217,7 @@ pub(crate) struct PatchSourceDoc {
 #[schema(as = ReplayResult)]
 pub(crate) struct ReplayResultDoc {
     replay_instance_id: String,
+    replay_instance_code: String,
     deduplicated: Option<bool>,
     doomed: Vec<String>,
 }

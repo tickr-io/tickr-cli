@@ -4,6 +4,7 @@ import { Link } from 'react-router-dom';
 import { useInstanceSnapshot } from '@/api/hooks';
 import type { ClockInstance, SnapshotTaskDef, SnapshotTaskInstance } from '@/api/client';
 import { StateBadge } from '@/components/StateBadge';
+import { OperatorCode } from '@/components/OperatorCode';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 
@@ -90,7 +91,11 @@ export function DashboardRunCard({
         <div className="flex items-center gap-2 border-t pt-2 text-xs text-muted-foreground">
           <span className="tabular-nums text-foreground/80">{localHHMM(instance.scheduled_at)}</span>
           <span aria-hidden className="text-border">·</span>
-          <span className="font-mono">{instance.id.slice(0, 8)}</span>
+          <OperatorCode
+            code={instance.workflow_instance_code}
+            uuid={instance.id}
+            label={`Workflow instance ${instance.name}`}
+          />
           <Link
             to={route}
             onClick={onNavigate}
@@ -174,6 +179,13 @@ export function DashboardRunCard({
                             {task.name}
                           </Link>
                           <StateBadge state={task.state} reason={task.cancel_reason} />
+                        </div>
+                        <div className="mt-1">
+                          <OperatorCode
+                            code={task.task_instance_code}
+                            uuid={task.id}
+                            label={`Task instance ${task.name}`}
+                          />
                         </div>
                         <div className="mt-2 flex flex-wrap items-center gap-1.5">
                           <span className="mr-auto font-mono text-[11px] text-muted-foreground">

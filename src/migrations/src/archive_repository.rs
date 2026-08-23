@@ -880,6 +880,7 @@ fn decode_instance_row(
     }
     Ok(ip::ArchivedInstanceRow {
         id: projection.id,
+        workflow_instance_code: format!("WI-{}", tickr_proto::operator_code(&row_id)),
         workflow_id: projection.workflow_id,
         workflow_version: projection.workflow_version,
         name: projection.name,
@@ -1570,8 +1571,10 @@ fn decode_task(
     }
     Ok(ip::ArchivedTaskInstance {
         id: task.id,
+        task_instance_code: format!("TI-{}", tickr_proto::operator_code(&row_id)),
         task_id: task.task_id,
         workflow_instance_id: row_instance_id.to_string(),
+        workflow_instance_code: format!("WI-{}", tickr_proto::operator_code(&row_instance_id)),
         workflow_id: row_workflow_id.to_string(),
         name: task.name,
         task_type: task.task_type,

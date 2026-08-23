@@ -33,6 +33,72 @@ pub type FormationDiagnostics = Arc<dyn Fn() -> serde_json::Value + Send + Sync>
 const LIVE_DATA_AVAILABLE_HEADER: axum::http::HeaderName =
     axum::http::HeaderName::from_static("x-live-data-available");
 
+fn typed_code(prefix: &str, id: Uuid) -> String {
+    format!("{prefix}-{}", tickr_proto::operator_code(&id))
+}
+
+fn typed_code_str(prefix: &str, id: &str) -> String {
+    super::dto::operator_code_for(prefix, id)
+}
+
+fn workflow_instance_row_with_code(
+    mut row: super::dto::WorkflowInstanceResponse,
+) -> super::dto::WorkflowInstanceResponse {
+    row.workflow_instance_code = typed_code_str("WI", &row.id);
+    row
+}
+
+fn upcoming_instance_with_code(
+    mut row: super::dto::UpcomingInstanceResponse,
+) -> super::dto::UpcomingInstanceResponse {
+    row.workflow_instance_code = typed_code_str("WI", &row.workflow_instance_id);
+    row
+}
+
+fn task_instance_row_with_codes(
+    mut row: super::dto::TaskInstanceResponse,
+) -> super::dto::TaskInstanceResponse {
+    row.task_instance_code = typed_code_str("TI", &row.id);
+    row.workflow_instance_code = typed_code_str("WI", &row.workflow_instance_id);
+    row
+}
+
+fn clock_instance_with_code(mut row: super::dto::ClockInstance) -> super::dto::ClockInstance {
+    row.workflow_instance_code = typed_code_str("WI", &row.id);
+    row
+}
+
+fn enrich_graph_signal_codes(graph: &mut tickr_proto::instance::SnapshotGraph) {
+    for gate in graph.edges.iter_mut().flat_map(|edge| &mut edge.gates) {
+        gate.signal_code = gate.signal_id.as_deref().map(|id| typed_code_str("SG", id));
+    }
+}
+
+fn instance_snapshot_with_codes(
+    mut snapshot: tickr_proto::instance::InstanceSnapshot,
+) -> tickr_proto::instance::InstanceSnapshot {
+    snapshot.workflow_instance_code = typed_code_str("WI", &snapshot.id);
+    for task in &mut snapshot.task_instances {
+        task.task_instance_code = typed_code_str("TI", &task.id);
+    }
+    if let Some(provenance) = snapshot.triggered_by.as_mut() {
+        provenance.signal_code = provenance
+            .signal_id
+            .as_deref()
+            .map(|id| typed_code_str("SG", id));
+        if let Some(source) = provenance.source_instance.as_mut() {
+            source.code = typed_code_str("WI", &source.id);
+        }
+    }
+    if let Some(graph) = snapshot.graph.as_mut() {
+        enrich_graph_signal_codes(graph);
+    }
+    for graph in snapshot.version_snapshots.values_mut() {
+        enrich_graph_signal_codes(graph);
+    }
+    snapshot
+}
+
 /// Response returned by the hello endpoint.
 #[derive(Serialize, ToSchema)]
 struct HelloResponse {
@@ -64,6 +130,7 @@ struct CompactionQuarantineResponse {
     id: String,
     tenant_id: String,
     workflow_instance_id: Option<String>,
+    workflow_instance_code: Option<String>,
     payload_digest: String,
     source: String,
     source_reference: String,
@@ -116,6 +183,7 @@ struct TerminalRunsQuery {
 #[derive(Serialize, ToSchema)]
 struct TerminalRunResponse {
     id: String,
+    workflow_instance_code: String,
     workflow_id: String,
     workflow_version: i64,
     name: String,
@@ -783,10 +851,13 @@ async fn workflow_calendar_handler(
 #[derive(Serialize, ToSchema)]
 struct SignalStatusResponse {
     signal_id: Uuid,
+    signal_code: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     workflow_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     workflow_instance_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workflow_instance_code: Option<String>,
     status: &'static str,
     /// Captured names only — values are never surfaced through this read
     /// endpoint. Values may carry sensitive data (PII, credentials passed
@@ -837,8 +908,10 @@ async fn get_signal_status_handler(
             StatusCode::OK,
             Json(SignalStatusResponse {
                 signal_id: row.signal_id,
+                signal_code: typed_code("SG", row.signal_id),
                 workflow_id: None,
                 workflow_instance_id: None,
+                workflow_instance_code: None,
                 status: "materialized",
                 captures_summary: Vec::new(),
                 applied_count: None,
@@ -860,8 +933,10 @@ async fn get_signal_status_handler(
                 StatusCode::OK,
                 Json(SignalStatusResponse {
                     signal_id: row.signal_id,
+                    signal_code: typed_code("SG", row.signal_id),
                     workflow_id: Some(row.workflow_id),
                     workflow_instance_id: row.materialized_run_id,
+                    workflow_instance_code: row.materialized_run_id.map(|id| typed_code("WI", id)),
                     status,
                     captures_summary,
                     applied_count: None,
@@ -875,8 +950,10 @@ async fn get_signal_status_handler(
             StatusCode::OK,
             Json(SignalStatusResponse {
                 signal_id: row.signal_id,
+                signal_code: typed_code("SG", row.signal_id),
                 workflow_id: None,
                 workflow_instance_id: None,
+                workflow_instance_code: None,
                 status: "materialized",
                 captures_summary: Vec::new(),
                 applied_count: Some(row.applied_count),
@@ -954,6 +1031,7 @@ async fn dashboard_clock_handler(
             .into_iter()
             .map(|r| super::dto::ClockInstance {
                 id: r.id.to_string(),
+                workflow_instance_code: typed_code("WI", r.id),
                 workflow_id: r.workflow_id.to_string(),
                 name: r.name,
                 workflow_name: r.workflow_name,
@@ -968,7 +1046,10 @@ async fn dashboard_clock_handler(
     };
 
     let (live_rows, live_data_available) = match live_res {
-        Ok(rows) => (rows, true),
+        Ok(rows) => (
+            rows.into_iter().map(clock_instance_with_code).collect(),
+            true,
+        ),
         Err(e) => {
             eprintln!(
                 "dashboard_clock_handler: Control-plane HTTP call failed: {:?}",
@@ -1008,7 +1089,7 @@ async fn dashboard_upcoming_handler(
 ) -> impl IntoResponse {
     let limit = query.limit.unwrap_or(20) as usize;
     let rows = match state.control_plane.dashboard_upcoming().await {
-        Ok(rows) => rows,
+        Ok(rows) => rows.into_iter().map(upcoming_instance_with_code).collect(),
         Err(e) => {
             eprintln!(
                 "dashboard_upcoming_handler: Control-plane HTTP call failed: {:?}",
@@ -1140,7 +1221,12 @@ async fn list_workflow_instances_handler(
     };
 
     let (live_rows, live_data_available) = match control_plane_res {
-        Ok(rows) => (rows, true),
+        Ok(rows) => (
+            rows.into_iter()
+                .map(workflow_instance_row_with_code)
+                .collect(),
+            true,
+        ),
         Err(super::control_plane_client::ControlPlaneClientError::NotFound) => (Vec::new(), true),
         Err(e) => {
             eprintln!(
@@ -1207,17 +1293,19 @@ fn instance_list_response(
 fn project_archived_task(
     ti: tickr_proto::instance::ArchivedTaskInstance,
 ) -> super::dto::TaskInstanceResponse {
-    super::dto::TaskInstanceResponse {
+    task_instance_row_with_codes(super::dto::TaskInstanceResponse {
         id: ti.id,
+        task_instance_code: ti.task_instance_code,
         task_id: ti.task_id,
         workflow_instance_id: ti.workflow_instance_id,
+        workflow_instance_code: ti.workflow_instance_code,
         workflow_id: ti.workflow_id,
         name: ti.name,
         task_type: ti.task_type,
         state: ti.state,
         executor_id: ti.executor_id,
         attempt: ti.attempt,
-    }
+    })
 }
 
 /// Handler for `GET /api/workflows/instances/{id}/tasks`. Merges the selected
@@ -1248,8 +1336,10 @@ async fn list_task_instances_handler(
         Ok(rows) => rows.into_iter().map(project_archived_task).collect(),
         Err(e) => {
             eprintln!(
-                "list_task_instances_handler: archive query failed for instance {}: {}",
-                wi, e
+                "list_task_instances_handler: archive query failed for instance {} ({}): {}",
+                wi,
+                typed_code("WI", wi),
+                e
             );
             return public_http_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1259,12 +1349,17 @@ async fn list_task_instances_handler(
     };
 
     let (live_rows, live_data_available) = match control_plane_res {
-        Ok(rows) => (rows, true),
+        Ok(rows) => (
+            rows.into_iter().map(task_instance_row_with_codes).collect(),
+            true,
+        ),
         Err(super::control_plane_client::ControlPlaneClientError::NotFound) => (Vec::new(), true),
         Err(e) => {
             eprintln!(
-                "list_task_instances_handler: Control-plane HTTP call failed for instance {}: {:?}",
-                wi, e
+                "list_task_instances_handler: Control-plane HTTP call failed for instance {} ({}): {:?}",
+                wi,
+                typed_code("WI", wi),
+                e
             );
             (Vec::new(), false)
         }
@@ -1288,8 +1383,9 @@ fn project_archived_instance(
     row: tickr_proto::instance::ArchivedInstanceRow,
 ) -> super::dto::WorkflowInstanceResponse {
     let task_count = row.task_count as usize;
-    super::dto::WorkflowInstanceResponse {
+    workflow_instance_row_with_code(super::dto::WorkflowInstanceResponse {
         id: row.id,
+        workflow_instance_code: row.workflow_instance_code,
         workflow_id: row.workflow_id,
         workflow_version: row.workflow_version,
         name: row.name,
@@ -1297,7 +1393,7 @@ fn project_archived_instance(
         scheduled_at: row.scheduled_at,
         task_count,
         completed_tasks: task_count,
-    }
+    })
 }
 
 /// Handler for `GET /api/workflows/instances/{id}` — the **instance
@@ -1333,13 +1429,15 @@ async fn get_workflow_instance_handler(
         Ok(Some(detail)) => {
             let snapshot =
                 tickr_proto::codec::archive::snapshot_from_archived(detail.instance, "archived");
-            return (StatusCode::OK, Json(snapshot)).into_response();
+            return (StatusCode::OK, Json(instance_snapshot_with_codes(snapshot))).into_response();
         }
         Ok(None) => { /* fall through to live */ }
         Err(e) => {
             eprintln!(
-                "get_workflow_instance_handler: archive lookup failed for {}: {}",
-                id, e
+                "get_workflow_instance_handler: archive lookup failed for {} ({}): {}",
+                id,
+                typed_code("WI", id),
+                e
             );
             return public_http_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1350,7 +1448,7 @@ async fn get_workflow_instance_handler(
 
     // 2. Live fallback. Coordinator's cluster_query is the live source of truth.
     match state.control_plane.get_workflow_instance(id).await {
-        Ok(live) => (StatusCode::OK, Json(live)).into_response(),
+        Ok(live) => (StatusCode::OK, Json(instance_snapshot_with_codes(live))).into_response(),
         Err(super::control_plane_client::ControlPlaneClientError::NotFound) => {
             // Neither PG nor coordinator has the instance. Genuinely gone.
             (
@@ -1369,8 +1467,10 @@ async fn get_workflow_instance_handler(
             // 503). Surface as 503 so the UI shows "live
             // store unavailable" rather than "not found".
             eprintln!(
-                "get_workflow_instance_handler: Control-plane HTTP call failed for {}: {:?}",
-                id, e
+                "get_workflow_instance_handler: Control-plane HTTP call failed for {} ({}): {:?}",
+                id,
+                typed_code("WI", id),
+                e
             );
             public_http_error(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1379,8 +1479,10 @@ async fn get_workflow_instance_handler(
         }
         Err(e) => {
             eprintln!(
-                "get_workflow_instance_handler: Control-plane HTTP channel returned error for {}: {:?}",
-                id, e
+                "get_workflow_instance_handler: Control-plane HTTP channel returned error for {} ({}): {:?}",
+                id,
+                typed_code("WI", id),
+                e
             );
             public_http_error(
                 StatusCode::BAD_GATEWAY,
@@ -1475,8 +1577,10 @@ async fn get_instance_context_handler(
         Ok(None) => { /* fall through to live */ }
         Err(e) => {
             eprintln!(
-                "get_instance_context_handler: archive lookup failed for {}: {}",
-                id, e
+                "get_instance_context_handler: archive lookup failed for {} ({}): {}",
+                id,
+                typed_code("WI", id),
+                e
             );
             return public_http_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1496,7 +1600,10 @@ async fn get_instance_context_handler(
                 .into_response();
         }
         Err(e) => {
-            eprintln!("get_instance_context_handler: live store failed for {id}: {e}");
+            eprintln!(
+                "get_instance_context_handler: live store failed for {id} ({}): {e}",
+                typed_code("WI", id)
+            );
             return public_http_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 format!("live store unreachable: {e}"),
@@ -1556,7 +1663,10 @@ async fn get_instance_context_handler(
                 .into_response()
         }
         Err(e) => {
-            eprintln!("get_instance_context_handler: live context read failed for {id}: {e}");
+            eprintln!(
+                "get_instance_context_handler: live context read failed for {id} ({}): {e}",
+                typed_code("WI", id)
+            );
             public_http_error(StatusCode::SERVICE_UNAVAILABLE, e.to_string())
         }
     }
@@ -1610,7 +1720,12 @@ fn logs_error_response(e: super::logs_resolver::LogsError, ti: Uuid) -> Response
         )
             .into_response(),
         e => {
-            eprintln!("get_task_logs_handler: resolver error for {}: {:?}", ti, e);
+            eprintln!(
+                "get_task_logs_handler: resolver error for {} ({}): {:?}",
+                ti,
+                typed_code("TI", ti),
+                e
+            );
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"error": "logs unavailable"})),
@@ -2183,6 +2298,7 @@ struct PatchStatusResponse {
     status: String,
     updated_at: String,
     workflow_instance_id: Uuid,
+    workflow_instance_code: String,
 }
 
 /// `POST /api/workflows/instances/{id}/patch` — submit an externally-authored
@@ -2253,6 +2369,7 @@ async fn get_patch_status_handler(
                 status: row.status.as_str().to_owned(),
                 updated_at: row.updated_at.to_rfc3339(),
                 workflow_instance_id: row.workflow_instance_id,
+                workflow_instance_code: typed_code("WI", row.workflow_instance_id),
             }),
         )
             .into_response(),
@@ -2299,6 +2416,7 @@ async fn get_patch_source_handler(
                 Json(serde_json::json!({
                     "patch_id": row.patch_id,
                     "workflow_instance_id": row.workflow_instance_id,
+                    "workflow_instance_code": typed_code("WI", row.workflow_instance_id),
                     "source": source,
                     "source_format": source_format,
                     "applied_version": row.applied_version,
@@ -2434,7 +2552,9 @@ async fn list_instance_replays_handler(
                 .into_iter()
                 .map(|r| super::dto::ReplayRowResponse {
                     replay_instance_id: r.replay_instance_id.to_string(),
+                    replay_instance_code: typed_code("WI", r.replay_instance_id),
                     source_instance_id: r.source_instance_id.to_string(),
+                    source_instance_code: typed_code("WI", r.source_instance_id),
                     status: r.status,
                     name: r.name,
                     resume_from: r
@@ -2452,7 +2572,10 @@ async fn list_instance_replays_handler(
             (StatusCode::OK, Json(replays)).into_response()
         }
         Err(e) => {
-            eprintln!("list_instance_replays_handler: replay list read failed for {id}: {e}");
+            eprintln!(
+                "list_instance_replays_handler: replay list read failed for {id} ({}): {e}",
+                typed_code("WI", id)
+            );
             public_http_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("replay list read: {e}"),
@@ -2476,6 +2599,7 @@ fn render_replay(resp: api::ApiCommandResponse) -> Response {
             Some(Outcome::Accepted(a)) => (
                 status,
                 Json(serde_json::json!({
+                    "replay_instance_code": typed_code_str("WI", &a.replay_instance_id),
                     "replay_instance_id": a.replay_instance_id,
                     "status": "accepted",
                     "doomed": a.doomed,
@@ -2485,6 +2609,7 @@ fn render_replay(resp: api::ApiCommandResponse) -> Response {
             Some(Outcome::Deduplicated(d)) => (
                 status,
                 Json(serde_json::json!({
+                    "replay_instance_code": typed_code_str("WI", &d.replay_instance_id),
                     "replay_instance_id": d.replay_instance_id,
                     "status": "deduplicated",
                 })),
@@ -2493,6 +2618,7 @@ fn render_replay(resp: api::ApiCommandResponse) -> Response {
             Some(Outcome::VersionUnresolvable(v)) => (
                 status,
                 Json(serde_json::json!({
+                    "replay_instance_code": typed_code_str("WI", &v.replay_instance_id),
                     "replay_instance_id": v.replay_instance_id,
                     "status": "version_unresolvable",
                     "error": "source run's archived blob is absent — nothing to replay",
@@ -2896,6 +3022,7 @@ fn project_event_rows(
         .map(|r| super::dto::EventResponse {
             seq: r.seq,
             id: r.id.to_string(),
+            server_event_code: typed_code("SE", r.id),
             ts: r.ts.to_rfc3339(),
             event_type: r.event_type,
             payload: r.payload,
@@ -3098,6 +3225,7 @@ async fn list_terminal_runs_handler(
                 .records
                 .into_iter()
                 .map(|record| TerminalRunResponse {
+                    workflow_instance_code: typed_code_str("WI", &record.instance.id),
                     id: record.instance.id,
                     workflow_id: record.instance.workflow_id,
                     workflow_version: record.instance.workflow_version,
@@ -3182,10 +3310,13 @@ async fn list_compaction_quarantine_handler(
                 .into_iter()
                 .map(|record| {
                     let record_state = record.state.as_str().to_owned();
+                    let workflow_instance_code =
+                        record.workflow_instance_id.map(|id| typed_code("WI", id));
                     CompactionQuarantineResponse {
                         id: record.id.to_string(),
                         tenant_id: record.tenant_id.to_string(),
                         workflow_instance_id: record.workflow_instance_id.map(|id| id.to_string()),
+                        workflow_instance_code,
                         payload_digest: record.payload_digest,
                         source: record.source,
                         source_reference: record.source_reference,
@@ -3729,16 +3860,35 @@ pub async fn start_http_server_with_fleet_status(
 #[cfg(test)]
 mod tests {
     use super::{
-        lite_admits_request, logs_error_response, order_upcoming, public_http_error,
-        readiness_status, run_name_within_cap, PatchAcceptedResponse, PatchAcceptedStatus,
-        PatchRejectedResponse, PatchRejectedStatus, PatchStatusResponse, RegisterQueuedResponse,
-        RegisterQueuedStatus, RegisterSettledResponse, RegisterSettledStatus, ReplayBody,
-        TenantInfoResponse, TriggerBody, RUN_NAME_MAX_CHARS,
+        lite_admits_request, logs_error_response, order_upcoming, project_event_rows,
+        public_http_error, readiness_status, run_name_within_cap, PatchAcceptedResponse,
+        PatchAcceptedStatus, PatchRejectedResponse, PatchRejectedStatus, PatchStatusResponse,
+        RegisterQueuedResponse, RegisterQueuedStatus, RegisterSettledResponse,
+        RegisterSettledStatus, ReplayBody, TenantInfoResponse, TriggerBody, RUN_NAME_MAX_CHARS,
     };
     use crate::http::{dto::UpcomingInstanceResponse, logs_resolver::LogsError};
     use axum::{body::to_bytes, http::StatusCode};
     use tickr_proto::tickr_api as api;
     use uuid::Uuid;
+
+    #[test]
+    fn event_projection_discloses_colliding_uuids_without_changing_codes() {
+        let first = Uuid::parse_str("00000000-0000-0000-0000-000000001d0c").unwrap();
+        let second = Uuid::parse_str("00000000-0000-0000-0000-0000000024be").unwrap();
+        let row = |seq, id| tickr_migrations::event_repository::EventProjectionRow {
+            seq,
+            id,
+            ts: "2026-08-23T00:00:00Z".parse().unwrap(),
+            event_type: "TaskCompleted".to_string(),
+            payload: serde_json::json!({}),
+        };
+
+        let projected = project_event_rows(vec![row(1, first), row(2, second)]);
+        assert_eq!(projected[0].server_event_code, "SE-CX8BJJ");
+        assert_eq!(projected[1].server_event_code, "SE-CX8BJJ");
+        assert_eq!(projected[0].id, first.to_string());
+        assert_eq!(projected[1].id, second.to_string());
+    }
 
     #[test]
     fn compaction_quarantine_operator_routes_are_documented() {
@@ -3916,10 +4066,11 @@ mod tests {
             updated_at: "2026-01-02T03:04:05+00:00".to_string(),
             workflow_instance_id: uuid::Uuid::parse_str("22222222-2222-4222-8222-222222222222")
                 .expect("instance uuid"),
+            workflow_instance_code: "WI-Z5HYGB".to_string(),
         };
         assert_eq!(
             serde_json::to_string(&status).expect("serialize patch status"),
-            r#"{"applied_version":null,"outcome":"awaiting build","patch_id":"11111111-1111-4111-8111-111111111111","reason":null,"status":"Building","updated_at":"2026-01-02T03:04:05+00:00","workflow_instance_id":"22222222-2222-4222-8222-222222222222"}"#
+            r#"{"applied_version":null,"outcome":"awaiting build","patch_id":"11111111-1111-4111-8111-111111111111","reason":null,"status":"Building","updated_at":"2026-01-02T03:04:05+00:00","workflow_instance_id":"22222222-2222-4222-8222-222222222222","workflow_instance_code":"WI-Z5HYGB"}"#
         );
     }
 
@@ -3999,6 +4150,7 @@ mod tests {
     fn row(name: &str, at: Option<&str>) -> UpcomingInstanceResponse {
         UpcomingInstanceResponse {
             workflow_instance_id: format!("inst-{name}"),
+            workflow_instance_code: String::new(),
             workflow_id: format!("wf-{name}"),
             workflow_name: name.to_string(),
             name: format!("run-{name}"),

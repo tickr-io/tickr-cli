@@ -17,6 +17,7 @@ function ev(seq: number, event_type: string): Event {
   return {
     seq,
     id: `00000000-0000-0000-0000-${String(seq).padStart(12, '0')}`,
+    server_event_code: `SE-${String(seq).padStart(6, '0')}`,
     ts: new Date(Date.now() - 5_000).toISOString(),
     event_type,
     payload: { [event_type]: {} },

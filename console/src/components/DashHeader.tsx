@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useUpcoming } from '@/api/hooks';
+import { OperatorCode } from '@/components/OperatorCode';
 import { useNow } from '@/hooks/useNow';
 import { cn } from '@/lib/utils';
 
@@ -67,29 +68,38 @@ export function DashHeader() {
             const lead = i === 0;
             const untilMs = c.next_run_at ? new Date(c.next_run_at).getTime() - now.getTime() : 0;
             return (
-              <Link
+              <div
                 key={c.workflow_instance_id}
-                to={`/workflows/${c.workflow_id}`}
                 className={cn(
-                  'inline-flex items-center gap-2 rounded-full border px-3 py-1.5 text-sm transition-colors',
+                  'inline-flex max-w-full flex-wrap items-center gap-2 rounded-full border px-3 py-1.5 text-sm transition-colors',
                   lead
-                    ? 'border-primary/40 bg-primary/10 text-foreground hover:bg-primary/15'
-                    : 'border-border bg-card text-foreground hover:bg-accent',
+                    ? 'border-primary/40 bg-primary/10 text-foreground'
+                    : 'border-border bg-card text-foreground',
                 )}
-                title={`${c.name || c.workflow_name} (${c.workflow_name}) — fires at ${fmtClock(c.next_run_at)}`}
               >
-                <span className="font-medium tabular-nums text-muted-foreground">
-                  {fmtClock(c.next_run_at)}
-                </span>
-                <span className="max-w-[14rem] truncate">
-                  {c.name || c.workflow_name || 'unnamed'}
-                </span>
-                {lead && c.next_run_at && (
-                  <span className="tabular-nums text-xs font-medium text-primary">
-                    in {fmtUntil(untilMs)}
+                <Link
+                  to={`/workflows/${c.workflow_id}`}
+                  className="inline-flex min-w-0 items-center gap-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  title={`${c.name || c.workflow_name} (${c.workflow_name}) — fires at ${fmtClock(c.next_run_at)}`}
+                >
+                  <span className="font-medium tabular-nums text-muted-foreground">
+                    {fmtClock(c.next_run_at)}
                   </span>
-                )}
-              </Link>
+                  <span className="max-w-[14rem] truncate">
+                    {c.name || c.workflow_name || 'unnamed'}
+                  </span>
+                  {lead && c.next_run_at && (
+                    <span className="tabular-nums text-xs font-medium text-primary">
+                      in {fmtUntil(untilMs)}
+                    </span>
+                  )}
+                </Link>
+                <OperatorCode
+                  code={c.workflow_instance_code}
+                  uuid={c.workflow_instance_id}
+                  label={`Upcoming Workflow instance ${c.name || c.workflow_name}`}
+                />
+              </div>
             );
           })}
           <button

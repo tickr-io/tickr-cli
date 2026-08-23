@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { StateBadge } from '@/components/StateBadge';
+import { OperatorCode } from '@/components/OperatorCode';
 import { killConfirmationLabel } from '@/api/normalize';
 import { taskTypeView } from '@/lib/taskType';
 import type { InstanceSnapshot, SnapshotTaskDef, SnapshotTaskInstance } from '@/api/client';
@@ -64,6 +65,13 @@ function InstanceTaskCard({
       <div className="taskdef-head">
         <span className={`taskdef-type ${tt.cls}`} title={tt.title}>{tt.label}</span>
         <span className="taskdef-name">{def.name}</span>
+        {current && (
+          <OperatorCode
+            code={current.task_instance_code}
+            uuid={current.id}
+            label={`Task instance ${current.name}`}
+          />
+        )}
         {current ? (
           <StateBadge state={current.state} reason={current.cancel_reason} />
         ) : (

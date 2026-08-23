@@ -1135,9 +1135,9 @@ async fn chained_replay_rehydrates_through_union_archive_rows() {
     }
     child.projection.triggered_by = Some(ip::TriggerProvenanceView {
         kind: "Replay".to_string(),
-        source_instance: Some(ip::IdentityRef {
+        source_instance: Some(ip::WorkflowInstanceIdentityRef {
             id: parent.id.to_string(),
-            code: String::new(),
+            code: format!("WI-{}", tickr_proto::operator_code(&parent.id)),
         }),
         ..Default::default()
     });

@@ -1,10 +1,11 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, type ReactNode } from 'react';
 import { KeyRound } from 'lucide-react';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { useInstanceContext } from '@/api/hooks';
 import { ApiError, type CtxEntry, type InstanceSnapshot } from '@/api/client';
 import { EmptyState, QueryError, TableLoading } from '@/components/QueryStates';
+import { OperatorCode } from '@/components/OperatorCode';
 
 function EntryRow({ entry }: { entry: CtxEntry }) {
   return (
@@ -39,7 +40,7 @@ function Grouping({
   entries,
   highlight,
 }: {
-  title: string;
+  title: ReactNode;
   description: string;
   entries: CtxEntry[];
   highlight?: boolean;
@@ -135,7 +136,18 @@ export function InstanceContextTab({
           {gates.map((g) => (
             <Grouping
               key={g.signal_id}
-              title={`Gate scope · ${g.signal_id.slice(0, 8)}`}
+              title={
+                <span className="inline-flex flex-wrap items-center gap-1">
+                  Gate scope ·
+                  {g.signal_code ? (
+                    <OperatorCode
+                      code={g.signal_code}
+                      uuid={g.signal_id}
+                      label="Gate Signal"
+                    />
+                  ) : null}
+                </span>
+              }
               description="Captures from the wakeup that satisfied this signal gate."
               entries={g.entries}
             />

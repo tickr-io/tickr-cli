@@ -11,6 +11,7 @@ const iso = (offsetSec: number) => new Date(T0 + offsetSec * 1000).toISOString()
 function fixture(): InstanceSnapshot {
   return {
     id: 'wi1',
+    workflow_instance_code: 'WI-CX8BJJ',
     workflow_id: 'wf1',
     name: 'fixture',
     workflow_name: 'fixture',
@@ -104,6 +105,7 @@ function mkTi(
 ) {
   return {
     id,
+    task_instance_code: `TI-${id}`,
     task_id: taskId,
     name,
     task_type: 'regular',
@@ -184,6 +186,7 @@ function mkLoopTi(
   const firstRun = trans.find((t) => t.to === 'Running');
   return {
     id: 'tiL',
+    task_instance_code: 'TI-CX8BJJ',
     task_id: 't-loop',
     name: 'body',
     task_type: 'regular',

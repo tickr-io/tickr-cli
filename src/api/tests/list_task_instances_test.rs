@@ -73,6 +73,7 @@ async fn archive_query_returns_task_projections_in_completion_order(
 fn snapshot_task(id: Uuid, task_id: Uuid, name: &str, state: &str) -> ip::SnapshotTaskInstance {
     ip::SnapshotTaskInstance {
         id: id.to_string(),
+        task_instance_code: String::new(),
         task_id: task_id.to_string(),
         name: name.to_string(),
         task_type: "RegularTask".to_string(),
@@ -139,8 +140,10 @@ where
 fn task_response(id: &str, state: &str, attempt: u32) -> TaskInstanceResponse {
     TaskInstanceResponse {
         id: id.to_string(),
+        task_instance_code: String::new(),
         task_id: Uuid::new_v4().to_string(),
         workflow_instance_id: Uuid::new_v4().to_string(),
+        workflow_instance_code: String::new(),
         workflow_id: Uuid::new_v4().to_string(),
         name: "t".to_string(),
         task_type: "RegularTask".to_string(),

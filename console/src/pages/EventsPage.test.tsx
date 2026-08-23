@@ -21,6 +21,7 @@ function ev(event_type: string, over: Partial<Event> = {}): Event {
     event_type,
     payload: { [event_type]: {} },
     ...over,
+    server_event_code: over.server_event_code ?? `SE-${String(seqCounter).padStart(6, '0')}`,
   };
 }
 

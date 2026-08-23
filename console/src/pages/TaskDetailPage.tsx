@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { Check, Copy, RotateCcw } from 'lucide-react';
+import { RotateCcw } from 'lucide-react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -16,6 +16,7 @@ import { canResumeFromTask, doomedLabels } from '@/lib/replay';
 import { QueryError, TableLoading, EmptyState } from '@/components/QueryStates';
 import { TaskEventsTab } from '@/components/InstanceEventsTab';
 import { StateBadge } from '@/components/StateBadge';
+import { OperatorCode } from '@/components/OperatorCode';
 import { TaskLogsTab } from '@/components/TaskLogsTab';
 import { TaskContextTab } from '@/components/TaskContextTab';
 import { TaskGatesTab } from '@/components/TaskGatesTab';
@@ -60,24 +61,6 @@ function useNow(intervalMs: number, enabled: boolean): number {
   return now;
 }
 
-function CopyButton({ value, label }: { value: string; label: string }) {
-  const [copied, setCopied] = useState(false);
-  return (
-    <Button
-      variant="ghost"
-      size="sm"
-      className="h-6 w-6 p-0 text-muted-foreground"
-      aria-label={label}
-      onClick={() => {
-        void navigator.clipboard.writeText(value);
-        setCopied(true);
-        setTimeout(() => setCopied(false), 1500);
-      }}
-    >
-      {copied ? <Check size={12} aria-hidden /> : <Copy size={12} aria-hidden />}
-    </Button>
-  );
-}
 
 function StorageIndicator({ storage }: { storage: InstanceSnapshot['storage'] }) {
   return storage === 'live' ? (
@@ -187,11 +170,13 @@ function OverviewTab({
 
   const cells: Array<[string, React.ReactNode]> = [
     [
-      'Task instance id',
-      <span key="id" className="inline-flex items-center gap-1.5">
-        <span className="break-all font-mono text-xs">{taskInstance.id}</span>
-        <CopyButton value={taskInstance.id} label="Copy task instance id" />
-      </span>,
+      'Task instance',
+      <OperatorCode
+        key="id"
+        code={taskInstance.task_instance_code}
+        uuid={taskInstance.id}
+        label={`Task instance ${taskInstance.name}`}
+      />,
     ],
     ['Started', <span key="sa">{fmtDate(taskInstance.started_at)}</span>],
     ['Completed', <span key="ca">{fmtDate(taskInstance.completed_at)}</span>],
@@ -339,6 +324,13 @@ export function TaskDetailPage() {
           {taskInstance?.name ?? 'Task'}
         </h1>
         {taskInstance && (
+          <OperatorCode
+            code={taskInstance.task_instance_code}
+            uuid={taskInstance.id}
+            label={`Task instance ${taskInstance.name}`}
+          />
+        )}
+        {taskInstance && (
           <StateBadge state={taskInstance.state} reason={taskInstance.cancel_reason} />
         )}
         {taskInstance && killConfirmationLabel(taskInstance.kill_confirmation) && (
@@ -406,6 +398,11 @@ export function TaskDetailPage() {
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-3">
+            <OperatorCode
+              code={replayResult.replay_instance_code}
+              uuid={replayResult.replay_instance_id}
+              label="Replay Workflow instance"
+            />
             <div className="flex flex-wrap gap-1.5">
               {doomedLabels(inst.data, replayResult.doomed ?? []).map((code) => (
                 <span

@@ -52,6 +52,8 @@ message InstanceSnapshot {
   map<string, RoutingValueView> routing_variables = 20;
   // Instance version — bumped once per applied Patch, `0` when never patched.
   uint32 version = 21;
+  // Six-character operator correlation code, fully prefixed with `WI-`.
+  string workflow_instance_code = 24;
   // Append-only provenance for every Patch applied to this instance's live
   // graph, oldest first.
   repeated AppliedPatchView applied_patches = 22;
@@ -77,12 +79,21 @@ message TriggerProvenanceView {
   string kind = 1;
   optional string signal_id = 2;
   optional string name = 3;
-  IdentityRef source_instance = 4;
+  WorkflowInstanceIdentityRef source_instance = 4;
   repeated IdentityRef resume_from = 5;
+  // Fully prefixed `SG-` code for `signal_id`; absent when there is no Signal.
+  optional string signal_code = 6;
 }
 
-// A structure's identity as the UI renders it: the full UUID (`id`,
-// authoritative) plus its short identity code (`code`, for display).
+// A Workflow-instance identity in replay provenance. Unlike graph
+// `IdentityRef`, `code` is the fully prefixed six-character `WI-…` projection.
+message WorkflowInstanceIdentityRef {
+  string id = 1;
+  string code = 2;
+}
+
+// One graph structure's identity. Its four-character code retains the existing
+// graph Identity projection and is never an operator entity code.
 message IdentityRef {
   string id = 1;
   string code = 2;
@@ -150,6 +161,8 @@ message SnapshotTaskInstance {
   // Kill-confirmation sub-status, distinct from `state`.
   optional string kill_confirmation = 11;
   repeated StateTransitionView transitions = 12;
+  // Fully prefixed six-character `TI-` operator correlation code.
+  string task_instance_code = 13;
 }
 
 // The instance hypergraph. `start` / `end` identify the synthetic boundary
@@ -223,6 +236,8 @@ message GateView {
   optional uint64 duration_secs = 11;
   // The gate's transition history, oldest first.
   repeated StateTransitionView transitions = 12;
+  // Fully prefixed `SG-` code for `signal_id`; absent when there is no Signal.
+  optional string signal_code = 13;
 }
 
 // A typed routing-variable value: `kind` is the value's type tag
@@ -307,6 +322,8 @@ message ArchivedInstance {
   uint32 version = 20;
   repeated AppliedPatchView applied_patches = 21;
   map<uint32, SnapshotGraph> version_snapshots = 22;
+  // Fully prefixed six-character `WI-` operator correlation code.
+  string workflow_instance_code = 23;
 }
 
 // The slim archive read row for the instances list — the fields the list view
@@ -321,6 +338,8 @@ message ArchivedInstanceRow {
   string state = 5;
   optional string scheduled_at = 6;
   uint64 task_count = 7;
+  // Fully prefixed six-character `WI-` operator correlation code.
+  string workflow_instance_code = 8;
 }
 
 // One archived task instance, projected for the per-instance task list. Carries
@@ -338,4 +357,7 @@ message ArchivedTaskInstance {
   string state = 7;
   optional string executor_id = 8;
   uint32 attempt = 9;
+  // Fully prefixed six-character operator correlation codes.
+  string task_instance_code = 10;
+  string workflow_instance_code = 11;
 }
