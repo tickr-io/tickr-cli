@@ -22,6 +22,7 @@ import {
   STATE_TOKEN,
   TOKEN_VAR,
   normalizeState,
+  semanticTokenForState,
   resolvedGateState,
   type CanonicalState,
   type ResolvedGateState,
@@ -35,14 +36,6 @@ const hsl = (v: string) => `hsl(${v})`;
 // The reserved loop routing variable. DC-0018: a ring draws its control at the
 // center node, not on the producer's badge or as a `continue` chip on every arc.
 const LOOP_CONTROL = 'loop_control';
-
-/** Task-node hue, derived from the one shared state→token table — never an
- * independent hue map. A never-minted task (no state) renders an explicit
- * neutral absence-of-state, *not* a palette key, so giving a state a hue later
- * cannot silently recolour the neutral case. */
-function taskHue(state: string | undefined): string {
-  return state ? hsl(TOKEN_VAR[STATE_TOKEN[normalizeState(state)]]) : hsl(TOKEN_VAR.neutral);
-}
 
 /** A ghost node's outcome hue comes from its ground kind, not an attempt state
  * (nothing ran). Map the projected `ground` string onto the shared canonical
@@ -83,7 +76,14 @@ function hasStateFill(state: string | undefined): boolean {
 
 // The two legend axes read the same tables as the nodes, so a legend swatch
 // can never disagree with the node it explains.
-const TASK_LEGEND: CanonicalState[] = ['scheduled', 'in_progress', 'parked', 'completed', 'failed'];
+const TASK_LEGEND: CanonicalState[] = [
+  'scheduled',
+  'in_progress',
+  'parked',
+  'completed',
+  'failed',
+  'cancelled',
+];
 const GATE_LEGEND: { state: ResolvedGateState; label: string }[] = [
   { state: 'dispatched', label: 'Dispatched' },
   { state: 'satisfied', label: 'Satisfied' },
@@ -751,12 +751,13 @@ export function InstanceGraphTab({
               // `hsl(var(--tok) / a)` in CSS resolves through the shared table);
               // a ghost resolves via its ground kind, a never-minted / neutral
               // node stays unfilled.
-              const tokVar = ghostState
-                ? TOKEN_VAR[STATE_TOKEN[ghostState]]
+              const token = ghostState
+                ? semanticTokenForState(ghostState)
                 : t.state
-                  ? TOKEN_VAR[STATE_TOKEN[normalizeState(t.state)]]
-                  : TOKEN_VAR.neutral;
-              const dotColor = ghostState ? hsl(TOKEN_VAR[STATE_TOKEN[ghostState]]) : taskHue(t.state);
+                  ? semanticTokenForState(normalizeState(t.state), t.cancelReason)
+                  : 'neutral';
+              const tokVar = TOKEN_VAR[token];
+              const dotColor = hsl(tokVar);
               return (
                 <button
                   key={t.id}

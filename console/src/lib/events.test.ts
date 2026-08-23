@@ -86,11 +86,28 @@ describe('describeEvent', () => {
     expect(summary).toBe('SomeFutureEvent');
     expect(chips).toEqual([]);
   });
+
+  it('names workflow cancellation and patch milestones', () => {
+    expect(
+      describeEvent({
+        event_type: 'WorkflowCancelled',
+        payload: { WorkflowCancelled: {} },
+      }).summary,
+    ).toBe('workflow cancelled');
+    expect(
+      describeEvent({
+        event_type: 'WorkflowInstancePatched',
+        payload: { WorkflowInstancePatched: {} },
+      }).summary,
+    ).toBe('workflow instance patched');
+  });
 });
 
 describe('filters', () => {
   it('groups the real vocabulary into Workflow / Task / Gate', () => {
     expect(matchesFilter('WorkflowCompleted', 'Workflow')).toBe(true);
+    expect(matchesFilter('WorkflowCancelled', 'Workflow')).toBe(true);
+    expect(matchesFilter('WorkflowInstancePatched', 'Workflow')).toBe(true);
     expect(matchesFilter('TaskQueued', 'Task')).toBe(true);
     expect(matchesFilter('GateTimeoutFired', 'Gate')).toBe(true);
     expect(matchesFilter('TaskQueued', 'Workflow')).toBe(false);
@@ -118,17 +135,18 @@ describe('event-type map is pinned to the server tenant-visible set', () => {
   // Twin of the server's `tenant_visible_set_is_pinned` tripwire: the UI map
   // keys must be exactly the server's tenant-visible event types. Reclassifying
   // an event type on the wire (either direction) shows up as a diff here, not
-  // as a silently mis-coloured or uncoloured row. `TaskUpdate` is NOT a wire
-  // type and must be absent; the three quiet task phases must be present.
+  // as a silently mis-coloured or uncoloured row. `TickReceived` is system-only;
+  // the two current workflow milestones must be present.
   const TENANT_VISIBLE = [
     'CreateWorkflowInstance',
     'CancelWorkflowInstance',
-    'TickReceived',
     'WorkflowSubmitted',
     'WorkflowInstanceCreated',
     'WorkflowTriggered',
     'WorkflowCompleted',
     'WorkflowFailed',
+    'WorkflowCancelled',
+    'WorkflowInstancePatched',
     'TaskInstanceCreated',
     'TaskQueued',
     'TaskDelivered',
@@ -143,12 +161,15 @@ describe('event-type map is pinned to the server tenant-visible set', () => {
     'GateTimeoutFired',
   ];
 
-  it('keys exactly the 20-type tenant-visible set', () => {
+  it('keys exactly the 21-type tenant-visible set', () => {
     expect(Object.keys(EVENT_CAT).sort()).toEqual([...TENANT_VISIBLE].sort());
   });
 
-  it('drops the invented TaskUpdate key and carries the three real task phases', () => {
+  it('drops system-only/invented keys and carries current workflow and task milestones', () => {
+    expect(EVENT_CAT.TickReceived).toBeUndefined();
     expect(EVENT_CAT.TaskUpdate).toBeUndefined();
+    expect(EVENT_CAT.WorkflowCancelled).toBe('cancel');
+    expect(EVENT_CAT.WorkflowInstancePatched).toBe('workflow');
     expect(EVENT_CAT.TaskDelivered).toBe('task');
     expect(EVENT_CAT.TaskAssigned).toBe('task');
     expect(EVENT_CAT.TaskStarted).toBe('task');
@@ -164,9 +185,13 @@ describe('cross-map palette parity', () => {
     expect(eventToken(eventType)).toBe(STATE_TOKEN[state]);
   });
 
-  it('aligns cancel across both maps (red, not amber)', () => {
-    expect(eventToken('TaskCancelled')).toBe('destructive');
+  it('maps ordinary cancellation to neutral and timeout cancellation to destructive', () => {
+    expect(eventToken('TaskCancelled')).toBe('neutral');
+    expect(eventToken('WorkflowCancelled')).toBe('neutral');
     expect(eventToken('TaskCancelled')).toBe(STATE_TOKEN.cancelled);
+    expect(
+      eventToken('TaskCancelled', { TaskCancelled: { reason: 'Timeout' } }),
+    ).toBe('destructive');
   });
 
   it('resolves GateTimeoutFired red under the unified terminal-failure rule', () => {
@@ -187,10 +212,10 @@ describe('lifecycle colour buckets', () => {
   it('resolves workflow-lifecycle events to the violet bucket', () => {
     for (const t of [
       'CreateWorkflowInstance',
-      'TickReceived',
       'WorkflowSubmitted',
       'WorkflowInstanceCreated',
       'WorkflowTriggered',
+      'WorkflowInstancePatched',
     ]) {
       expect(eventToken(t)).toBe('workflow-lifecycle');
     }

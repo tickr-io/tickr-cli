@@ -4,7 +4,7 @@
 // never invent event types (DC-0007).
 
 import type { Event } from '@/api/client';
-import { STATE_TOKEN, type SemanticToken } from '@/api/normalize';
+import { semanticTokenForState, STATE_TOKEN, type SemanticToken } from '@/api/normalize';
 
 /**
  * Display category — a key-space the event log owns (event-type, not state),
@@ -34,30 +34,25 @@ export type EventCat =
 export const EVENT_CAT: Record<string, EventCat> = {
   CreateWorkflowInstance: 'workflow',
   CancelWorkflowInstance: 'cancel',
-  TickReceived: 'workflow',
   WorkflowSubmitted: 'workflow',
   WorkflowInstanceCreated: 'workflow',
   WorkflowTriggered: 'workflow',
   WorkflowCompleted: 'success',
   WorkflowFailed: 'failure',
+  WorkflowCancelled: 'cancel',
+  WorkflowInstancePatched: 'workflow',
   TaskInstanceCreated: 'task',
   TaskQueued: 'task',
-  // The quiet phase transitions of a task's delivery — neutral so they don't
-  // drown out the events that carry an outcome.
   TaskDelivered: 'task',
   TaskAssigned: 'task',
   TaskStarted: 'task',
   TaskCompleted: 'success',
   TaskFailed: 'failure',
-  // A parked turn is an in-progress, unresolved loop turn — amber `waiting`,
-  // the one event you need to spot, not happy-path neutral.
   TaskParked: 'waiting',
   TaskCancelled: 'cancel',
-  // A dispatched gate is waiting on its signal — the same unresolved amber.
   GateDispatched: 'waiting',
   GateOutcome: 'gate',
-  // A gate expiry kills the edge — terminal-bad, so red under the unified rule.
-  GateTimeoutFired: 'cancel',
+  GateTimeoutFired: 'failure',
 };
 
 /**
@@ -74,12 +69,8 @@ export const EVENT_CAT: Record<string, EventCat> = {
 export type EventLogToken = SemanticToken | 'workflow-lifecycle' | 'task-lifecycle';
 
 /**
- * Category → event-log token. The outcome buckets speak the one shared colour
- * language (`success`/`failure`/`cancel` resolve to the same tokens as the
- * `completed`/`failed`/`cancelled` states, `waiting` to `parked`'s amber, gate
- * to `info`) — guarded by the cross-map parity test. The two quiet lifecycle
- * levels get their own event-log-local hues instead: `workflow` → violet,
- * `task` → cyan, so the two levels read as distinct rather than both neutral.
+ * Category → event-log token. Outcome buckets use the shared status palette;
+ * workflow/task lifecycle retain their event-log-local hues.
  */
 export const EVENT_TOKEN: Record<EventCat, EventLogToken> = {
   workflow: 'workflow-lifecycle',
@@ -87,18 +78,30 @@ export const EVENT_TOKEN: Record<EventCat, EventLogToken> = {
   gate: 'info',
   success: 'success',
   failure: 'destructive',
-  cancel: 'destructive',
+  cancel: 'neutral',
   waiting: 'warning',
 };
 
-/** The event-log token a row resolves into — the single colour source for both
- * the row renderer and the cross-map parity test. Fallback split: an
- * unclassified/unknown type resolves to neutral grey, NOT the task lifecycle
- * colour, so a future unclassified event stays grey rather than being silently
- * painted as a task. */
-export function eventToken(eventType: string): EventLogToken {
+function eventCancelReason(eventType: string, payload: unknown): string | null {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+  const inner = (payload as Record<string, unknown>)[eventType];
+  if (!inner || typeof inner !== 'object' || Array.isArray(inner)) return null;
+  const reason = (inner as Record<string, unknown>).reason;
+  if (typeof reason === 'string') return reason;
+  if (reason && typeof reason === 'object' && !Array.isArray(reason)) {
+    return Object.keys(reason as Record<string, unknown>)[0] ?? null;
+  }
+  return null;
+}
+
+/** Resolve an event through its canonical category and cancellation reason. */
+export function eventToken(eventType: string, payload?: unknown): EventLogToken {
   const cat = EVENT_CAT[eventType];
-  return cat === undefined ? 'neutral' : EVENT_TOKEN[cat];
+  if (cat === undefined) return 'neutral';
+  if (cat === 'cancel') {
+    return semanticTokenForState('cancelled', eventCancelReason(eventType, payload));
+  }
+  return EVENT_TOKEN[cat];
 }
 
 /**
@@ -113,6 +116,7 @@ export const EVENT_STATE_PARITY: ReadonlyArray<[string, keyof typeof STATE_TOKEN
   ['TaskCompleted', 'completed'],
   ['WorkflowFailed', 'failed'],
   ['TaskFailed', 'failed'],
+  ['WorkflowCancelled', 'cancelled'],
   ['TaskCancelled', 'cancelled'],
   ['TaskParked', 'parked'],
 ];
@@ -127,12 +131,13 @@ export type EventFilter = (typeof FILTERS)[number];
 const WORKFLOW_TYPES = new Set([
   'CreateWorkflowInstance',
   'CancelWorkflowInstance',
-  'TickReceived',
   'WorkflowSubmitted',
   'WorkflowInstanceCreated',
   'WorkflowTriggered',
   'WorkflowCompleted',
   'WorkflowFailed',
+  'WorkflowCancelled',
+  'WorkflowInstancePatched',
 ]);
 const TASK_TYPES = new Set([
   'TaskInstanceCreated',
@@ -164,12 +169,13 @@ export function matchesFilter(eventType: string, filter: EventFilter): boolean {
 const SUMMARY: Record<string, string> = {
   CreateWorkflowInstance: 'workflow instance requested',
   CancelWorkflowInstance: 'cancel requested',
-  TickReceived: 'cron tick received',
   WorkflowSubmitted: 'workflow definition submitted',
   WorkflowInstanceCreated: 'workflow instance created',
   WorkflowTriggered: 'workflow triggered',
   WorkflowCompleted: 'workflow completed',
   WorkflowFailed: 'workflow failed',
+  WorkflowCancelled: 'workflow cancelled',
+  WorkflowInstancePatched: 'workflow instance patched',
   TaskInstanceCreated: 'task instance minted',
   TaskQueued: 'task queued for execution',
   TaskDelivered: 'task delivered to executor',

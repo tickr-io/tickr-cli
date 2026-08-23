@@ -31,6 +31,8 @@ export interface LiveTaskNodeView {
   routingVars: string[];
   /** Latest attempt's substrate state; undefined = never minted (neutral). */
   state?: string;
+  /** Cancel provenance for the reason-aware canonical status resolver. */
+  cancelReason?: string;
   /** Latest attempt's derived start, for the running elapsed tick. */
   startedAt?: string;
   /** Latest attempt's derived completion (first terminal transition), for the
@@ -142,6 +144,7 @@ export function buildInstanceGraphModel(
     {
       id: string;
       state: string;
+      cancel_reason?: string | null;
       started_at?: string | null;
       completed_at?: string | null;
       attempt: number;
@@ -154,6 +157,7 @@ export function buildInstanceGraphModel(
       currentByTask.set(ti.task_id, {
         id: ti.id,
         state: ti.state,
+        cancel_reason: ti.cancel_reason,
         started_at: ti.started_at,
         completed_at: ti.completed_at,
         attempt: ti.attempt,
@@ -183,6 +187,7 @@ export function buildInstanceGraphModel(
       nix: def?.nix_expression_path ?? '',
       routingVars: routingVarNames(def?.routing_vars),
       state: cur?.state,
+      cancelReason: cur?.cancel_reason ?? undefined,
       startedAt: cur?.started_at ?? undefined,
       completedAt: cur?.completed_at ?? undefined,
       running: cur?.state === 'Running',

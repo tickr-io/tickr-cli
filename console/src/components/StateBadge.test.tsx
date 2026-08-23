@@ -23,6 +23,7 @@ const CASES: Array<{
   { state: 'in_progress', raw: 'InProgress', label: 'In progress', classFragment: 'bg-info' },
   { state: 'completed', raw: 'Completed', label: 'Completed', classFragment: 'bg-success' },
   { state: 'failed', raw: 'Failed', label: 'Failed', classFragment: 'bg-destructive' },
+  { state: 'cancelled', raw: 'Cancelled', label: 'Cancelled', classFragment: 'bg-secondary' },
   { state: 'killed', raw: 'Killed', label: 'Killed', classFragment: 'bg-destructive' },
   // timed_out is a terminal failure — red, matching the day-clock fold and the
   // graph/timeline hue (all derive from the one STATE_TOKEN row).
@@ -43,6 +44,8 @@ describe('DC-0001 status map', () => {
     expect(STATE_BADGE.completed).toBe('success');
     expect(STATE_BADGE.failed).toBe('destructive');
     expect(STATE_BADGE.killed).toBe('destructive');
+    expect(STATE_BADGE.cancelled).toBe('secondary');
+    expect(STATE_TOKEN.cancelled).toBe('neutral');
   });
 
   it('colours timed_out as a terminal failure (red), matching the day-clock fold', () => {
@@ -80,30 +83,28 @@ describe('StateBadge', () => {
     expect(screen.getByText(STATE_LABEL.unknown)).toBeInTheDocument();
   });
 
-  // A cancelled task always wears the terminal-failure token (red); the LABEL
-  // varies with the CancelReason so an operator reads the exact cause.
-  const CANCEL_CASES: Array<{ reason: string; label: string }> = [
-    { reason: 'User', label: 'Cancelled' },
-    { reason: 'Dependency', label: 'Skipped' },
-    { reason: 'External', label: 'Cancelled (signal)' },
-    { reason: 'Executor', label: 'Cancelled' },
-    { reason: 'Timeout', label: 'Timed out' },
+  const CANCEL_CASES: Array<{ reason: string; label: string; classFragment: string }> = [
+    { reason: 'User', label: 'Cancelled', classFragment: 'bg-secondary' },
+    { reason: 'Dependency', label: 'Skipped', classFragment: 'bg-secondary' },
+    { reason: 'External', label: 'Cancelled (signal)', classFragment: 'bg-secondary' },
+    { reason: 'Executor', label: 'Cancelled', classFragment: 'bg-secondary' },
+    { reason: 'Timeout', label: 'Timed out', classFragment: 'bg-destructive' },
   ];
   it.each(CANCEL_CASES)(
-    'renders a Cancelled task with the $reason-driven label in the terminal-failure hue',
-    ({ reason, label }) => {
+    'renders a Cancelled task with the $reason-driven canonical label and color',
+    ({ reason, label, classFragment }) => {
       const { unmount } = render(<StateBadge state="Cancelled" reason={reason} />);
       const badge = screen.getByText(label);
       expect(badge).toBeInTheDocument();
-      expect(badge.className).toContain('bg-destructive');
+      expect(badge.className).toContain(classFragment);
       unmount();
     },
   );
 
-  it('falls back to the plain Cancelled label when no reason is supplied', () => {
+  it('falls back to neutral plain Cancelled when no reason is supplied', () => {
     render(<StateBadge state="Cancelled" />);
     const badge = screen.getByText('Cancelled');
     expect(badge).toBeInTheDocument();
-    expect(badge.className).toContain('bg-destructive');
+    expect(badge.className).toContain('bg-secondary');
   });
 });

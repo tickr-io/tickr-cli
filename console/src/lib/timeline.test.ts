@@ -175,7 +175,12 @@ type Tr = { from: string; to: string; at: string };
 
 /** A task instance with an explicit transition history — the loop-body shape:
  * one instance re-queued across turns, so many Running/Parked windows. */
-function mkLoopTi(state: string, trans: Tr[], completed: string | null): SnapshotTaskInstance {
+function mkLoopTi(
+  state: string,
+  trans: Tr[],
+  completed: string | null,
+  cancelReason?: string,
+): SnapshotTaskInstance {
   const firstRun = trans.find((t) => t.to === 'Running');
   return {
     id: 'tiL',
@@ -183,6 +188,7 @@ function mkLoopTi(state: string, trans: Tr[], completed: string | null): Snapsho
     name: 'body',
     task_type: 'regular',
     state,
+    cancel_reason: cancelReason,
     executor_id: null,
     attempt: 0,
     started_at: firstRun?.at ?? null,
@@ -261,6 +267,28 @@ describe('buildTimelineModel — loop-body parked spans', () => {
     const closing = segs.find((s) => s.outcome === 'Failed')!;
     expect(closing.state).toBe('Running');
     expect(closing.token).toBe('destructive');
+  });
+
+  it('renders ordinary cancellation neutral and timeout cancellation destructive', () => {
+    const trans: Tr[] = [
+      { from: 'Assigned', to: 'Running', at: iso(10) },
+      { from: 'Running', to: 'Parked', at: iso(20) },
+      { from: 'Parked', to: 'Queued', at: iso(25) },
+      { from: 'Queued', to: 'Assigned', at: iso(27) },
+      { from: 'Assigned', to: 'Running', at: iso(30) },
+      { from: 'Running', to: 'Cancelled', at: iso(40) },
+    ];
+    for (const [reason, expected] of [
+      ['User', 'neutral'],
+      ['Timeout', 'destructive'],
+    ] as const) {
+      const row = buildTimelineModel(
+        loopSnap(mkLoopTi('Cancelled', trans, iso(40), reason)),
+        now,
+      ).rows.find((candidate) => candidate.kind === 'task')!;
+      expect(row.cancelReason).toBe(reason);
+      expect(row.segments!.find((segment) => segment.outcome === 'Cancelled')!.token).toBe(expected);
+    }
   });
 
   it('keeps Parked amber live-at-now (intermediate), with no terminal marker', () => {

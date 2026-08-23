@@ -100,16 +100,11 @@ export const STATE_LABEL: Record<CanonicalState, string> = {
   unknown: 'Unknown',
 };
 
-/**
- * Reason-driven label for a cancelled task. A cancelled task always wears the
- * terminal-failure token (red) — the colour is the outcome channel — but its
- * LABEL varies with the `CancelReason` so an operator reads the exact cause: a
- * user cancel is "Cancelled", a dependency-cascade cancel reads "Skipped", an
- * external-signal cancel "Cancelled (signal)", and a timeout keeps its
- * established "Timed out" badge even though it is terminally cancelled
- * underneath. An absent / unrecognised reason falls back to the plain
- * "Cancelled" label.
- */
+/** Reason-driven label for a cancelled task. Ordinary cancellation is neutral,
+ * while `Timeout` canonically projects to the destructive `timed_out` outcome.
+ * The label follows the same reason input: user/executor cancellation reads
+ * "Cancelled", dependency cancellation reads "Skipped", external cancellation
+ * reads "Cancelled (signal)", and timeout reads "Timed out". */
 export const CANCEL_REASON_LABEL: Record<string, string> = {
   User: 'Cancelled',
   Dependency: 'Skipped',
@@ -146,43 +141,44 @@ export type BadgeVariant =
   | 'info';
 
 /**
- * The shared semantic-token vocabulary every status surface resolves into.
- * `neutral` is slate (an absence-of-status hue), the others map 1:1 to the
+ * `neutral` is the shared slate token; the others map 1:1 to the
  * `--success` / `--info` / `--warning` / `--destructive` CSS tokens.
  */
 export type SemanticToken = 'success' | 'info' | 'warning' | 'destructive' | 'neutral';
 
 /**
- * THE single state→colour source. Every state-coloured surface — the graph
- * node hue (here), the legend, and (per its own slice) the state badge variant
- * — derives from this one table rather than carrying an independent state→colour
- * map, so cross-surface state colour cannot drift. Giving a state a hue means
- * editing exactly this row; a never-minted task is *not* a key here — it renders
- * an explicit neutral absence-of-state in the consumer, so it can never be
- * silently recoloured by a future row.
+ * The base canonical state→colour source. Ordinary cancellation is neutral;
+ * timeout cancellation is the one reason-aware override applied by
+ * `semanticTokenForState`. A never-minted task is not a key here — consumers
+ * render that absence explicitly as neutral.
  */
 export const STATE_TOKEN: Record<CanonicalState, SemanticToken> = {
-  // amber = unresolved (the run is still in motion / waiting).
   scheduled: 'warning',
   pending: 'neutral',
   queued: 'neutral',
   in_progress: 'info',
   parked: 'warning',
   completed: 'success',
-  // red = terminal-failure. `timed_out` is a terminal failure (the day-clock
-  // already folds it to `failed`), so it wears red here too — colour is the
-  // outcome channel, the badge/label carries the exact `Timed out` type.
   failed: 'destructive',
-  cancelled: 'destructive',
+  cancelled: 'neutral',
   killed: 'destructive',
   timed_out: 'destructive',
   skipped: 'neutral',
   unknown: 'neutral',
 };
 
-/** Semantic token → the `hsl(var(--…))` colour it renders as. `neutral` is the
- * muted-foreground slate shared by absence-of-status everywhere. */
-export const TOKEN_VAR: Record<SemanticToken, string> = {
+/** Resolve the sole reason-sensitive status rule shared by every surface. */
+export function semanticTokenForState(
+  state: CanonicalState,
+  cancelReason?: string | null,
+): SemanticToken {
+  return state === 'cancelled' && cancelReason === 'Timeout'
+    ? STATE_TOKEN.timed_out
+    : STATE_TOKEN[state];
+}
+
+/** Semantic token → its theme-aware CSS variable. */
+export const TOKEN_VAR: Record<SemanticToken, `var(--${string})`> = {
   success: 'var(--success)',
   info: 'var(--info)',
   warning: 'var(--warning)',
@@ -191,18 +187,14 @@ export const TOKEN_VAR: Record<SemanticToken, string> = {
 };
 
 /** The four resolved gate states the live graph colours (a gate that is still
- * `Idle` wears its bare kind hue, with no state swatch). A second axis from the
- * task-state palette but resolving into the same token vocabulary. */
+ * `Idle` wears its bare kind hue, with no state swatch). */
 export type ResolvedGateState = 'dispatched' | 'satisfied' | 'rejected' | 'cancelled';
 
 export const GATE_STATE_TOKEN: Record<ResolvedGateState, SemanticToken> = {
-  // Dispatched = waiting on a signal — amber, the same unresolved hue as a
-  // parked task; rendered with a loud pulse by the consumer so a run parked on
-  // a gate reads as stuck even when nothing is running.
   dispatched: 'warning',
   satisfied: 'success',
   rejected: 'destructive',
-  cancelled: 'destructive',
+  cancelled: 'neutral',
 };
 
 const RESOLVED_GATE_STATES = new Set<string>(['dispatched', 'satisfied', 'rejected', 'cancelled']);
@@ -216,9 +208,8 @@ export function resolvedGateState(raw: string): ResolvedGateState | null {
 
 /**
  * Semantic token → badge variant. The badge palette resolves through the same
- * token vocabulary as every other status surface; `neutral` (any
- * absence-of-status state) renders as the slate `secondary` fill, matching the
- * muted-foreground neutral used by the graph and timeline.
+ * token vocabulary as every other status surface; `neutral` renders as the
+ * slate `secondary` fill matching `--muted-foreground`.
  */
 const TOKEN_BADGE: Record<SemanticToken, BadgeVariant> = {
   success: 'success',
@@ -228,14 +219,18 @@ const TOKEN_BADGE: Record<SemanticToken, BadgeVariant> = {
   neutral: 'secondary',
 };
 
-/**
- * DC-0001 status colour semantics. NOT an independent state→colour map — it is
- * `STATE_TOKEN` resolved through `TOKEN_BADGE`, so the badge variant and the
- * graph/timeline hue are derived from the one canonical state→token table and
- * cannot drift apart (the cross-axis state-colour agreement is structural, not
- * a test). Giving a state a colour means editing exactly one row of
- * `STATE_TOKEN`; this table follows for free.
- */
+/** Resolve a badge through the same reason-aware canonical token path. */
+export function badgeVariantForState(
+  state: CanonicalState,
+  cancelReason?: string | null,
+): BadgeVariant {
+  return TOKEN_BADGE[semanticTokenForState(state, cancelReason)];
+}
+
+/** Base state-only badge map retained for consumers without cancellation reason. */
 export const STATE_BADGE: Record<CanonicalState, BadgeVariant> = Object.fromEntries(
-  (Object.keys(STATE_TOKEN) as CanonicalState[]).map((s) => [s, TOKEN_BADGE[STATE_TOKEN[s]]]),
+  (Object.keys(STATE_TOKEN) as CanonicalState[]).map((state) => [
+    state,
+    badgeVariantForState(state),
+  ]),
 ) as Record<CanonicalState, BadgeVariant>;

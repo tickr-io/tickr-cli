@@ -8,7 +8,12 @@
  */
 
 import type { InstanceSnapshot, GateView, SnapshotTaskInstance } from '@/api/client';
-import { normalizeState, STATE_TOKEN, type CanonicalState, type SemanticToken } from '@/api/normalize';
+import {
+  normalizeState,
+  semanticTokenForState,
+  type CanonicalState,
+  type SemanticToken,
+} from '@/api/normalize';
 import { gateLabel } from './instanceGraph';
 
 export type TimelineRowKind = 'task' | 'gate' | 'cancelled';
@@ -42,6 +47,8 @@ export interface TimelineRow {
    * a TaskState/WorkflowState word for tasks, a GateState word for gates,
    * `Cancelled` for never-minted cascade casualties. */
   outcome: string;
+  /** Cancel provenance used by the reason-aware canonical status resolver. */
+  cancelReason?: string | null;
   /** 0-indexed attempt for task rows with retries. */
   attempt?: number;
   /** Per-window slices for a loop body (one instance, many Running/Parked
@@ -118,22 +125,22 @@ function deriveSegments(ti: SnapshotTaskInstance): TimelineSegment[] {
       // Parked is amber in every lifecycle position — the Running override
       // below never fires here, so there is no amber→green flip on teardown.
       parkedSeen = true;
-      token = STATE_TOKEN[normalizeState(state)];
+      token = semanticTokenForState(normalizeState(state), ti.cancel_reason);
     } else if (normalizeState(state) === 'in_progress') {
       // A Running window adopts its closing transition's terminal colour
       // (Completed → green / Failed → red); otherwise it stays blue (closes
       // into a park, or is live at now).
       if (close && isTerminalWord(close.to)) {
-        token = STATE_TOKEN[normalizeState(close.to)];
+        token = semanticTokenForState(normalizeState(close.to), ti.cancel_reason);
         outcome = close.to;
       } else {
-        token = STATE_TOKEN[normalizeState(state)];
+        token = semanticTokenForState(normalizeState(state), ti.cancel_reason);
       }
     } else if (REDISPATCH.has(state)) {
       if (!parkedSeen) continue; // pre-first-run startup draws nothing
       token = 'warning'; // loop hand-off time, amber like the park it latched behind
     } else {
-      token = STATE_TOKEN[normalizeState(state)];
+      token = semanticTokenForState(normalizeState(state), ti.cancel_reason);
     }
     segs.push({ state, start, end: close ? ms(close.at) : null, token, outcome });
   }
@@ -156,7 +163,7 @@ function terminalMarker(
   if (normalizeState(last.outcome) === normalizeState(ti.state)) return undefined;
   const at = last.end ?? ms(ti.completed_at);
   if (at == null) return undefined;
-  return { at, token: STATE_TOKEN[normalizeState(ti.state)] };
+  return { at, token: semanticTokenForState(normalizeState(ti.state), ti.cancel_reason) };
 }
 
 function gateLane(gate: GateView, edgeId: string, index: number): TimelineRow | null {
@@ -202,6 +209,7 @@ export function buildTimelineModel(snapshot: InstanceSnapshot, nowMs: number): T
       start,
       end: end ?? (ti.state === 'Running' ? null : ms(ti.transitions.at(-1)?.at) ?? null),
       outcome: ti.state,
+      cancelReason: ti.cancel_reason,
       attempt: ti.attempt,
       ...(segments.length ? { segments } : {}),
       ...(marker ? { terminalMarker: marker } : {}),

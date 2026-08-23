@@ -40,7 +40,7 @@ export function EventRow({
   nowMs: number;
   isNew: boolean;
 }) {
-  const token = eventToken(ev.event_type);
+  const token = eventToken(ev.event_type, ev.payload);
   const { summary, chips } = describeEvent(ev);
   return (
     <div

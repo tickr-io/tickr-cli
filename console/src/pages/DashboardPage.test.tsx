@@ -71,6 +71,9 @@ describe('DashboardPage stat list', () => {
     expect(within(statRow(/Completed/)).getByText('2')).toBeInTheDocument();
     expect(within(statRow(/Failed/)).getByText('1')).toBeInTheDocument();
     expect(within(statRow(/Cancelled/)).getByText('1')).toBeInTheDocument();
+    expect((statRow(/Cancelled/).querySelector('span') as HTMLElement).style.backgroundColor).toBe(
+      'hsl(var(--muted-foreground))',
+    );
   });
 
   it('toggles a status off the dial when its row is clicked', () => {

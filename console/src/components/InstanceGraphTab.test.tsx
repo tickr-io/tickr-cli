@@ -29,13 +29,14 @@ function mkDef(id: string, name: string) {
   };
 }
 
-function mkTi(id: string, taskId: string, state: string) {
+function mkTi(id: string, taskId: string, state: string, cancelReason?: string) {
   return {
     id,
     task_id: taskId,
     name: taskId,
     task_type: 'regular',
     state,
+    cancel_reason: cancelReason,
     executor_id: null,
     attempt: 0,
     started_at: '2026-06-12T10:00:00Z',
@@ -131,6 +132,20 @@ describe('InstanceGraphTab', () => {
       expect(dotBg(container, taskId)).toBe(legendBg(container, state));
       expect(dotBg(container, taskId)).not.toBe('');
     }
+  });
+
+  it('renders ordinary cancellation muted and timeout cancellation destructive', () => {
+    const ordinary = fixture();
+    ordinary.task_instances[3] = mkTi('ti-d', 'D', 'Cancelled', 'User');
+    const ordinaryView = renderTab(ordinary);
+    expect(dotBg(ordinaryView.container, 'D')).toBe(legendBg(ordinaryView.container, 'cancelled'));
+    expect(dotBg(ordinaryView.container, 'D')).toBe(legendBg(ordinaryView.container, 'never-minted'));
+    ordinaryView.unmount();
+
+    const timeout = fixture();
+    timeout.task_instances[3] = mkTi('ti-d', 'D', 'Cancelled', 'Timeout');
+    const timeoutView = renderTab(timeout);
+    expect(dotBg(timeoutView.container, 'D')).toBe(legendBg(timeoutView.container, 'failed'));
   });
 
   it('renders a never-minted task neutral, distinct from any active state', () => {

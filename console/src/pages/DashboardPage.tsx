@@ -24,27 +24,28 @@ import {
   type ClockStatus,
   type SeriesDescriptor,
 } from '@/charts/clock';
-import { clockBucketForState, STATE_LABEL } from '@/api/normalize';
+import { clockBucketForState, semanticTokenForState, STATE_LABEL, TOKEN_VAR } from '@/api/normalize';
 import type { ClockInstance } from '@/api/client';
 import { cn } from '@/lib/utils';
 
-// DC-0001 status colors. The dial draws curves in these; the stat list dots
-// reuse them. in_progress is info/blue, never the brand teal (--primary).
+// The dial and stat list resolve through DC-0001's canonical state palette.
+const statusColor = (state: ClockStatus) => TOKEN_VAR[semanticTokenForState(state)];
+
 const STATUS_SERIES: SeriesDescriptor<ClockStatus>[] = [
-  { key: 'completed', label: 'Completed', color: 'var(--success)' },
-  { key: 'in_progress', label: 'In progress', color: 'var(--info)' },
-  { key: 'scheduled', label: 'Scheduled', color: 'var(--warning)' },
-  { key: 'failed', label: 'Failed', color: 'var(--destructive)', pattern: 'dashed' },
-  { key: 'cancelled', label: 'Cancelled', color: 'var(--destructive)', pattern: 'dotted' },
+  { key: 'completed', label: 'Completed', color: statusColor('completed') },
+  { key: 'in_progress', label: 'In progress', color: statusColor('in_progress') },
+  { key: 'scheduled', label: 'Scheduled', color: statusColor('scheduled') },
+  { key: 'failed', label: 'Failed', color: statusColor('failed'), pattern: 'dashed' },
+  { key: 'cancelled', label: 'Cancelled', color: statusColor('cancelled'), pattern: 'dotted' },
 ];
 
 // Stat-list rows, in DC-0008 reading order.
 const STAT_ROWS: { key: ClockStatus; label: string; color: string }[] = [
-  { key: 'in_progress', label: 'In progress', color: 'var(--info)' },
-  { key: 'scheduled', label: 'Scheduled', color: 'var(--warning)' },
-  { key: 'completed', label: 'Completed', color: 'var(--success)' },
-  { key: 'failed', label: 'Failed', color: 'var(--destructive)' },
-  { key: 'cancelled', label: 'Cancelled', color: 'var(--destructive)' },
+  { key: 'in_progress', label: 'In progress', color: statusColor('in_progress') },
+  { key: 'scheduled', label: 'Scheduled', color: statusColor('scheduled') },
+  { key: 'completed', label: 'Completed', color: statusColor('completed') },
+  { key: 'failed', label: 'Failed', color: statusColor('failed') },
+  { key: 'cancelled', label: 'Cancelled', color: statusColor('cancelled') },
 ];
 
 type ViewMode = 'live' | 'past' | 'future';

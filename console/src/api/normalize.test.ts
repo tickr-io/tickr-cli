@@ -4,6 +4,7 @@ import {
   clockBucketForState,
   cancelledLabel,
   killConfirmationLabel,
+  semanticTokenForState,
   STATE_LABEL,
 } from './normalize';
 
@@ -27,8 +28,7 @@ describe('normalizeState keeps the substrate vocabulary canonical', () => {
 });
 
 describe('cancelledLabel maps a CancelReason to a reason-driven label', () => {
-  // The state stays `cancelled` (terminal-failure token); only the label
-  // varies with the reason so the cause reads without guessing.
+  // Labels and semantic tokens consume the same cancellation provenance.
   it('renders the reason-specific label for each CancelReason', () => {
     expect(cancelledLabel('User')).toBe('Cancelled');
     expect(cancelledLabel('Dependency')).toBe('Skipped');
@@ -41,6 +41,15 @@ describe('cancelledLabel maps a CancelReason to a reason-driven label', () => {
     expect(cancelledLabel(null)).toBe(STATE_LABEL.cancelled);
     expect(cancelledLabel(undefined)).toBe(STATE_LABEL.cancelled);
     expect(cancelledLabel('bogus')).toBe(STATE_LABEL.cancelled);
+  });
+});
+
+describe('semanticTokenForState resolves cancellation canonically', () => {
+  it('maps ordinary cancellation to neutral and timeout cancellation to destructive', () => {
+    expect(semanticTokenForState('cancelled')).toBe('neutral');
+    expect(semanticTokenForState('cancelled', 'User')).toBe('neutral');
+    expect(semanticTokenForState('cancelled', 'Dependency')).toBe('neutral');
+    expect(semanticTokenForState('cancelled', 'Timeout')).toBe('destructive');
   });
 });
 

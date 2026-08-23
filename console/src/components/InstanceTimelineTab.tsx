@@ -1,7 +1,14 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { buildTimelineModel, type TimelineRow } from '@/lib/timeline';
-import { normalizeState, TOKEN_VAR, type CanonicalState, type SemanticToken } from '@/api/normalize';
+import {
+  GATE_STATE_TOKEN,
+  normalizeState,
+  resolvedGateState,
+  semanticTokenForState,
+  TOKEN_VAR,
+  type SemanticToken,
+} from '@/api/normalize';
 import type { InstanceSnapshot } from '@/api/client';
 
 /** Resolve a shared semantic token to its `hsl(var(--…))` fill — the same path
@@ -10,24 +17,13 @@ function tokenColor(token: SemanticToken): string {
   return `hsl(${TOKEN_VAR[token]})`;
 }
 
-/** Bar color by outcome — DC-0001 status hues only, via the shared mapping. */
+/** Bar color by outcome — DC-0001's shared canonical palette only. */
 function barColor(row: TimelineRow): string {
   if (row.kind === 'gate') {
-    // Gate lanes: waiting = amber, satisfied = green, rejected/cancelled = red.
-    const s = row.outcome.toLowerCase();
-    if (s === 'satisfied') return 'hsl(var(--success))';
-    if (s === 'rejected') return 'hsl(var(--destructive))';
-    if (s === 'cancelled') return 'hsl(var(--destructive) / .55)';
-    return 'hsl(var(--warning))';
+    const state = resolvedGateState(row.outcome);
+    return tokenColor(state ? GATE_STATE_TOKEN[state] : 'warning');
   }
-  const canonical: CanonicalState = normalizeState(row.outcome);
-  const map: Partial<Record<CanonicalState, string>> = {
-    completed: 'hsl(var(--success))',
-    failed: 'hsl(var(--destructive))',
-    cancelled: 'hsl(var(--destructive) / .55)',
-    in_progress: 'hsl(var(--info))',
-  };
-  return map[canonical] ?? 'hsl(var(--muted-foreground))';
+  return tokenColor(semanticTokenForState(normalizeState(row.outcome), row.cancelReason));
 }
 
 function fmtDur(ms: number): string {
