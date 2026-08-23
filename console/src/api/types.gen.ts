@@ -24,6 +24,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/compaction/quarantine": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List tenant-scoped Compaction quarantine records */
+        get: operations["list_compaction_quarantine_handler"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/compaction/quarantine/{id}/redrive": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Idempotently request redrive of one quarantined Compaction delivery */
+        post: operations["redrive_compaction_quarantine_handler"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/dashboard/clock": {
         parameters: {
             query?: never;
@@ -136,6 +170,23 @@ export interface paths {
          * @description Public API contract.
          */
         get: operations["get_patch_source_handler"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List terminal Workflow runs */
+        get: operations["list_terminal_runs_handler"];
         put?: never;
         post?: never;
         delete?: never;
@@ -671,6 +722,36 @@ export interface components {
             protocol: components["schemas"]["HealthProtocolIdentity"];
             status: components["schemas"]["ComponentStatus"];
         };
+        CompactionQuarantinePageResponse: {
+            items: components["schemas"]["CompactionQuarantineResponse"][];
+            next_cursor?: string | null;
+        };
+        CompactionQuarantineResponse: {
+            /** Format: int64 */
+            attempts: number;
+            error_fingerprint: string;
+            failure_class: string;
+            first_seen_at: string;
+            id: string;
+            last_seen_at: string;
+            latest_error: string;
+            payload_digest: string;
+            redrive_completed_at?: string | null;
+            redrive_error?: string | null;
+            redrive_id?: string | null;
+            redrive_requested_at?: string | null;
+            redrive_started_at?: string | null;
+            source: string;
+            source_reference: string;
+            state: string;
+            tenant_id: string;
+            workflow_instance_id?: string | null;
+        };
+        CompactionRedriveResponse: {
+            id: string;
+            redrive_id: string;
+            state: string;
+        };
         /** @description Public API contract. */
         ComponentHealth: {
             detail: string;
@@ -1184,6 +1265,21 @@ export interface components {
             /** Format: int64 */
             workflow_count: number;
         };
+        TerminalRunResponse: {
+            archived_at: string;
+            id: string;
+            name: string;
+            scheduled_at?: string | null;
+            state: string;
+            task_count: number;
+            workflow_id: string;
+            /** Format: int64 */
+            workflow_version: number;
+        };
+        TerminalRunsPageResponse: {
+            items: components["schemas"]["TerminalRunResponse"][];
+            next_cursor?: string | null;
+        };
         /** @description Public API contract. */
         Trigger: {
             Cron: string;
@@ -1326,6 +1422,97 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HelloResponse"];
                 };
+            };
+        };
+    };
+    list_compaction_quarantine_handler: {
+        parameters: {
+            query?: {
+                state?: string | null;
+                cursor?: string | null;
+                limit?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Public API contract. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CompactionQuarantinePageResponse"];
+                };
+            };
+            /** @description Public API contract. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    redrive_compaction_quarantine_handler: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Public API contract. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Public API contract. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CompactionRedriveResponse"];
+                };
+            };
+            /** @description Public API contract. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CompactionRedriveResponse"];
+                };
+            };
+            /** @description Public API contract. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Public API contract. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Public API contract. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Public API contract. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -1502,6 +1689,47 @@ export interface operations {
             };
             /** @description Public API contract. */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Public API contract. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    list_terminal_runs_handler: {
+        parameters: {
+            query?: {
+                workflow_id?: string | null;
+                state?: string | null;
+                scheduled_from?: string | null;
+                scheduled_to?: string | null;
+                cursor?: string | null;
+                limit?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Public API contract. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TerminalRunsPageResponse"];
+                };
+            };
+            /** @description Public API contract. */
+            400: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -46,6 +46,7 @@ use tickr_proto::{
         AcceptOutcome, LogExit, LogRecordIdentity, LogRecordSubmission, LogStreamIdentity,
         ReplayedLogRecord, TerminalOutcome,
     },
+    coord::CompactionStaging,
     instance::SnapshotTaskInstance,
 };
 use uuid::Uuid;
@@ -464,7 +465,7 @@ async fn real_redis_compaction_laws_cover_staging_redelivery_archive_pressure_an
     );
     capability.restore();
     assert_eq!(
-        staging.stage(lost_reply_payload).await?,
+        staging.stage(lost_reply_payload.clone()).await?,
         RedisCompactionStageOutcome::ReplayedPending
     );
 
@@ -599,6 +600,20 @@ async fn real_redis_compaction_laws_cover_staging_redelivery_archive_pressure_an
             .await?,
         ScopeReadOutcome::Archived(_)
     ));
+
+    let poison = CompactionStaging::next(&staging)
+        .await
+        .map_err(anyhow::Error::msg)?
+        .expect("second staged envelope is delivered for quarantine");
+    assert_eq!(poison.payload(), lost_reply_payload.as_slice());
+    poison.quarantine().await.map_err(anyhow::Error::msg)?;
+    let after_quarantine = staging.quota_state().await?;
+    assert_eq!(after_quarantine.staged_envelopes, 0);
+    assert_eq!(after_quarantine.pending_deliveries, 0);
+    assert_eq!(
+        staging.stage(lost_reply_payload).await?,
+        RedisCompactionStageOutcome::Staged
+    );
 
     let mut pressure_config = RedisCompactionStagingConfig::new(&namespace, "pressure-consumer");
     pressure_config.max_payload_bytes = NonZeroUsize::new(5 * 1024).expect("non-zero");

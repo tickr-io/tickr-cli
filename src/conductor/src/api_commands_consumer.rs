@@ -485,6 +485,9 @@ async fn handle(state: &impl ApiCommandDispatchState, payload: &[u8]) -> api::Ap
         Some(api::api_command_request::Body::Patch(req)) => dispatch_patch(state, req).await,
         Some(api::api_command_request::Body::Replay(req)) => dispatch_replay(state, req).await,
         Some(api::api_command_request::Body::Ping(_)) => dispatch_ping(),
+        Some(api::api_command_request::Body::CompactionRedrive(req)) => {
+            dispatch_compaction_redrive(state, req).await
+        }
         None => unsupported_response(),
     }
 }
@@ -496,7 +499,78 @@ pub async fn handle_local_request(state: &impl ApiCommandDispatchState, payload:
     handle(state, payload).await.encode_to_vec()
 }
 
-/// Reply to a Ping with a side-effect-free 200 ack. The Ping is an explicit
+/// Record one tenant-scoped, idempotent operator redrive request through the
+/// Conductor-owned writer. The selected Compaction drain performs the durable
+/// restage; this command never bypasses the formation adapter.
+async fn dispatch_compaction_redrive(
+    state: &impl ApiCommandDispatchState,
+    request: api::CompactionRedriveRequest,
+) -> api::ApiCommandResponse {
+    use tickr_migrations::compaction_quarantine_repository::CompactionRedriveRequestOutcome;
+
+    let quarantine_id = match Uuid::parse_str(&request.quarantine_id) {
+        Ok(id) => id,
+        Err(error) => {
+            return error_response(
+                400,
+                api::CommandErrorCode::BadRequest,
+                format!("invalid Compaction quarantine id: {error}"),
+            );
+        }
+    };
+    let idempotency_key = request.idempotency_key.trim();
+    if idempotency_key.is_empty() || idempotency_key.len() > 256 {
+        return error_response(
+            400,
+            api::CommandErrorCode::BadRequest,
+            "Compaction redrive requires a 1..=256 byte idempotency key".to_owned(),
+        );
+    }
+    match state
+        .repositories()
+        .request_compaction_redrive(
+            tickr_proto::TenantId::from_env(),
+            quarantine_id,
+            idempotency_key,
+            Utc::now(),
+        )
+        .await
+    {
+        Ok(outcome @ CompactionRedriveRequestOutcome::Requested(_))
+        | Ok(outcome @ CompactionRedriveRequestOutcome::Idempotent(_)) => {
+            let (status_code, record) = match outcome {
+                CompactionRedriveRequestOutcome::Requested(record) => (202, record),
+                CompactionRedriveRequestOutcome::Idempotent(record) => (200, record),
+                _ => unreachable!("matched requested or idempotent redrive"),
+            };
+            api::ApiCommandResponse {
+                status_code,
+                payload: Some(api::api_command_response::Payload::CompactionRedrive(
+                    api::CompactionRedrivePayload {
+                        requested: true,
+                        redrive_id: record
+                            .redrive_id
+                            .expect("requested redrive has durable identity")
+                            .to_string(),
+                        state: record.state.as_str().to_owned(),
+                    },
+                )),
+            }
+        }
+        Ok(CompactionRedriveRequestOutcome::NotFound) => error_response(
+            404,
+            api::CommandErrorCode::NotFound,
+            "Compaction quarantine record not found".to_owned(),
+        ),
+        Ok(CompactionRedriveRequestOutcome::Conflict) => error_response(
+            409,
+            api::CommandErrorCode::BadRequest,
+            "Compaction quarantine redrive idempotency conflict".to_owned(),
+        ),
+        Err(error) => error_response(500, api::CommandErrorCode::Internal, error.to_string()),
+    }
+}
+
 /// "does the command consumer answer" probe — a dedicated variant rather than a
 /// reuse of a read command, so it touches no state. It powers the health
 /// surface's Conductor row, which is honestly a *command-plane-responsive* check

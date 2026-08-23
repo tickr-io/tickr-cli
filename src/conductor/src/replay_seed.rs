@@ -273,6 +273,7 @@ fn build_seeded_graph(
 /// the replay response, or a [`ReplayReject`] the caller surfaces as a typed
 /// reject.
 pub fn mint_replay_seed(
+    workflow_id: Uuid,
     source_instance_id: Uuid,
     graph: &rp::RunnableGraph,
     seeded_tasks: Vec<wf::TaskDefinition>,
@@ -293,7 +294,8 @@ pub fn mint_replay_seed(
     // The seed uses the published Signal contract and shared runnable graph and
     // task-spec messages.
     let seed = sp::ReplaySeed {
-        replay_instance_id: replay_instance_id(source_instance_id, signal_id).to_string(),
+        replay_instance_id: replay_instance_id(workflow_id, source_instance_id, signal_id)
+            .to_string(),
         pre_grounded: pre_grounded.iter().map(Uuid::to_string).collect(),
         seeded_graph: Some(seeded_graph),
         seeded_tasks,
@@ -553,9 +555,11 @@ mod tests {
             Uuid::new_v4(),
         );
         let graph = chain_graph(a, b, start, end, SUCCESS, FAILED);
+        let workflow = Uuid::new_v4();
         let source = Uuid::new_v4();
         let signal = Uuid::new_v4();
         let (seed, _report) = mint_replay_seed(
+            workflow,
             source,
             &graph,
             vec![task_def(a, "a"), task_def(b, "b")],
@@ -566,7 +570,7 @@ mod tests {
         .expect("mint");
         assert_eq!(
             seed.replay_instance_id,
-            replay_instance_id(source, signal).to_string()
+            replay_instance_id(workflow, source, signal).to_string()
         );
         assert_eq!(
             seed.pre_grounded,
@@ -613,6 +617,7 @@ mod tests {
         let signal = Uuid::new_v4();
         let (seed, _r) = mint_replay_seed(
             source,
+            source,
             &graph,
             vec![task_def(a, "a"), task_def(b, "b")],
             1,
@@ -641,6 +646,7 @@ mod tests {
         let signal = Uuid::new_v4();
         let first = mint_replay_seed(
             source,
+            source,
             &graph,
             vec![task_def(a, "a"), task_def(b, "b")],
             1,
@@ -650,6 +656,7 @@ mod tests {
         .unwrap()
         .0;
         let second = mint_replay_seed(
+            source,
             source,
             &graph,
             vec![task_def(a, "a"), task_def(b, "b")],
@@ -766,6 +773,7 @@ mod tests {
         let signal = Uuid::new_v4();
         let (seed, _report) = mint_replay_seed(
             source,
+            source,
             &graph,
             vec![
                 loop_task_def(poll),
@@ -867,6 +875,7 @@ mod tests {
         let seeded_tasks = vec![loop_task_def(poll), task_def(notify, "notify")];
         // Resume from the loop task so it re-runs on replay.
         let (seed, _report) = mint_replay_seed(
+            source,
             source,
             &graph,
             seeded_tasks.clone(),

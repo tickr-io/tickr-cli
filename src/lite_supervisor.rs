@@ -240,11 +240,6 @@ impl LiteSupervisor {
 
         self.recover_local_journals(writer.as_ref(), data_directory.as_ref())
             .await?;
-        while LocalCompactionDrain::new(writer.as_ref(), data_directory.as_ref())
-            .drain_next()
-            .await
-            .context("recovering local Compaction drain")?
-        {}
 
         let (pickup_client, pickup_writer) = LocalTaskPickupWriter::new(writer.as_ref().clone());
         let mut children: JoinSet<(&'static str, Result<()>)> = JoinSet::new();
@@ -1059,18 +1054,78 @@ async fn run_executor(
     }
 }
 
+async fn redrive_local_compactions(
+    writer: &WriterRepositoryBundle,
+    tenant_id: tickr_proto::TenantId,
+) -> Result<usize> {
+    let mut recovered = 0;
+    for record in writer
+        .requested_compaction_redrives(tenant_id, 8)
+        .await
+        .context("read local Compaction redrive requests")?
+    {
+        let redrive_id = record
+            .redrive_id
+            .expect("requested local Compaction redrive has durable identity");
+        if !writer
+            .claim_compaction_redrive(tenant_id, record.id, redrive_id, Utc::now())
+            .await
+            .context("claim local Compaction quarantine redrive")?
+        {
+            continue;
+        }
+        if let Err(error) = LocalCompactionStager::new(writer)
+            .stage_for_relay(&record.payload)
+            .await
+        {
+            writer
+                .mark_compaction_redrive_failed(
+                    tenant_id,
+                    record.id,
+                    redrive_id,
+                    &format!("{error:#}"),
+                    Utc::now(),
+                )
+                .await
+                .context("mark local Compaction quarantine redrive failed")?;
+            eprintln!(
+                "local Compaction quarantine redrive staging failed: id={} error={error:#}",
+                record.id
+            );
+            continue;
+        }
+        if writer
+            .mark_compaction_recovered(tenant_id, record.id, redrive_id, Utc::now())
+            .await
+            .context("mark local Compaction quarantine recovered")?
+        {
+            recovered += 1;
+        }
+    }
+    Ok(recovered)
+}
+
 async fn run_compaction_drain(
     writer: Arc<WriterRepositoryBundle>,
     data_directory: Arc<DataDirectory>,
     cancel: CancellationToken,
 ) -> Result<()> {
+    let tenant_id = tickr_proto::TenantId::from_env();
     loop {
-        let drain = LocalCompactionDrain::new(writer.as_ref(), data_directory.as_ref());
+        redrive_local_compactions(writer.as_ref(), tenant_id).await?;
+        let drain = LocalCompactionDrain::new_for_tenant(
+            writer.as_ref(),
+            data_directory.as_ref(),
+            tenant_id,
+        );
         tokio::select! {
             _ = cancel.cancelled() => return Ok(()),
-            drained = drain.drain_next() => {
-                if !drained? {
-                    tokio::time::sleep(IDLE_SCAN).await;
+            drained = drain.drain_next() => match drained {
+                Ok(true) => {}
+                Ok(false) => tokio::time::sleep(IDLE_SCAN).await,
+                Err(error) => {
+                    eprintln!("local Compaction drain failed: {error:#} (retrying)");
+                    tokio::time::sleep(Duration::from_millis(250)).await;
                 }
             }
         }
@@ -1169,10 +1224,7 @@ impl LiteRelayRoles for LiteRelayRoleSet {
             .map_err(|error| anyhow!(error))
     }
 
-    async fn stage_compaction(
-        &self,
-        payload: &[u8],
-    ) -> Result<tickr_conductor::proto::ConductorRelayMessage> {
+    async fn stage_compaction(&self, payload: &[u8]) -> Result<()> {
         LocalCompactionStager::new(self.writer.as_ref())
             .stage_for_relay(payload)
             .await
@@ -1448,6 +1500,95 @@ mod tests {
         let stored: Envelope = serde_json::from_slice(&values[0].envelope).unwrap();
         assert_eq!(stored.value, serde_json::json!(42));
         writer.close().await;
+    }
+
+    #[tokio::test]
+    async fn local_quarantine_redrive_restages_exact_bytes_and_retains_recovery() {
+        use prost::Message;
+        use sqlx::sqlite::SqlitePoolOptions;
+        use tickr_migrations::backend::RepositoryFactory;
+        use tickr_migrations::compaction_quarantine_repository::{
+            CompactionQuarantineState, QuarantineCompactionInput,
+        };
+        use tickr_migrations::compaction_repository::LocalCompactionDrainRecord;
+        use tickr_proto::archive::{ArchiveProjection, CompactionEnvelope};
+
+        let directory = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", directory.path().join("redrive.db").display());
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(tickr_migrations::sqlite_writer_options(&url, true).unwrap())
+            .await
+            .unwrap();
+        tickr_migrations::apply_sqlite(tickr_migrations::MigrationTarget::Conductor, &pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        let writer = RepositoryFactory::new(DataPlaneSql::Sqlite { url })
+            .open_writer()
+            .await
+            .unwrap();
+        let tenant_id = tickr_proto::TenantId::from_slug("lite-redrive-test");
+        let workflow_instance_id = Uuid::new_v4();
+        let payload = CompactionEnvelope {
+            projection: Some(ArchiveProjection {
+                id: workflow_instance_id.to_string(),
+                workflow_id: Uuid::new_v4().to_string(),
+                name: "lite-redrive".to_owned(),
+                state: "Failed".to_owned(),
+                ..Default::default()
+            }),
+            correlation: "lite-redrive-test".to_owned(),
+            shipped_at: Some(Utc::now().to_rfc3339()),
+        }
+        .encode_to_vec();
+        let quarantined = writer
+            .quarantine_compaction(QuarantineCompactionInput {
+                tenant_id,
+                workflow_instance_id: Some(workflow_instance_id),
+                payload: &payload,
+                source: "lite-local",
+                source_reference: "row=1",
+                failure_class: "decode",
+                reason: "initial failure",
+                attempts: 1,
+                now: Utc::now(),
+            })
+            .await
+            .unwrap();
+        writer
+            .request_compaction_redrive(
+                tenant_id,
+                quarantined.id,
+                "lite-redrive-attempt",
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            redrive_local_compactions(&writer, tenant_id).await.unwrap(),
+            1
+        );
+        let recovered = writer
+            .compaction_quarantine(tenant_id, quarantined.id)
+            .await
+            .unwrap()
+            .expect("recovered quarantine evidence remains queryable");
+        assert_eq!(recovered.state, CompactionQuarantineState::Recovered);
+        let staged = writer
+            .select_local_compaction_for_drain()
+            .await
+            .unwrap()
+            .expect("redrive creates local staging");
+        let LocalCompactionDrainRecord::Staged {
+            payload: staged_payload,
+            ..
+        } = staged
+        else {
+            panic!("redrive must create unfinished local staging");
+        };
+        assert_eq!(staged_payload, payload);
     }
 
     #[tokio::test]

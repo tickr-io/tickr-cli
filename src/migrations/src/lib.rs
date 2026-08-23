@@ -10,6 +10,7 @@ use sqlx::{PgPool, SqlitePool};
 
 pub mod archive_repository;
 pub mod backend;
+pub mod compaction_quarantine_repository;
 pub mod compaction_repository;
 pub mod definition_repository;
 pub mod encoding;
@@ -78,6 +79,10 @@ pub const LOGICAL_MIGRATIONS: &[LogicalMigrationIdentity] = &[
     LogicalMigrationIdentity {
         version: 11,
         name: "workflow_calendar_replay_indexes",
+    },
+    LogicalMigrationIdentity {
+        version: 12,
+        name: "compaction_quarantine",
     },
 ];
 

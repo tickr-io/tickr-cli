@@ -921,17 +921,22 @@ async fn tickr_lite_runs_enabled_role_laws_and_real_process_crash_parity() -> Re
         normal_task,
         crashed_task,
     );
-    let acknowledgement = LocalCompactionStager::new(&writer)
+    LocalCompactionStager::new(&writer)
         .stage_for_relay(&payload)
         .await?;
-    assert!(!acknowledgement.payload.is_empty());
     writer.close().await;
     drop(data_directory);
 
     let data_directory = DataDirectory::admit(&root)?;
+    let (ack_tx, mut ack_rx) = tokio::sync::mpsc::channel(1);
+    tickr_conductor::relay::init_relay_tx(ack_tx).await;
     let writer = open_writer(&url).await?;
     let drain = LocalCompactionDrain::new(&writer, &data_directory);
     assert!(drain.drain_next().await?);
+    let acknowledgement = tokio::time::timeout(Duration::from_secs(1), ack_rx.recv())
+        .await?
+        .context("local Compaction drain omitted archive acknowledgement")?;
+    assert!(!acknowledgement.payload.is_empty());
     assert!(!drain.drain_next().await?);
     writer.close().await;
 

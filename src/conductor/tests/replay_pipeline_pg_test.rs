@@ -488,7 +488,10 @@ async fn boot_reconcile_redrives_unsettled_row() {
         .unwrap()
         .unwrap();
     assert_eq!(row.status, STATUS_MATERIALIZING);
-    assert_eq!(replay_id, replay_instance_id(fixture.id, row.signal_id));
+    assert_eq!(
+        replay_id,
+        replay_instance_id(fixture.workflow_id, fixture.id, row.signal_id)
+    );
 
     let sender = CapturingReplaySender::new();
     assert_eq!(
@@ -707,7 +710,10 @@ async fn committed_drive_decisions_survive_hydration_and_witness_failures() {
     assert_eq!(row.status, STATUS_MATERIALIZING);
     assert_eq!(row.resume_from, vec![fixture.b]);
     assert!(!row.pre_grounded.is_empty());
-    assert_eq!(replay_id, replay_instance_id(fixture.id, row.signal_id));
+    assert_eq!(
+        replay_id,
+        replay_instance_id(fixture.workflow_id, fixture.id, row.signal_id)
+    );
     let witness = row.seed_sha256.clone().expect("seed witness");
     assert_eq!(
         failing.signals().await.len(),

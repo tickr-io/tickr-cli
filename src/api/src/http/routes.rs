@@ -7,7 +7,7 @@ use anyhow::Result;
 use async_nats::Client;
 use axum::{
     extract::{OriginalUri, Path, Query, Request, State},
-    http::{header, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     middleware::{from_fn_with_state, Next},
     response::{IntoResponse, Response},
     routing::get,
@@ -58,6 +58,77 @@ struct TenantInfoResponse {
     slug: String,
     id: String,
     workflow_count: i64,
+}
+#[derive(Serialize, ToSchema)]
+struct CompactionQuarantineResponse {
+    id: String,
+    tenant_id: String,
+    workflow_instance_id: Option<String>,
+    payload_digest: String,
+    source: String,
+    source_reference: String,
+    state: String,
+    failure_class: String,
+    error_fingerprint: String,
+    latest_error: String,
+    attempts: u64,
+    first_seen_at: String,
+    last_seen_at: String,
+    redrive_id: Option<String>,
+    redrive_requested_at: Option<String>,
+    redrive_started_at: Option<String>,
+    redrive_completed_at: Option<String>,
+    redrive_error: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+struct CompactionQuarantinePageResponse {
+    items: Vec<CompactionQuarantineResponse>,
+    next_cursor: Option<String>,
+}
+
+#[derive(Deserialize, IntoParams)]
+struct CompactionQuarantineQuery {
+    state: Option<String>,
+    cursor: Option<String>,
+    #[param(minimum = 1, maximum = 100)]
+    limit: Option<u32>,
+}
+
+#[derive(Serialize, ToSchema)]
+struct CompactionRedriveResponse {
+    id: String,
+    redrive_id: String,
+    state: String,
+}
+
+#[derive(Deserialize, IntoParams)]
+struct TerminalRunsQuery {
+    workflow_id: Option<String>,
+    state: Option<String>,
+    scheduled_from: Option<String>,
+    scheduled_to: Option<String>,
+    cursor: Option<String>,
+    #[param(minimum = 1, maximum = 100)]
+    limit: Option<u32>,
+}
+
+#[derive(Serialize, ToSchema)]
+struct TerminalRunResponse {
+    id: String,
+    workflow_id: String,
+    workflow_version: i64,
+    name: String,
+    state: String,
+    scheduled_at: Option<String>,
+    archived_at: String,
+    task_count: usize,
+}
+
+#[derive(Serialize, ToSchema)]
+struct TerminalRunsPageResponse {
+    items: Vec<TerminalRunResponse>,
+    next_cursor: Option<String>,
 }
 
 /// One immutable Console asset compiled into the Tickr data-plane binary.
@@ -2911,6 +2982,332 @@ async fn list_task_instance_events_handler(
         }
     }
 }
+#[utoipa::path(
+    summary = "List terminal Workflow runs",
+    get,
+    path = "/api/runs",
+    params(TerminalRunsQuery),
+    responses((status = 200, body = TerminalRunsPageResponse), (status = 400), (status = 500))
+)]
+async fn list_terminal_runs_handler(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<TerminalRunsQuery>,
+) -> Response {
+    use chrono::{DateTime, Utc};
+    use tickr_migrations::archive_repository::TerminalRunFilter;
+
+    let parse_uuid = |value: Option<String>, name: &str| -> Result<Option<Uuid>, Response> {
+        value
+            .map(|value| {
+                Uuid::parse_str(&value).map_err(|_| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({"error": format!("invalid {name}")})),
+                    )
+                        .into_response()
+                })
+            })
+            .transpose()
+    };
+    let parse_time =
+        |value: Option<String>, name: &str| -> Result<Option<DateTime<Utc>>, Response> {
+            value
+                .map(|value| {
+                    DateTime::parse_from_rfc3339(&value)
+                        .map(|time| time.with_timezone(&Utc))
+                        .map_err(|_| {
+                            (
+                                StatusCode::BAD_REQUEST,
+                                Json(serde_json::json!({"error": format!("invalid {name}")})),
+                            )
+                                .into_response()
+                        })
+                })
+                .transpose()
+        };
+
+    let workflow_id = match parse_uuid(query.workflow_id, "workflow id") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let cursor = match parse_uuid(query.cursor, "terminal run cursor") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let scheduled_from = match parse_time(query.scheduled_from, "scheduled_from") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let scheduled_to = match parse_time(query.scheduled_to, "scheduled_to") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    if query
+        .state
+        .as_deref()
+        .is_some_and(|state| !matches!(state, "Completed" | "Failed" | "Cancelled"))
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "state must be Completed, Failed, or Cancelled"})),
+        )
+            .into_response();
+    }
+    if scheduled_from
+        .zip(scheduled_to)
+        .is_some_and(|(from, to)| from > to)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "scheduled_from must not exceed scheduled_to"})),
+        )
+            .into_response();
+    }
+    let limit = query.limit.unwrap_or(50);
+    if !(1..=100).contains(&limit) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "terminal run limit must be 1..=100"})),
+        )
+            .into_response();
+    }
+
+    match state
+        .repositories
+        .terminal_runs(TerminalRunFilter {
+            workflow_id,
+            state: query.state,
+            scheduled_from,
+            scheduled_to,
+            cursor,
+            limit,
+        })
+        .await
+    {
+        Ok(page) => {
+            let items = page
+                .records
+                .into_iter()
+                .map(|record| TerminalRunResponse {
+                    id: record.instance.id,
+                    workflow_id: record.instance.workflow_id,
+                    workflow_version: record.instance.workflow_version,
+                    name: record.instance.name,
+                    state: record.instance.state,
+                    scheduled_at: record.instance.scheduled_at,
+                    archived_at: record.archived_at.to_rfc3339(),
+                    task_count: record.instance.task_count as usize,
+                })
+                .collect();
+            (
+                StatusCode::OK,
+                Json(TerminalRunsPageResponse {
+                    items,
+                    next_cursor: page.next_cursor.map(|cursor| cursor.to_string()),
+                }),
+            )
+                .into_response()
+        }
+        Err(error) => {
+            eprintln!("list_terminal_runs_handler: archive read failed: {error}");
+            internal_error("list terminal runs")
+        }
+    }
+}
+
+#[utoipa::path(
+    summary = "List tenant-scoped Compaction quarantine records",
+    get,
+    path = "/api/compaction/quarantine",
+    params(CompactionQuarantineQuery),
+    responses((status = 200, body = CompactionQuarantinePageResponse), (status = 400))
+)]
+async fn list_compaction_quarantine_handler(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<CompactionQuarantineQuery>,
+) -> Response {
+    use tickr_migrations::compaction_quarantine_repository::CompactionQuarantineState;
+
+    let filter = match query.state.as_deref() {
+        None => None,
+        Some("quarantined") => Some(CompactionQuarantineState::Quarantined),
+        Some("redrive-pending") => Some(CompactionQuarantineState::RedrivePending),
+        Some("redriving") => Some(CompactionQuarantineState::Redriving),
+        Some("recovered") => Some(CompactionQuarantineState::Recovered),
+        Some("redrive-failed") => Some(CompactionQuarantineState::RedriveFailed),
+        Some(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "invalid Compaction quarantine state"})),
+            )
+                .into_response()
+        }
+    };
+    let cursor = match query.cursor.as_deref().map(Uuid::parse_str).transpose() {
+        Ok(cursor) => cursor,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "invalid Compaction quarantine cursor"})),
+            )
+                .into_response()
+        }
+    };
+    let limit = query.limit.unwrap_or(50);
+    if !(1..=100).contains(&limit) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "Compaction quarantine limit must be 1..=100"})),
+        )
+            .into_response();
+    }
+    let tenant_id = tickr_proto::TenantId::from_env();
+    match state
+        .repositories
+        .list_compaction_quarantine(tenant_id, filter, cursor, limit)
+        .await
+    {
+        Ok(page) => {
+            let items = page
+                .records
+                .into_iter()
+                .map(|record| {
+                    let record_state = record.state.as_str().to_owned();
+                    CompactionQuarantineResponse {
+                        id: record.id.to_string(),
+                        tenant_id: record.tenant_id.to_string(),
+                        workflow_instance_id: record.workflow_instance_id.map(|id| id.to_string()),
+                        payload_digest: record.payload_digest,
+                        source: record.source,
+                        source_reference: record.source_reference,
+                        state: record_state,
+                        failure_class: record.failure_class,
+                        error_fingerprint: record.error_fingerprint,
+                        latest_error: record.reason,
+                        attempts: record.attempts,
+                        first_seen_at: record.first_seen_at.to_rfc3339(),
+                        last_seen_at: record.last_seen_at.to_rfc3339(),
+                        redrive_id: record.redrive_id.map(|id| id.to_string()),
+                        redrive_requested_at: record
+                            .redrive_requested_at
+                            .map(|time| time.to_rfc3339()),
+                        redrive_started_at: record.redrive_started_at.map(|time| time.to_rfc3339()),
+                        redrive_completed_at: record
+                            .redrive_completed_at
+                            .map(|time| time.to_rfc3339()),
+                        redrive_error: record.redrive_error,
+                    }
+                })
+                .collect();
+            (
+                StatusCode::OK,
+                Json(CompactionQuarantinePageResponse {
+                    items,
+                    next_cursor: page.next_cursor.map(|cursor| cursor.to_string()),
+                }),
+            )
+                .into_response()
+        }
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": format!("Compaction quarantine read: {error}")})),
+        )
+            .into_response(),
+    }
+}
+
+#[utoipa::path(
+    summary = "Idempotently request redrive of one quarantined Compaction delivery",
+    post,
+    path = "/api/compaction/quarantine/{id}/redrive",
+    params(("id" = String, Path, description = "Compaction quarantine UUID")),
+    responses(
+        (status = 200, body = CompactionRedriveResponse),
+        (status = 202, body = CompactionRedriveResponse),
+        (status = 400),
+        (status = 404),
+        (status = 409),
+        (status = 503)
+    )
+)]
+async fn redrive_compaction_quarantine_handler(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let id = match Uuid::parse_str(&id) {
+        Ok(id) => id,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "invalid Compaction quarantine id"})),
+            )
+                .into_response()
+        }
+    };
+    let idempotency_key =
+        match headers
+            .get("idempotency-key")
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+        {
+            Some(key) if !key.is_empty() && key.len() <= 200 => key,
+            _ => return (
+                StatusCode::BAD_REQUEST,
+                Json(
+                    serde_json::json!({"error": "a non-empty Idempotency-Key header is required"}),
+                ),
+            )
+                .into_response(),
+        };
+    let request = api::ApiCommandRequest {
+        body: Some(api::api_command_request::Body::CompactionRedrive(
+            api::CompactionRedriveRequest {
+                quarantine_id: id.to_string(),
+                idempotency_key: idempotency_key.to_owned(),
+            },
+        )),
+    };
+    match state
+        .command_bus
+        .send(request, state.deadlines.compaction_redrive)
+        .await
+    {
+        Ok(response) => render_compaction_redrive(response, id),
+        Err(error) => bus_error_response(error),
+    }
+}
+
+fn render_compaction_redrive(response: api::ApiCommandResponse, id: Uuid) -> Response {
+    use api::api_command_response::Payload;
+
+    let status = StatusCode::from_u16(response.status_code as u16)
+        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    match response.payload {
+        Some(Payload::CompactionRedrive(payload)) if payload.requested => (
+            status,
+            Json(CompactionRedriveResponse {
+                id: id.to_string(),
+                redrive_id: payload.redrive_id,
+                state: payload.state,
+            }),
+        )
+            .into_response(),
+        Some(Payload::CompactionRedrive(_)) => (
+            status,
+            Json(serde_json::json!({"error": "Compaction quarantine redrive was not requested"})),
+        )
+            .into_response(),
+        Some(Payload::Error(error)) => (
+            status,
+            Json(serde_json::json!({
+                "error": public_error_message(status, error.message),
+            })),
+        )
+            .into_response(),
+        _ => bus_error_response(BusError::Malformed),
+    }
+}
 
 /// Top-level hello and readiness routes.
 pub fn meta_router() -> Router {
@@ -2941,6 +3338,8 @@ fn documented_router() -> OpenApiRouter<Arc<AppState>> {
         .routes(routes!(hello_handler))
         .routes(routes!(health_handler))
         .routes(routes!(api_health_handler))
+        .routes(routes!(list_compaction_quarantine_handler))
+        .routes(routes!(redrive_compaction_quarantine_handler))
         .routes(routes!(list_workflows_handler))
         .routes(routes!(register_handler))
         .routes(routes!(get_workflow_detail_handler))
@@ -2967,6 +3366,7 @@ fn documented_router() -> OpenApiRouter<Arc<AppState>> {
         .routes(routes!(dashboard_upcoming_handler))
         .routes(routes!(list_events_handler))
         .routes(routes!(get_task_logs_handler))
+        .routes(routes!(list_terminal_runs_handler))
 }
 
 /// Generate the exact OpenAPI document paired with the runtime router without
@@ -3328,7 +3728,28 @@ mod tests {
     };
     use crate::http::{dto::UpcomingInstanceResponse, logs_resolver::LogsError};
     use axum::{body::to_bytes, http::StatusCode};
+    use tickr_proto::tickr_api as api;
     use uuid::Uuid;
+
+    #[test]
+    fn compaction_quarantine_operator_routes_are_documented() {
+        let document = serde_json::to_value(super::openapi_document()).unwrap();
+        let paths = document["paths"].as_object().unwrap();
+        assert!(paths.contains_key("/api/compaction/quarantine"));
+        assert!(paths.contains_key("/api/compaction/quarantine/{id}/redrive"));
+        assert!(paths.contains_key("/api/runs"));
+        let parameters = document["paths"]["/api/compaction/quarantine"]["get"]["parameters"]
+            .as_array()
+            .unwrap();
+        assert!(parameters.iter().any(|parameter| {
+            parameter["name"] == "limit" && parameter["schema"]["maximum"] == serde_json::json!(100)
+        }));
+        assert!(
+            document["paths"]["/api/compaction/quarantine/{id}/redrive"]["post"]["responses"]
+                .get("202")
+                .is_some()
+        );
+    }
 
     #[test]
     fn lite_readiness_blocks_api_work_until_admission() {
@@ -3340,6 +3761,31 @@ mod tests {
         assert!(lite_admits_request("/", false));
         assert!(lite_admits_request("/api/workflows/register", true));
         assert_eq!(readiness_status(true), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn compaction_redrive_response_preserves_requested_identity() {
+        let id = Uuid::new_v4();
+        let redrive_id = Uuid::new_v4();
+        let response = super::render_compaction_redrive(
+            api::ApiCommandResponse {
+                status_code: 202,
+                payload: Some(api::api_command_response::Payload::CompactionRedrive(
+                    api::CompactionRedrivePayload {
+                        requested: true,
+                        redrive_id: redrive_id.to_string(),
+                        state: "redrive-pending".to_owned(),
+                    },
+                )),
+            },
+            id,
+        );
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["id"], id.to_string());
+        assert_eq!(json["redrive_id"], redrive_id.to_string());
+        assert_eq!(json["state"], "redrive-pending");
     }
 
     #[tokio::test]

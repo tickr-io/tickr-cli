@@ -20,9 +20,10 @@ use crate::encoding::{
     decode_json, decode_timestamp, decode_uuid, encode_json, encode_timestamp, encode_uuid,
 };
 
-const TERMINAL_WORKFLOW_STATES: &[&str] = &["Completed", "Failed"];
+const TERMINAL_WORKFLOW_STATES: &[&str] = &["Completed", "Failed", "Cancelled"];
 
 /// The complete input to one terminal archive transaction.
+#[derive(Clone)]
 pub struct ArchiveTerminalWorkflowInput<'a> {
     pub projection: &'a ap::ArchiveProjection,
     pub ctx_envelope: Value,
@@ -77,6 +78,31 @@ impl ArchivePage {
     }
 }
 
+/// Filters and keyset cursor for the cross-Workflow terminal-run collection.
+#[derive(Debug, Clone)]
+pub struct TerminalRunFilter {
+    pub workflow_id: Option<Uuid>,
+    pub state: Option<String>,
+    pub scheduled_from: Option<DateTime<Utc>>,
+    pub scheduled_to: Option<DateTime<Utc>>,
+    pub cursor: Option<Uuid>,
+    pub limit: u32,
+}
+
+/// One terminal run plus its immutable archive ordering instant.
+#[derive(Debug, Clone)]
+pub struct TerminalRunRecord {
+    pub instance: ip::ArchivedInstanceRow,
+    pub archived_at: DateTime<Utc>,
+}
+
+/// Stable keyset page across the complete terminal archive.
+#[derive(Debug, Clone)]
+pub struct TerminalRunPage {
+    pub records: Vec<TerminalRunRecord>,
+    pub next_cursor: Option<Uuid>,
+}
+
 /// One terminal candidate used to compose the latest fired run.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArchivedRunCandidate {
@@ -106,22 +132,57 @@ pub struct ArchivedDashboardInstance {
 #[derive(Debug, thiserror::Error)]
 #[error("corrupt stored terminal archive: {0}")]
 struct CorruptArchive(String);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ArchiveMatch {
+    Missing,
+    Incomplete,
+    Exact,
+    Conflict,
+}
 
 impl WriterRepositoryBundle {
-    /// Atomically replace the complete linked terminal projection.
-    ///
-    /// The operation commits the Workflow-instance row, every Task-instance
-    /// row, and run-info row together. Existing Task rows for the instance are
-    /// replaced so at-least-once redelivery converges to the staged projection.
+    /// Commit one immutable terminal projection. An exact redelivery is a
+    /// no-op; different content under the same instance identity is rejected.
     pub async fn archive_terminal_workflow(
         &self,
         input: ArchiveTerminalWorkflowInput<'_>,
     ) -> Result<(), RepositoryError> {
         validate_input(input.projection)?;
+        let verify = input.clone();
         match &self.pool {
-            BackendPool::Postgres(pool) => archive_postgres(pool, input).await,
-            BackendPool::Sqlite(pool) => archive_sqlite(pool, input, None).await,
+            BackendPool::Postgres(pool) => match classify_postgres(pool, &input).await? {
+                ArchiveMatch::Missing | ArchiveMatch::Incomplete => {
+                    archive_postgres(pool, input).await?
+                }
+                ArchiveMatch::Exact => {}
+                ArchiveMatch::Conflict => return Err(archive_conflict(input.projection)),
+            },
+            BackendPool::Sqlite(pool) => match classify_sqlite(pool, &input).await? {
+                ArchiveMatch::Missing | ArchiveMatch::Incomplete => {
+                    archive_sqlite(pool, input, None).await?
+                }
+                ArchiveMatch::Exact => {}
+                ArchiveMatch::Conflict => return Err(archive_conflict(input.projection)),
+            },
         }
+        if self.terminal_archive_matches(&verify).await? {
+            Ok(())
+        } else {
+            Err(archive_conflict(verify.projection))
+        }
+    }
+
+    /// Verify the exact linked archive through a fresh repository read.
+    pub async fn terminal_archive_matches(
+        &self,
+        input: &ArchiveTerminalWorkflowInput<'_>,
+    ) -> Result<bool, RepositoryError> {
+        validate_input(input.projection)?;
+        let state = match &self.pool {
+            BackendPool::Postgres(pool) => classify_postgres(pool, input).await?,
+            BackendPool::Sqlite(pool) => classify_sqlite(pool, input).await?,
+        };
+        Ok(state == ArchiveMatch::Exact)
     }
 
     /// Read committed run enrichment through the writer bundle so an
@@ -157,7 +218,19 @@ impl WriterRepositoryBundle {
                 CorruptArchive("local Compaction archive requires SQLite".to_owned()),
             ));
         };
-        archive_sqlite(pool, input, Some(completion)).await
+        let verify = input.clone();
+        match classify_sqlite(pool, &input).await? {
+            ArchiveMatch::Missing | ArchiveMatch::Incomplete => {
+                archive_sqlite(pool, input, Some(completion)).await?
+            }
+            ArchiveMatch::Exact => complete_staged_local_compaction(pool, completion).await?,
+            ArchiveMatch::Conflict => return Err(archive_conflict(input.projection)),
+        }
+        if self.terminal_archive_matches(&verify).await? {
+            Ok(())
+        } else {
+            Err(archive_conflict(verify.projection))
+        }
     }
 }
 
@@ -219,6 +292,38 @@ impl ReadOnlyRepositoryBundle {
         }
     }
 
+    /// List terminal runs across Workflows in stable archive/UUID order.
+    pub async fn terminal_runs(
+        &self,
+        filter: TerminalRunFilter,
+    ) -> Result<TerminalRunPage, RepositoryError> {
+        if filter.limit == 0 || filter.limit > 100 {
+            return Err(invalid_input(CorruptArchive(
+                "terminal run limit must be 1..=100".to_owned(),
+            )));
+        }
+        if let Some(state) = filter.state.as_deref() {
+            if !TERMINAL_WORKFLOW_STATES.contains(&state) {
+                return Err(invalid_input(CorruptArchive(format!(
+                    "invalid terminal run state {state}"
+                ))));
+            }
+        }
+        if filter
+            .scheduled_from
+            .zip(filter.scheduled_to)
+            .is_some_and(|(from, to)| from > to)
+        {
+            return Err(invalid_input(CorruptArchive(
+                "terminal run schedule range is inverted".to_owned(),
+            )));
+        }
+        match &self.pool {
+            BackendPool::Postgres(pool) => terminal_runs_postgres(pool, filter).await,
+            BackendPool::Sqlite(pool) => terminal_runs_sqlite(pool, filter).await,
+        }
+    }
+
     /// Read terminal calendar candidates for one Workflow inside a half-open UTC envelope.
     pub async fn archived_calendar_candidates(
         &self,
@@ -263,7 +368,7 @@ async fn completed_run_counts_postgres(
     let rows: Vec<(Uuid, i64)> = sqlx::query_as(
         "SELECT workflow_id, COUNT(*) \
          FROM workflow_instances \
-         WHERE state IN ('Completed', 'Failed') \
+         WHERE state IN ('Completed', 'Failed', 'Cancelled') \
          GROUP BY workflow_id \
          ORDER BY workflow_id",
     )
@@ -279,7 +384,7 @@ async fn completed_run_counts_sqlite(
     let rows: Vec<(String, i64)> = sqlx::query_as(
         "SELECT workflow_id, COUNT(*) \
          FROM workflow_instances \
-         WHERE state IN ('Completed', 'Failed') \
+         WHERE state IN ('Completed', 'Failed', 'Cancelled') \
          GROUP BY workflow_id \
          ORDER BY workflow_id",
     )
@@ -303,7 +408,7 @@ async fn workflow_instances_postgres(
                 WHERE ti.workflow_instance_id = wi.id)
         FROM workflow_instances wi
         WHERE wi.workflow_id = $1
-          AND wi.state IN ('Completed', 'Failed')
+          AND wi.state IN ('Completed', 'Failed', 'Cancelled')
         ORDER BY wi.archived_at DESC, wi.id DESC
         LIMIT $2 OFFSET $3
         "#,
@@ -333,7 +438,7 @@ async fn workflow_instances_sqlite(
                 WHERE ti.workflow_instance_id = wi.id)
         FROM workflow_instances wi
         WHERE wi.workflow_id = ?1
-          AND wi.state IN ('Completed', 'Failed')
+          AND wi.state IN ('Completed', 'Failed', 'Cancelled')
         ORDER BY wi.archived_at DESC, wi.id DESC
         LIMIT COALESCE(?2, -1) OFFSET ?3
         "#,
@@ -357,6 +462,147 @@ async fn workflow_instances_sqlite(
         .collect()
 }
 
+async fn terminal_runs_postgres(
+    pool: &PgPool,
+    filter: TerminalRunFilter,
+) -> Result<TerminalRunPage, RepositoryError> {
+    type Row = (Uuid, Uuid, String, Value, i64, DateTime<Utc>);
+    let rows: Vec<Row> = sqlx::query_as(
+        r#"
+        SELECT wi.id, wi.workflow_id, wi.state, wi.instance,
+               (SELECT COUNT(*) FROM task_instances ti
+                WHERE ti.workflow_instance_id = wi.id),
+               wi.archived_at
+        FROM workflow_instances wi
+        WHERE wi.state IN ('Completed', 'Failed', 'Cancelled')
+          AND ($1::uuid IS NULL OR wi.workflow_id = $1)
+          AND ($2::text IS NULL OR wi.state = $2)
+          AND ($3::timestamptz IS NULL OR wi.scheduled_at >= $3)
+          AND ($4::timestamptz IS NULL OR wi.scheduled_at <= $4)
+          AND (
+              $5::uuid IS NULL
+              OR (wi.archived_at, wi.id) < (
+                  SELECT cursor.archived_at, cursor.id
+                  FROM workflow_instances cursor
+                  WHERE cursor.id = $5
+              )
+          )
+        ORDER BY wi.archived_at DESC, wi.id DESC
+        LIMIT $6
+        "#,
+    )
+    .bind(filter.workflow_id)
+    .bind(filter.state)
+    .bind(filter.scheduled_from)
+    .bind(filter.scheduled_to)
+    .bind(filter.cursor)
+    .bind(i64::from(filter.limit) + 1)
+    .fetch_all(pool)
+    .await
+    .map_err(repository_sqlx_error)?;
+    terminal_run_page(
+        rows.into_iter()
+            .map(
+                |(id, workflow_id, state, instance, task_count, archived_at)| {
+                    Ok(TerminalRunRecord {
+                        instance: decode_instance_row(
+                            id,
+                            workflow_id,
+                            &state,
+                            instance,
+                            task_count,
+                        )?,
+                        archived_at,
+                    })
+                },
+            )
+            .collect::<Result<Vec<_>, RepositoryError>>()?,
+        filter.limit,
+    )
+}
+
+async fn terminal_runs_sqlite(
+    pool: &SqlitePool,
+    filter: TerminalRunFilter,
+) -> Result<TerminalRunPage, RepositoryError> {
+    type Row = (String, String, String, String, i64, i64);
+    let rows: Vec<Row> = sqlx::query_as(
+        r#"
+        SELECT wi.id, wi.workflow_id, wi.state, wi.instance,
+               (SELECT COUNT(*) FROM task_instances ti
+                WHERE ti.workflow_instance_id = wi.id),
+               wi.archived_at
+        FROM workflow_instances wi
+        WHERE wi.state IN ('Completed', 'Failed', 'Cancelled')
+          AND (?1 IS NULL OR wi.workflow_id = ?1)
+          AND (?2 IS NULL OR wi.state = ?2)
+          AND (?3 IS NULL OR wi.scheduled_at >= ?3)
+          AND (?4 IS NULL OR wi.scheduled_at <= ?4)
+          AND (
+              ?5 IS NULL
+              OR wi.archived_at < (
+                  SELECT cursor.archived_at FROM workflow_instances cursor WHERE cursor.id = ?5
+              )
+              OR (
+                  wi.archived_at = (
+                      SELECT cursor.archived_at FROM workflow_instances cursor WHERE cursor.id = ?5
+                  )
+                  AND wi.id < ?5
+              )
+          )
+        ORDER BY wi.archived_at DESC, wi.id DESC
+        LIMIT ?6
+        "#,
+    )
+    .bind(filter.workflow_id.map(encode_uuid))
+    .bind(filter.state)
+    .bind(filter.scheduled_from.map(encode_timestamp))
+    .bind(filter.scheduled_to.map(encode_timestamp))
+    .bind(filter.cursor.map(encode_uuid))
+    .bind(i64::from(filter.limit) + 1)
+    .fetch_all(pool)
+    .await
+    .map_err(repository_sqlx_error)?;
+    terminal_run_page(
+        rows.into_iter()
+            .map(
+                |(id, workflow_id, state, instance, task_count, archived_at)| {
+                    Ok(TerminalRunRecord {
+                        instance: decode_instance_row(
+                            decode_uuid(&id).map_err(corrupt_value)?,
+                            decode_uuid(&workflow_id).map_err(corrupt_value)?,
+                            &state,
+                            decode_json(&instance).map_err(corrupt_value)?,
+                            task_count,
+                        )?,
+                        archived_at: decode_timestamp(archived_at).map_err(corrupt_value)?,
+                    })
+                },
+            )
+            .collect::<Result<Vec<_>, RepositoryError>>()?,
+        filter.limit,
+    )
+}
+
+fn terminal_run_page(
+    mut records: Vec<TerminalRunRecord>,
+    limit: u32,
+) -> Result<TerminalRunPage, RepositoryError> {
+    let has_more = records.len() > limit as usize;
+    records.truncate(limit as usize);
+    let next_cursor = has_more
+        .then(|| {
+            records
+                .last()
+                .and_then(|record| Uuid::parse_str(&record.instance.id).ok())
+        })
+        .flatten();
+    Ok(TerminalRunPage {
+        records,
+        next_cursor,
+    })
+}
+
 async fn calendar_candidates_postgres(
     pool: &PgPool,
     workflow_id: Uuid,
@@ -370,7 +616,7 @@ async fn calendar_candidates_postgres(
                 WHERE ti.workflow_instance_id = wi.id)
         FROM workflow_instances wi
         WHERE wi.workflow_id = $1
-          AND wi.state IN ('Completed', 'Failed')
+          AND wi.state IN ('Completed', 'Failed', 'Cancelled')
           AND wi.scheduled_at >= $2
           AND wi.scheduled_at < $3
         ORDER BY wi.scheduled_at DESC, wi.id DESC
@@ -411,7 +657,7 @@ async fn calendar_candidates_sqlite(
                 WHERE ti.workflow_instance_id = wi.id)
         FROM workflow_instances wi
         WHERE wi.workflow_id = ?1
-          AND wi.state IN ('Completed', 'Failed')
+          AND wi.state IN ('Completed', 'Failed', 'Cancelled')
           AND wi.scheduled_at >= ?2
           AND wi.scheduled_at < ?3
         ORDER BY wi.scheduled_at DESC, wi.id DESC
@@ -461,7 +707,7 @@ async fn dashboard_instances_postgres(
                 WHERE w.id = wi.workflow_id
                 ORDER BY w.version DESC LIMIT 1)
         FROM workflow_instances wi
-        WHERE wi.state IN ('Completed', 'Failed')
+        WHERE wi.state IN ('Completed', 'Failed', 'Cancelled')
           AND ($1::timestamptz IS NULL OR wi.scheduled_at >= $1)
           AND ($2::timestamptz IS NULL OR wi.scheduled_at <= $2)
         ORDER BY wi.scheduled_at DESC NULLS LAST, wi.archived_at DESC, wi.id DESC
@@ -510,7 +756,7 @@ async fn dashboard_instances_sqlite(
                 WHERE w.id = wi.workflow_id
                 ORDER BY w.version DESC LIMIT 1)
         FROM workflow_instances wi
-        WHERE wi.state IN ('Completed', 'Failed')
+        WHERE wi.state IN ('Completed', 'Failed', 'Cancelled')
           AND (?1 IS NULL OR wi.scheduled_at >= ?1)
           AND (?2 IS NULL OR wi.scheduled_at <= ?2)
         ORDER BY wi.scheduled_at IS NULL, wi.scheduled_at DESC,
@@ -552,7 +798,7 @@ async fn latest_runs_postgres(pool: &PgPool) -> Result<Vec<ArchivedRunCandidate>
                        ORDER BY scheduled_at DESC NULLS LAST, archived_at DESC, id DESC
                    ) AS position
             FROM workflow_instances
-            WHERE state IN ('Completed', 'Failed')
+            WHERE state IN ('Completed', 'Failed', 'Cancelled')
         ) candidates
         WHERE position = 1
         ORDER BY workflow_id
@@ -588,7 +834,7 @@ async fn latest_runs_sqlite(
                                 archived_at DESC, id DESC
                    ) AS position
             FROM workflow_instances
-            WHERE state IN ('Completed', 'Failed')
+            WHERE state IN ('Completed', 'Failed', 'Cancelled')
         ) candidates
         WHERE position = 1
         ORDER BY workflow_id
@@ -716,6 +962,155 @@ fn validate_input(projection: &ap::ArchiveProjection) -> Result<(), RepositoryEr
     Ok(())
 }
 
+fn expected_task_values(
+    projection: &ap::ArchiveProjection,
+) -> Result<Vec<(String, Value)>, RepositoryError> {
+    let mut tasks = projection
+        .task_instances
+        .iter()
+        .map(|task| {
+            Ok((
+                task.id.clone(),
+                serde_json::to_value(task).map_err(invalid_input)?,
+            ))
+        })
+        .collect::<Result<Vec<_>, RepositoryError>>()?;
+    tasks.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(tasks)
+}
+
+async fn classify_postgres(
+    pool: &PgPool,
+    input: &ArchiveTerminalWorkflowInput<'_>,
+) -> Result<ArchiveMatch, RepositoryError> {
+    let instance_id = Uuid::parse_str(&input.projection.id).map_err(invalid_input)?;
+    let Some((stored_instance, stored_archived_at)) = sqlx::query_as::<_, (Value, DateTime<Utc>)>(
+        "SELECT instance, archived_at FROM workflow_instances WHERE id = $1",
+    )
+    .bind(instance_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(repository_sqlx_error)?
+    else {
+        return Ok(ArchiveMatch::Missing);
+    };
+    let archived_at = truncate_timestamp(input.archived_at);
+    let expected_instance = serde_json::to_value(input.projection).map_err(invalid_input)?;
+    if stored_instance != expected_instance || truncate_timestamp(stored_archived_at) != archived_at
+    {
+        return Ok(ArchiveMatch::Conflict);
+    }
+
+    let task_rows: Vec<(Uuid, Value, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT id, task_instance, archived_at FROM task_instances \
+         WHERE workflow_instance_id = $1 ORDER BY id",
+    )
+    .bind(instance_id)
+    .fetch_all(pool)
+    .await
+    .map_err(repository_sqlx_error)?;
+    let expected_tasks = expected_task_values(input.projection)?;
+    let tasks_conflict = task_rows.iter().any(|(id, value, task_archived_at)| {
+        expected_tasks
+            .iter()
+            .find(|(expected_id, _)| id.to_string() == *expected_id)
+            .is_none_or(|(_, expected_value)| {
+                value != expected_value || truncate_timestamp(*task_archived_at) != archived_at
+            })
+    });
+    if tasks_conflict || task_rows.len() > expected_tasks.len() {
+        return Ok(ArchiveMatch::Conflict);
+    }
+
+    let run_info = run_info_postgres(pool, instance_id).await?;
+    let run_info_matches = run_info.as_ref().is_some_and(|stored| {
+        stored.ctx_envelope == input.ctx_envelope
+            && stored.runtime_params == input.runtime_params
+            && stored.log_uris == input.log_uris
+            && truncate_timestamp(stored.enriched_at) == archived_at
+    });
+    if run_info.is_some() && !run_info_matches {
+        return Ok(ArchiveMatch::Conflict);
+    }
+
+    Ok(
+        if task_rows.len() == expected_tasks.len() && run_info_matches {
+            ArchiveMatch::Exact
+        } else {
+            ArchiveMatch::Incomplete
+        },
+    )
+}
+
+async fn classify_sqlite(
+    pool: &SqlitePool,
+    input: &ArchiveTerminalWorkflowInput<'_>,
+) -> Result<ArchiveMatch, RepositoryError> {
+    let instance_id = Uuid::parse_str(&input.projection.id).map_err(invalid_input)?;
+    let Some((stored_instance, stored_archived_at)) = sqlx::query_as::<_, (String, i64)>(
+        "SELECT instance, archived_at FROM workflow_instances WHERE id = ?1",
+    )
+    .bind(encode_uuid(instance_id))
+    .fetch_optional(pool)
+    .await
+    .map_err(repository_sqlx_error)?
+    else {
+        return Ok(ArchiveMatch::Missing);
+    };
+    let archived_at = truncate_timestamp(input.archived_at);
+    let expected_instance = serde_json::to_value(input.projection).map_err(invalid_input)?;
+    if decode_json(&stored_instance).map_err(corrupt_value)? != expected_instance
+        || truncate_timestamp(decode_timestamp(stored_archived_at).map_err(corrupt_value)?)
+            != archived_at
+    {
+        return Ok(ArchiveMatch::Conflict);
+    }
+
+    let task_rows: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT id, task_instance, archived_at FROM task_instances \
+         WHERE workflow_instance_id = ?1 ORDER BY id",
+    )
+    .bind(encode_uuid(instance_id))
+    .fetch_all(pool)
+    .await
+    .map_err(repository_sqlx_error)?;
+    let expected_tasks = expected_task_values(input.projection)?;
+    let tasks_conflict = task_rows.iter().any(|(id, value, task_archived_at)| {
+        expected_tasks
+            .iter()
+            .find(|(expected_id, _)| id == expected_id)
+            .is_none_or(|(_, expected_value)| {
+                decode_json(value).ok().as_ref() != Some(expected_value)
+                    || decode_timestamp(*task_archived_at)
+                        .ok()
+                        .map(truncate_timestamp)
+                        != Some(archived_at)
+            })
+    });
+    if tasks_conflict || task_rows.len() > expected_tasks.len() {
+        return Ok(ArchiveMatch::Conflict);
+    }
+
+    let run_info = run_info_sqlite(pool, instance_id).await?;
+    let run_info_matches = run_info.as_ref().is_some_and(|stored| {
+        stored.ctx_envelope == input.ctx_envelope
+            && stored.runtime_params == input.runtime_params
+            && stored.log_uris == input.log_uris
+            && truncate_timestamp(stored.enriched_at) == archived_at
+    });
+    if run_info.is_some() && !run_info_matches {
+        return Ok(ArchiveMatch::Conflict);
+    }
+
+    Ok(
+        if task_rows.len() == expected_tasks.len() && run_info_matches {
+            ArchiveMatch::Exact
+        } else {
+            ArchiveMatch::Incomplete
+        },
+    )
+}
+
 async fn archive_postgres(
     pool: &PgPool,
     input: ArchiveTerminalWorkflowInput<'_>,
@@ -734,13 +1129,7 @@ async fn archive_postgres(
         INSERT INTO workflow_instances
             (id, workflow_id, name, state, scheduled_at, archived_at, instance)
         VALUES ($1, $2, $3, $4, $5, $6, $7)
-        ON CONFLICT (id) DO UPDATE SET
-            workflow_id = EXCLUDED.workflow_id,
-            name = EXCLUDED.name,
-            state = EXCLUDED.state,
-            scheduled_at = EXCLUDED.scheduled_at,
-            archived_at = EXCLUDED.archived_at,
-            instance = EXCLUDED.instance
+        ON CONFLICT (id) DO NOTHING
         "#,
     )
     .bind(instance_id)
@@ -754,12 +1143,6 @@ async fn archive_postgres(
     .await
     .map_err(repository_sqlx_error)?;
 
-    sqlx::query("DELETE FROM task_instances WHERE workflow_instance_id = $1")
-        .bind(instance_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(repository_sqlx_error)?;
-
     for task in &projection.task_instances {
         let task_instance_id = Uuid::parse_str(&task.id).map_err(invalid_input)?;
         let task_id = Uuid::parse_str(&task.task_id).map_err(invalid_input)?;
@@ -770,15 +1153,7 @@ async fn archive_postgres(
                 (id, workflow_instance_id, workflow_id, task_id, name, state,
                  archived_at, task_instance, attempt)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-            ON CONFLICT (id) DO UPDATE SET
-                workflow_instance_id = EXCLUDED.workflow_instance_id,
-                workflow_id = EXCLUDED.workflow_id,
-                task_id = EXCLUDED.task_id,
-                name = EXCLUDED.name,
-                state = EXCLUDED.state,
-                archived_at = EXCLUDED.archived_at,
-                task_instance = EXCLUDED.task_instance,
-                attempt = EXCLUDED.attempt
+            ON CONFLICT (id) DO NOTHING
             "#,
         )
         .bind(task_instance_id)
@@ -800,11 +1175,7 @@ async fn archive_postgres(
         INSERT INTO workflow_run_info
             (workflow_instance_id, ctx_envelope, runtime_params, log_uris, enriched_at)
         VALUES ($1, $2, $3, $4, $5)
-        ON CONFLICT (workflow_instance_id) DO UPDATE SET
-            ctx_envelope = EXCLUDED.ctx_envelope,
-            runtime_params = EXCLUDED.runtime_params,
-            log_uris = EXCLUDED.log_uris,
-            enriched_at = EXCLUDED.enriched_at
+        ON CONFLICT (workflow_instance_id) DO NOTHING
         "#,
     )
     .bind(instance_id)
@@ -838,13 +1209,7 @@ async fn archive_sqlite(
         INSERT INTO workflow_instances
             (id, workflow_id, name, state, scheduled_at, archived_at, instance)
         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-        ON CONFLICT (id) DO UPDATE SET
-            workflow_id = excluded.workflow_id,
-            name = excluded.name,
-            state = excluded.state,
-            scheduled_at = excluded.scheduled_at,
-            archived_at = excluded.archived_at,
-            instance = excluded.instance
+        ON CONFLICT (id) DO NOTHING
         "#,
     )
     .bind(encode_uuid(instance_id))
@@ -858,12 +1223,6 @@ async fn archive_sqlite(
     .await
     .map_err(repository_sqlx_error)?;
 
-    sqlx::query("DELETE FROM task_instances WHERE workflow_instance_id = ?1")
-        .bind(encode_uuid(instance_id))
-        .execute(&mut *tx)
-        .await
-        .map_err(repository_sqlx_error)?;
-
     for task in &projection.task_instances {
         let task_instance_id = Uuid::parse_str(&task.id).map_err(invalid_input)?;
         let task_id = Uuid::parse_str(&task.task_id).map_err(invalid_input)?;
@@ -874,15 +1233,7 @@ async fn archive_sqlite(
                 (id, workflow_instance_id, workflow_id, task_id, name, state,
                  archived_at, task_instance, attempt)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-            ON CONFLICT (id) DO UPDATE SET
-                workflow_instance_id = excluded.workflow_instance_id,
-                workflow_id = excluded.workflow_id,
-                task_id = excluded.task_id,
-                name = excluded.name,
-                state = excluded.state,
-                archived_at = excluded.archived_at,
-                task_instance = excluded.task_instance,
-                attempt = excluded.attempt
+            ON CONFLICT (id) DO NOTHING
             "#,
         )
         .bind(encode_uuid(task_instance_id))
@@ -904,11 +1255,7 @@ async fn archive_sqlite(
         INSERT INTO workflow_run_info
             (workflow_instance_id, ctx_envelope, runtime_params, log_uris, enriched_at)
         VALUES (?1, ?2, ?3, ?4, ?5)
-        ON CONFLICT (workflow_instance_id) DO UPDATE SET
-            ctx_envelope = excluded.ctx_envelope,
-            runtime_params = excluded.runtime_params,
-            log_uris = excluded.log_uris,
-            enriched_at = excluded.enriched_at
+        ON CONFLICT (workflow_instance_id) DO NOTHING
         "#,
     )
     .bind(encode_uuid(instance_id))
@@ -954,6 +1301,44 @@ async fn archive_sqlite(
         }
     }
 
+    tx.commit().await.map_err(repository_sqlx_error)
+}
+
+async fn complete_staged_local_compaction(
+    pool: &SqlitePool,
+    completion: LocalCompactionArchiveCompletion,
+) -> Result<(), RepositoryError> {
+    let mut tx = pool.begin().await.map_err(repository_sqlx_error)?;
+    sqlx::query(
+        "UPDATE signal_captures SET terminal_at = ?2 \
+         WHERE materialized_run_id = ?1 AND terminal_at IS NULL",
+    )
+    .bind(encode_uuid(completion.workflow_instance_id))
+    .bind(encode_timestamp(completion.completed_at))
+    .execute(&mut *tx)
+    .await
+    .map_err(repository_sqlx_error)?;
+    let completed = sqlx::query(
+        "UPDATE local_compaction_staging \
+         SET state = 'complete', scope_id = ?3, scope_digest = ?4, \
+             final_log_references = ?5, completed_at = COALESCE(completed_at, ?6) \
+         WHERE workflow_instance_id = ?1 AND payload_digest = ?2 \
+           AND state IN ('staged', 'complete')",
+    )
+    .bind(encode_uuid(completion.workflow_instance_id))
+    .bind(&completion.payload_digest)
+    .bind(encode_uuid(completion.scope_id))
+    .bind(&completion.scope_digest)
+    .bind(encode_json(&completion.final_log_references))
+    .bind(encode_timestamp(completion.completed_at))
+    .execute(&mut *tx)
+    .await
+    .map_err(repository_sqlx_error)?;
+    if completed.rows_affected() != 1 {
+        return Err(invalid_input(CorruptArchive(
+            "staged Compaction record is missing or has different payload bytes".to_owned(),
+        )));
+    }
     tx.commit().await.map_err(repository_sqlx_error)
 }
 
@@ -1203,6 +1588,16 @@ fn parse_timestamp(value: Option<&str>) -> Result<Option<DateTime<Utc>>, chrono:
 fn truncate_timestamp(value: DateTime<Utc>) -> DateTime<Utc> {
     DateTime::from_timestamp_micros(value.timestamp_micros())
         .expect("a valid DateTime remains valid at microsecond precision")
+}
+
+fn archive_conflict(projection: &ap::ArchiveProjection) -> RepositoryError {
+    RepositoryError::new(
+        RepositoryErrorKind::ConstraintConflict,
+        CorruptArchive(format!(
+            "workflow instance `{}` already has different immutable archive content",
+            projection.id
+        )),
+    )
 }
 
 fn invalid_input(source: impl std::error::Error + Send + Sync + 'static) -> RepositoryError {
@@ -1591,7 +1986,7 @@ mod tests {
         let equal_upper = summary_fixture(
             summary_workflow_id,
             upper_id,
-            "Completed",
+            "Cancelled",
             "2026-07-20T11:00:00Z",
             "2026-07-20T13:00:00Z",
         );
@@ -1626,6 +2021,60 @@ mod tests {
         let equal_time = DateTime::parse_from_rfc3339("2026-07-20T11:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
+        let first_terminal_page = reader
+            .terminal_runs(TerminalRunFilter {
+                workflow_id: Some(summary_workflow_id),
+                state: None,
+                scheduled_from: None,
+                scheduled_to: None,
+                cursor: None,
+                limit: 2,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            first_terminal_page
+                .records
+                .iter()
+                .map(|record| record.instance.id.clone())
+                .collect::<Vec<_>>(),
+            vec![upper_id.to_string(), middle_id.to_string()]
+        );
+        assert_eq!(first_terminal_page.next_cursor, Some(middle_id));
+        let second_terminal_page = reader
+            .terminal_runs(TerminalRunFilter {
+                workflow_id: Some(summary_workflow_id),
+                state: None,
+                scheduled_from: None,
+                scheduled_to: None,
+                cursor: first_terminal_page.next_cursor,
+                limit: 2,
+            })
+            .await
+            .unwrap();
+        assert_eq!(second_terminal_page.records.len(), 1);
+        assert_eq!(
+            second_terminal_page.records[0].instance.id,
+            older.instance_id().to_string()
+        );
+        assert_eq!(second_terminal_page.next_cursor, None);
+        let failed_terminal_page = reader
+            .terminal_runs(TerminalRunFilter {
+                workflow_id: Some(summary_workflow_id),
+                state: Some("Failed".to_owned()),
+                scheduled_from: Some(equal_time),
+                scheduled_to: Some(equal_time),
+                cursor: None,
+                limit: 100,
+            })
+            .await
+            .unwrap();
+        assert_eq!(failed_terminal_page.records.len(), 1);
+        assert_eq!(
+            failed_terminal_page.records[0].instance.id,
+            middle_id.to_string()
+        );
+
         let dashboard = reader
             .archived_dashboard_instances(Some(equal_time), Some(equal_time))
             .await
@@ -1644,7 +2093,7 @@ mod tests {
             .find(|candidate| candidate.workflow_id == summary_workflow_id)
             .unwrap();
         assert_eq!(latest_summary.instance_id, upper_id);
-        assert_eq!(latest_summary.state, "Completed");
+        assert_eq!(latest_summary.state, "Cancelled");
 
         let calendar_start = DateTime::parse_from_rfc3339("2026-07-20T10:30:00Z")
             .unwrap()
@@ -1746,24 +2195,32 @@ mod tests {
             .await
             .unwrap();
 
-        corrupt_projection(&writer, instance_id).await;
+        let mut conflicting = fixture("Completed");
+        conflicting.projection.task_instances.clear();
+        let conflicting_id = conflicting.instance_id();
+        writer
+            .archive_terminal_workflow(conflicting.input())
+            .await
+            .unwrap();
+        corrupt_projection(&writer, conflicting_id).await;
         let error = reader
-            .archived_workflow_detail(instance_id)
+            .archived_workflow_detail(conflicting_id)
             .await
             .unwrap_err();
         assert_eq!(error.kind(), RepositoryErrorKind::CorruptStoredValue);
         let list_error = reader
             .archived_workflow_instances(
-                Uuid::parse_str(&archive.projection.workflow_id).unwrap(),
+                Uuid::parse_str(&conflicting.projection.workflow_id).unwrap(),
                 ArchivePage::unbounded(),
             )
             .await
             .unwrap_err();
         assert_eq!(list_error.kind(), RepositoryErrorKind::CorruptStoredValue);
-        writer
-            .archive_terminal_workflow(archive.input())
+        let conflict = writer
+            .archive_terminal_workflow(conflicting.input())
             .await
-            .unwrap();
+            .unwrap_err();
+        assert_eq!(conflict.kind(), RepositoryErrorKind::ConstraintConflict);
 
         reader.close().await;
         writer.close().await;

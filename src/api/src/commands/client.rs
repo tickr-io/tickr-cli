@@ -187,6 +187,7 @@ pub struct CommandDeadlines {
     pub trigger: Duration,
     pub cancel: Duration,
     pub wakeup: Duration,
+    pub compaction_redrive: Duration,
     /// Patch ingress: the conductor evaluates the raw Nickel document (a
     /// subprocess `nickel export`) before it acks, so this shares register's
     /// generous floor — it is a parse-and-open-row round-trip, not the apply,
@@ -210,6 +211,7 @@ impl Default for CommandDeadlines {
             trigger: Duration::from_secs(5),
             cancel: Duration::from_secs(20),
             wakeup: Duration::from_secs(10),
+            compaction_redrive: Duration::from_secs(5),
             patch: Duration::from_secs(30),
             replay: Duration::from_secs(30),
             ping: Duration::from_secs(2),

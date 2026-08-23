@@ -21,6 +21,7 @@ message ApiCommandRequest {
     PatchRequest patch = 5;
     ReplayRequest replay = 6;
     PingRequest ping = 7;
+    CompactionRedriveRequest compaction_redrive = 8;
   }
 }
 
@@ -39,6 +40,7 @@ message ApiCommandResponse {
     PatchPayload patch = 7;
     ReplayPayload replay = 8;
     PingPayload ping = 9;
+    CompactionRedrivePayload compaction_redrive = 10;
   }
 }
 
@@ -61,6 +63,19 @@ enum CommandErrorCode {
   UNAVAILABLE = 4;
   UNSUPPORTED_COMMAND = 5;
   PARSE_TIMEOUT = 6;
+}
+
+// === Compaction quarantine redrive ===
+
+message CompactionRedriveRequest {
+  string quarantine_id = 1;
+  string idempotency_key = 2;
+}
+
+message CompactionRedrivePayload {
+  bool requested = 1;
+  string redrive_id = 2;
+  string state = 3;
 }
 
 // === Register ===

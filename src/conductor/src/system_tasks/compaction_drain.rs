@@ -36,7 +36,10 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
-use tickr_migrations::backend::WriterRepositoryBundle;
+use tickr_migrations::backend::{RepositoryError, RepositoryErrorKind, WriterRepositoryBundle};
+use tickr_migrations::compaction_quarantine_repository::{
+    QuarantineCompactionInput, RecordCompactionFailureInput,
+};
 use tickr_migrations::scope_repository::ScopeStore;
 use tickr_proto::archive as ap;
 use tickr_proto::codec::compaction::decode_envelope;
@@ -50,7 +53,8 @@ use uuid::Uuid;
 
 use crate::system_tasks::compaction_receiver::{
     cleanup_ctx_scope, open_nats_scope_reader, persist_compaction_projection_with_scope,
-    persist_compaction_projection_with_selected_scope, seal_ctx_scope, CompactionScopeSnapshot,
+    persist_compaction_projection_with_selected_scope, seal_ctx_scope,
+    terminal_archive_matches_projection_with_scope, CompactionScopeSnapshot,
     CompactionScopeSnapshotReader, RoleCompactionScopeSnapshotReader,
 };
 use crate::system_tasks::log_uploader::{
@@ -64,6 +68,31 @@ const COMPLETE_KEY_PREFIX: &str = "complete";
 const SEAL_KEY_PREFIX: &str = "seal";
 const INSTALLATION_KEY_PREFIX: &str = "installation";
 const ARCHIVE_COMMIT_KEY_PREFIX: &str = "archive_commit";
+const COMPACTION_DRAIN_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(120);
+const COMPACTION_UNKNOWN_MAX_ATTEMPTS: u64 = 5;
+const COMPACTION_UNKNOWN_MAX_AGE: chrono::Duration = chrono::Duration::minutes(5);
+const COMPACTION_DRAIN_MAX_ACK_PENDING: i64 = 16;
+const DEFAULT_COMPACTION_DRAIN_CONCURRENCY: usize = 4;
+const MAX_COMPACTION_DRAIN_CONCURRENCY: usize = 16;
+const COMPACTION_DRAIN_CONCURRENCY_ENV: &str = "TICKR_COMPACTION_DRAIN_CONCURRENCY";
+
+fn compaction_drain_concurrency() -> Result<usize> {
+    let Some(raw) = std::env::var_os(COMPACTION_DRAIN_CONCURRENCY_ENV) else {
+        return Ok(DEFAULT_COMPACTION_DRAIN_CONCURRENCY);
+    };
+    let raw = raw
+        .to_str()
+        .ok_or_else(|| anyhow!("{COMPACTION_DRAIN_CONCURRENCY_ENV} is not UTF-8"))?;
+    let concurrency = raw
+        .parse::<usize>()
+        .with_context(|| format!("parse {COMPACTION_DRAIN_CONCURRENCY_ENV}"))?;
+    if !(1..=MAX_COMPACTION_DRAIN_CONCURRENCY).contains(&concurrency) {
+        bail!(
+            "{COMPACTION_DRAIN_CONCURRENCY_ENV} must be between 1 and {MAX_COMPACTION_DRAIN_CONCURRENCY}"
+        );
+    }
+    Ok(concurrency)
+}
 /// Compaction-only view of the selected accepted-Log role.
 #[async_trait]
 pub trait CompactionLogStaging: Send + Sync {
@@ -203,6 +232,220 @@ fn decode_job(bytes: &[u8]) -> Option<DecodedJob> {
         shipped_at,
     })
 }
+fn workflow_instance_id(payload: &[u8]) -> Option<Uuid> {
+    decode_envelope(payload)
+        .ok()?
+        .projection
+        .and_then(|projection| Uuid::parse_str(&projection.id).ok())
+}
+
+fn is_permanent_compaction_failure(error: &anyhow::Error) -> bool {
+    if error.chain().any(|cause| {
+        cause
+            .downcast_ref::<RepositoryError>()
+            .is_some_and(|repository| {
+                matches!(
+                    repository.kind(),
+                    RepositoryErrorKind::ConstraintConflict
+                        | RepositoryErrorKind::CorruptStoredValue
+                        | RepositoryErrorKind::IncompatibleSchema
+                )
+            })
+    }) {
+        return true;
+    }
+    const PERMANENT_MARKERS: &[&str] = &[
+        "invalid staged Compaction envelope",
+        "identity changed",
+        "identity does not match",
+        "digest mismatch",
+        "does not match the immutable Compaction seal",
+        "immutable selected-role Compaction seal evidence disagrees",
+    ];
+    let rendered = format!("{error:#}");
+    PERMANENT_MARKERS
+        .iter()
+        .any(|marker| rendered.contains(marker))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CompactionFailureClass {
+    Transient,
+    Unknown,
+}
+
+impl CompactionFailureClass {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Transient => "transient",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+fn classify_retryable_compaction_failure(error: &anyhow::Error) -> CompactionFailureClass {
+    const TRANSIENT_MARKERS: &[&str] = &[
+        "timed out",
+        "timeout",
+        "temporarily unavailable",
+        "connection",
+        "broken pipe",
+        "reset by peer",
+        "rate limit",
+        "503",
+    ];
+    let rendered = format!("{error:#}").to_ascii_lowercase();
+    if TRANSIENT_MARKERS
+        .iter()
+        .any(|marker| rendered.contains(marker))
+    {
+        CompactionFailureClass::Transient
+    } else {
+        CompactionFailureClass::Unknown
+    }
+}
+
+fn retry_delay(source_reference: &str, attempts: u64) -> Duration {
+    let exponent = attempts.saturating_sub(1).min(6);
+    let base_ms = 100_u64.saturating_mul(1_u64 << exponent).min(5_000);
+    let hash = Sha256::digest(source_reference.as_bytes());
+    let jitter_window = (base_ms / 4).max(1);
+    let jitter = u64::from(u16::from_be_bytes([hash[0], hash[1]])) % jitter_window;
+    Duration::from_millis(base_ms.saturating_add(jitter))
+}
+
+async fn observe_retryable_failure(
+    repositories: &WriterRepositoryBundle,
+    tenant_id: tickr_proto::TenantId,
+    payload: &[u8],
+    source: &str,
+    source_reference: &str,
+    class: CompactionFailureClass,
+    error: &anyhow::Error,
+) -> Result<tickr_migrations::compaction_quarantine_repository::CompactionFailureObservation> {
+    let reason = format!("{error:#}");
+    let payload_digest = digest(payload);
+    repositories
+        .record_compaction_failure(RecordCompactionFailureInput {
+            tenant_id,
+            workflow_instance_id: workflow_instance_id(payload),
+            payload_digest: &payload_digest,
+            source,
+            source_reference,
+            failure_class: class.as_str(),
+            reason: &reason,
+            now: Utc::now(),
+        })
+        .await
+        .context("record bounded Compaction failure")
+}
+
+fn unknown_failure_due_for_quarantine(
+    class: CompactionFailureClass,
+    observation: &tickr_migrations::compaction_quarantine_repository::CompactionFailureObservation,
+) -> bool {
+    class == CompactionFailureClass::Unknown
+        && (observation.attempts >= COMPACTION_UNKNOWN_MAX_ATTEMPTS
+            || observation.last_seen_at - observation.first_seen_at >= COMPACTION_UNKNOWN_MAX_AGE)
+}
+
+async fn clear_failure_observation(
+    repositories: &WriterRepositoryBundle,
+    tenant_id: tickr_proto::TenantId,
+    payload: &[u8],
+    source: &str,
+    source_reference: &str,
+) {
+    if let Err(error) = repositories
+        .clear_compaction_failure(tenant_id, &digest(payload), source, source_reference)
+        .await
+    {
+        eprintln!(
+            "Compaction failure-history cleanup failed: reference={source_reference} error={error}"
+        );
+    }
+}
+
+async fn persist_compaction_quarantine(
+    repositories: &WriterRepositoryBundle,
+    tenant_id: tickr_proto::TenantId,
+    payload: &[u8],
+    source: &str,
+    source_reference: &str,
+    failure_class: &str,
+    attempts: u64,
+    reason: &str,
+) -> Result<Uuid> {
+    let bounded_reason = reason.chars().take(2_048).collect::<String>();
+    repositories
+        .quarantine_compaction(QuarantineCompactionInput {
+            tenant_id,
+            workflow_instance_id: workflow_instance_id(payload),
+            payload,
+            source,
+            source_reference,
+            failure_class,
+            reason: &bounded_reason,
+            attempts,
+            now: Utc::now(),
+        })
+        .await
+        .map(|record| record.id)
+        .context("persist exact Compaction quarantine evidence")
+}
+
+async fn redrive_requested_compactions(
+    repositories: &WriterRepositoryBundle,
+    tenant_id: tickr_proto::TenantId,
+    staging: &dyn CompactionStaging,
+) -> Result<usize> {
+    let requested = repositories
+        .requested_compaction_redrives(tenant_id, 8)
+        .await
+        .context("read requested Compaction redrives")?;
+    let mut recovered = 0;
+    for record in requested {
+        let redrive_id = record
+            .redrive_id
+            .expect("requested Compaction redrive has durable identity");
+        if !repositories
+            .claim_compaction_redrive(tenant_id, record.id, redrive_id, Utc::now())
+            .await
+            .context("claim Compaction quarantine redrive")?
+        {
+            continue;
+        }
+        let stage_result = match staging.prepare_redrive(&record.payload).await {
+            Ok(()) => staging.stage(&record.payload).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = stage_result {
+            repositories
+                .mark_compaction_redrive_failed(
+                    tenant_id,
+                    record.id,
+                    redrive_id,
+                    &error,
+                    Utc::now(),
+                )
+                .await
+                .context("mark Compaction quarantine redrive failed")?;
+            eprintln!(
+                "Compaction quarantine redrive staging failed: id={} error={error}",
+                record.id
+            );
+            continue;
+        }
+        if repositories
+            .mark_compaction_recovered(tenant_id, record.id, redrive_id, Utc::now())
+            .await
+            .context("mark Compaction quarantine recovered")?
+        {
+            recovered += 1;
+        }
+    }
+    Ok(recovered)
+}
 
 /// Subject the relay handler stages compaction payloads onto. Dotted
 /// hierarchy matches the conductor's other tenant-local subjects
@@ -280,6 +523,7 @@ async fn read_stage_value(store: &kv::Store, key: &str) -> Result<Option<kv::Ent
         .entry(key)
         .await
         .with_context(|| format!("reading Compaction staging key `{key}`"))
+        .map(|entry| entry.filter(|entry| matches!(entry.operation, kv::Operation::Put)))
 }
 
 async fn create_stage_value(store: &kv::Store, key: &str, value: &[u8], label: &str) -> Result<()> {
@@ -403,6 +647,24 @@ async fn complete_compaction_staging(
     observe_compaction_boundary(CompactionBoundary::AfterStagingCompletion);
     Ok(())
 }
+async fn quarantine_compaction_staging(nats: &NatsClient, identity: &str) -> Result<()> {
+    let store = ensure_staging_store(&jetstream::new(nats.clone())).await?;
+    for key in [
+        staging_key(PAYLOAD_KEY_PREFIX, identity),
+        staging_key(QUEUED_KEY_PREFIX, identity),
+        staging_key(SEAL_KEY_PREFIX, identity),
+        staging_key(INSTALLATION_KEY_PREFIX, identity),
+        staging_key(ARCHIVE_COMMIT_KEY_PREFIX, identity),
+    ] {
+        if read_stage_value(&store, &key).await?.is_some() {
+            store
+                .delete(&key)
+                .await
+                .with_context(|| format!("cleaning quarantined Compaction key `{key}`"))?;
+        }
+    }
+    Ok(())
+}
 
 /// Durably stage a raw compaction payload (the proto envelope bytes, exactly
 /// as received off the relay) into the work queue. Returns only after
@@ -428,8 +690,8 @@ pub async fn stage_compaction_payload(nats: &NatsClient, payload_bytes: Vec<u8>)
     }
 
     let payload_key = staging_key(PAYLOAD_KEY_PREFIX, &identity);
-    match read_stage_value(&store, &payload_key).await? {
-        Some(existing) if existing.value.as_ref() == payload_bytes.as_slice() => {}
+    let payload_revision = match read_stage_value(&store, &payload_key).await? {
+        Some(existing) if existing.value.as_ref() == payload_bytes.as_slice() => existing.revision,
         Some(_) => {
             return Err(anyhow!(
                 "Compaction identity `{identity}` conflicts with staged payload"
@@ -439,8 +701,12 @@ pub async fn stage_compaction_payload(nats: &NatsClient, payload_bytes: Vec<u8>)
             observe_compaction_boundary(CompactionBoundary::BeforeStagingMutation);
             create_stage_value(&store, &payload_key, &payload_bytes, "raw payload").await?;
             observe_compaction_boundary(CompactionBoundary::AfterStagingMutation);
+            read_stage_value(&store, &payload_key)
+                .await?
+                .ok_or_else(|| anyhow!("staged Compaction payload `{payload_key}` disappeared"))?
+                .revision
         }
-    }
+    };
 
     let queued_key = staging_key(QUEUED_KEY_PREFIX, &identity);
     if let Some(queued_digest) = read_stage_value(&store, &queued_key).await? {
@@ -454,7 +720,7 @@ pub async fn stage_compaction_payload(nats: &NatsClient, payload_bytes: Vec<u8>)
     }
 
     let mut headers = HeaderMap::new();
-    let message_id = format!("compaction:{identity}");
+    let message_id = format!("compaction:{identity}:{payload_revision}");
     headers.insert(MESSAGE_ID_HEADER, message_id.as_str());
     observe_compaction_boundary(CompactionBoundary::BeforeDurabilityProof);
     js.publish_with_headers(SUBJECT, headers, payload_bytes.into())
@@ -471,6 +737,38 @@ pub async fn stage_compaction_payload(nats: &NatsClient, payload_bytes: Vec<u8>)
         "queue evidence",
     )
     .await
+}
+
+async fn republish_unmarked_compaction_jobs(nats: &NatsClient) -> Result<usize> {
+    let js = jetstream::new(nats.clone());
+    ensure_stream(&js).await?;
+    let store = ensure_staging_store(&js).await?;
+    let payload_prefix = format!("{PAYLOAD_KEY_PREFIX}.");
+    let mut keys = store
+        .keys()
+        .await
+        .context("list durable Compaction staging keys")?;
+    let mut republished = 0;
+    while let Some(key) = keys.next().await {
+        let key = key.context("read durable Compaction staging key")?;
+        let Some(identity) = key.strip_prefix(&payload_prefix) else {
+            continue;
+        };
+        let queued_key = staging_key(QUEUED_KEY_PREFIX, identity);
+        if read_stage_value(&store, &queued_key).await?.is_some() {
+            continue;
+        }
+        let payload = read_stage_value(&store, &key)
+            .await?
+            .ok_or_else(|| anyhow!("Compaction staged payload `{key}` disappeared during scan"))?
+            .value
+            .to_vec();
+        stage_compaction_payload(nats, payload)
+            .await
+            .with_context(|| format!("republish unmarked Compaction job `{identity}`"))?;
+        republished += 1;
+    }
+    Ok(republished)
 }
 
 /// Fresh all-NATS adapter for the backend-neutral Compaction staging role.
@@ -495,6 +793,22 @@ struct AllNatsCompactionDelivery {
 impl CompactionStagingDelivery for AllNatsCompactionDelivery {
     fn payload(&self) -> &[u8] {
         &self.payload
+    }
+    fn source(&self) -> &'static str {
+        "all-nats"
+    }
+
+    fn source_reference(&self) -> String {
+        self.message
+            .as_ref()
+            .and_then(|message| message.info().ok())
+            .map(|info| {
+                format!(
+                    "stream={};subject={};sequence={}",
+                    info.stream, SUBJECT, info.stream_sequence
+                )
+            })
+            .unwrap_or_else(|| format!("identity={}", self.identity))
     }
 
     fn load_seal(&self) -> CompactionFuture<'_, Result<Option<CompactionStagingSeal>, String>> {
@@ -608,6 +922,19 @@ impl CompactionStagingDelivery for AllNatsCompactionDelivery {
             Ok(())
         })
     }
+    fn quarantine(mut self: Box<Self>) -> CompactionFuture<'static, Result<(), String>> {
+        Box::pin(async move {
+            quarantine_compaction_staging(&self.staging.nats, &self.identity)
+                .await
+                .map_err(|error| error.to_string())?;
+            self.message
+                .take()
+                .ok_or_else(|| "Compaction delivery already settled".to_owned())?
+                .ack()
+                .await
+                .map_err(|error| format!("quarantine all-NATS Compaction delivery: {error}"))
+        })
+    }
 }
 
 impl CompactionStaging for AllNatsCompactionStaging {
@@ -615,7 +942,23 @@ impl CompactionStaging for AllNatsCompactionStaging {
         Box::pin(async move {
             init_stream_and_consumer(&self.nats)
                 .await
+                .map_err(|error| error.to_string())?;
+            republish_unmarked_compaction_jobs(&self.nats)
+                .await
                 .map(|_| ())
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    fn prepare_redrive<'a>(
+        &'a self,
+        encoded_compaction: &'a [u8],
+    ) -> CompactionFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let identity =
+                compaction_identity(encoded_compaction).map_err(|error| error.to_string())?;
+            quarantine_compaction_staging(&self.nats, &identity)
+                .await
                 .map_err(|error| error.to_string())
         })
     }
@@ -671,6 +1014,7 @@ pub async fn init_stream_and_consumer(nats: &NatsClient) -> Result<PullConsumer>
         durable_name: Some(CONSUMER_NAME.to_string()),
         ack_policy: jetstream::consumer::AckPolicy::Explicit,
         ack_wait: COMPACTION_ACK_WAIT,
+        max_ack_pending: COMPACTION_DRAIN_MAX_ACK_PENDING,
         ..Default::default()
     };
     stream
@@ -679,17 +1023,31 @@ pub async fn init_stream_and_consumer(nats: &NatsClient) -> Result<PullConsumer>
         .map_err(|e| anyhow!("failed to get_or_create consumer {}: {}", CONSUMER_NAME, e))
 }
 
-/// Archive one staged job end to end: log upload for every task instance,
-/// the three-table archive transaction (with tickr-ctx scope read and
-/// signal-captures cleanup), then log-subject purge. Each step is
-/// idempotent, so a re-run after a mid-job crash converges.
+struct AllNatsDrainCompletion {
+    workflow_id: Uuid,
+    workflow_instance_id: Uuid,
+    task_instance_ids: Vec<Uuid>,
+    compaction_seal: Option<CompactionSeal>,
+    applied_patch_keys: HashSet<Uuid>,
+}
+
+fn compaction_applied_patch_keys(projection: &ap::ArchiveProjection) -> HashSet<Uuid> {
+    projection
+        .applied_patches
+        .iter()
+        .filter_map(|patch| Uuid::parse_str(&patch.patch_key).ok())
+        .collect()
+}
+
+/// Commit and verify one staged all-NATS archive without retiring any source.
+/// Cleanup is a separately retryable post-ack phase.
 async fn drain_one(
     repositories: &WriterRepositoryBundle,
     nats: &NatsClient,
     log_storage: &Operator,
     scope_reader: &dyn CompactionScopeSnapshotReader,
     job: &DecodedJob,
-) -> Result<()> {
+) -> Result<AllNatsDrainCompletion> {
     let projection = &job.projection;
     let workflow_instance_id = Uuid::parse_str(&projection.id).with_context(|| {
         format!(
@@ -726,6 +1084,22 @@ async fn drain_one(
     let scope_snapshot = seal_ctx_scope(repositories, scope_reader, projection)
         .await
         .context("seal tickr-ctx scope before final-Log installation")?;
+    if terminal_archive_matches_projection_with_scope(
+        repositories,
+        projection,
+        job.shipped_at,
+        &scope_snapshot,
+    )
+    .await?
+    {
+        return Ok(AllNatsDrainCompletion {
+            workflow_id,
+            workflow_instance_id,
+            task_instance_ids,
+            compaction_seal: None,
+            applied_patch_keys: compaction_applied_patch_keys(projection),
+        });
+    }
     let stored_seal =
         read_staged_json::<CompactionSeal>(&staging_store, &seal_key, "Compaction seal").await?;
     observe_compaction_boundary(CompactionBoundary::BeforeLogSeal);
@@ -867,15 +1241,32 @@ async fn drain_one(
     .await?;
     observe_compaction_boundary(CompactionBoundary::AfterArchiveCommit);
 
-    let applied_patch_keys = projection
-        .applied_patches
-        .iter()
-        .filter_map(|patch| Uuid::parse_str(&patch.patch_key).ok())
-        .collect::<HashSet<_>>();
+    Ok(AllNatsDrainCompletion {
+        workflow_id,
+        workflow_instance_id,
+        task_instance_ids,
+        compaction_seal: Some(compaction_seal),
+        applied_patch_keys: compaction_applied_patch_keys(projection),
+    })
+}
+
+async fn cleanup_all_nats_one(
+    repositories: &WriterRepositoryBundle,
+    nats: &NatsClient,
+    completion: &AllNatsDrainCompletion,
+) -> Result<()> {
     let discrepancies = repositories
-        .audit_patch_settlement(workflow_instance_id, &applied_patch_keys)
+        .audit_patch_settlement(
+            completion.workflow_instance_id,
+            &completion.applied_patch_keys,
+        )
         .await
-        .with_context(|| format!("patch settlement audit for {workflow_instance_id}"))?;
+        .with_context(|| {
+            format!(
+                "patch settlement audit for {}",
+                completion.workflow_instance_id
+            )
+        })?;
     for discrepancy in &discrepancies {
         eprintln!(
             "patch_settlement_audit: DISCREPANCY instance={} patch_key={} status={}: {}",
@@ -886,27 +1277,45 @@ async fn drain_one(
         );
     }
 
+    let Some(compaction_seal) = completion.compaction_seal.as_ref() else {
+        return Ok(());
+    };
+
     observe_compaction_boundary(CompactionBoundary::BeforeLogPurge);
     let sealed_task_ids = compaction_seal
         .task_logs
         .iter()
         .map(|seal| seal.task_instance_id)
         .collect::<HashSet<_>>();
-    if sealed_task_ids != task_instance_ids.iter().copied().collect() {
+    if sealed_task_ids != completion.task_instance_ids.iter().copied().collect() {
         bail!("immutable Compaction seal does not cover every Task instance");
     }
     for seal in &compaction_seal.task_logs {
-        purge_sealed_task_logs(nats, &workflow_id, &workflow_instance_id, seal)
-            .await
-            .with_context(|| {
-                format!(
-                    "purge sealed Log staging for task instance {}",
-                    seal.task_instance_id
-                )
-            })?;
+        purge_sealed_task_logs(
+            nats,
+            &completion.workflow_id,
+            &completion.workflow_instance_id,
+            seal,
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "purge sealed Log staging for task instance {}",
+                seal.task_instance_id
+            )
+        })?;
     }
     observe_compaction_boundary(CompactionBoundary::AfterLogPurge);
     Ok(())
+}
+
+struct SelectedDrainCompletion {
+    archive_identity: Vec<u8>,
+    workflow_id: Uuid,
+    workflow_instance_id: Uuid,
+    task_instance_ids: Vec<Uuid>,
+    applied_patch_keys: HashSet<Uuid>,
+    selected_seal: SelectedCompactionSeal,
 }
 
 /// Consume one accepted delivery through only selected role interfaces.
@@ -916,7 +1325,7 @@ async fn drain_selected_one(
     log_streams: &dyn CompactionLogStaging,
     scope_store: Arc<dyn ScopeStore>,
     log_storage: &Operator,
-) -> Result<Vec<u8>> {
+) -> Result<SelectedDrainCompletion> {
     let payload = delivery.payload();
     let job = decode_job(payload).ok_or_else(|| anyhow!("invalid staged Compaction envelope"))?;
     let projection = &job.projection;
@@ -1074,15 +1483,36 @@ async fn drain_selected_one(
         verify_task_log_installation(log_storage, installation).await?;
     }
 
-    let applied_patch_keys = projection
-        .applied_patches
-        .iter()
-        .filter_map(|patch| Uuid::parse_str(&patch.patch_key).ok())
-        .collect::<HashSet<_>>();
+    Ok(SelectedDrainCompletion {
+        archive_identity: archive_bytes,
+        workflow_id,
+        workflow_instance_id,
+        task_instance_ids,
+        selected_seal,
+        applied_patch_keys: projection
+            .applied_patches
+            .iter()
+            .filter_map(|patch| Uuid::parse_str(&patch.patch_key).ok())
+            .collect(),
+    })
+}
+
+async fn cleanup_selected_one(
+    repositories: &WriterRepositoryBundle,
+    log_streams: &dyn CompactionLogStaging,
+    scope_store: Arc<dyn ScopeStore>,
+    completion: &SelectedDrainCompletion,
+) -> Result<()> {
+    let applied_patch_keys = &completion.applied_patch_keys;
     let discrepancies = repositories
-        .audit_patch_settlement(workflow_instance_id, &applied_patch_keys)
+        .audit_patch_settlement(completion.workflow_instance_id, applied_patch_keys)
         .await
-        .with_context(|| format!("patch settlement audit for {workflow_instance_id}"))?;
+        .with_context(|| {
+            format!(
+                "patch settlement audit for {}",
+                completion.workflow_instance_id
+            )
+        })?;
     for discrepancy in &discrepancies {
         eprintln!(
             "patch_settlement_audit: DISCREPANCY instance={} patch_key={} status={}: {}",
@@ -1094,8 +1524,9 @@ async fn drain_selected_one(
     }
 
     observe_compaction_boundary(CompactionBoundary::BeforeLogPurge);
-    for task_instance_id in &task_instance_ids {
-        let seals = selected_seal
+    for task_instance_id in &completion.task_instance_ids {
+        let seals = completion
+            .selected_seal
             .logs
             .iter()
             .filter(|seal| seal.stream().task_instance_id == *task_instance_id)
@@ -1103,26 +1534,27 @@ async fn drain_selected_one(
             .collect::<Vec<_>>();
         log_streams
             .purge_task_after_archive(
-                workflow_id,
-                workflow_instance_id,
+                completion.workflow_id,
+                completion.workflow_instance_id,
                 *task_instance_id,
                 &seals,
-                &archive_bytes,
+                &completion.archive_identity,
             )
             .await
             .with_context(|| format!("purge selected Log staging for Task {task_instance_id}"))?;
     }
     observe_compaction_boundary(CompactionBoundary::AfterLogPurge);
 
-    let scope_id = selected_seal
+    let scope_id = completion
+        .selected_seal
         .scope
         .scope_id
         .ok_or_else(|| anyhow!("selected ScopeStore seal has no stable scope identity"))?;
     scope_store
         .record_verified_archive_commit(
             scope_id,
-            &selected_seal.scope.digest,
-            &archive_bytes,
+            &completion.selected_seal.scope.digest,
+            &completion.archive_identity,
             Utc::now(),
         )
         .await
@@ -1131,17 +1563,18 @@ async fn drain_selected_one(
     scope_store
         .cleanup_after_verified_archive_commit(
             scope_id,
-            &selected_seal.scope.digest,
-            &archive_bytes,
+            &completion.selected_seal.scope.digest,
+            &completion.archive_identity,
             Utc::now(),
         )
         .await
         .map_err(|error| anyhow!("clean selected ScopeStore state: {error}"))?;
     observe_compaction_boundary(CompactionBoundary::AfterScopeCleanup);
-    Ok(archive_bytes)
+    Ok(())
 }
 
-/// Drain Compaction through the selected staging, Log, and Scope role interfaces.
+/// Drain Compaction through the selected staging, Log, and Scope role
+/// interfaces with a bounded number of independent workers.
 pub async fn run_selected_compaction_drain(
     staging: Arc<dyn CompactionStaging>,
     log_streams: Arc<dyn CompactionLogStaging>,
@@ -1154,9 +1587,37 @@ pub async fn run_selected_compaction_drain(
         .prepare()
         .await
         .map_err(|error| anyhow!("prepare selected Compaction staging: {error}"))?;
+    let tenant_id = tickr_proto::TenantId::from_env();
+    let concurrency = compaction_drain_concurrency()?;
+    let workers = (0..concurrency).map(|_| {
+        run_selected_compaction_worker(
+            staging.clone(),
+            log_streams.clone(),
+            scope_store.clone(),
+            repositories.clone(),
+            log_storage.clone(),
+            shutdown_token.clone(),
+            tenant_id,
+        )
+    });
+    futures::future::try_join_all(workers).await?;
+    Ok(())
+}
+
+async fn run_selected_compaction_worker(
+    staging: Arc<dyn CompactionStaging>,
+    log_streams: Arc<dyn CompactionLogStaging>,
+    scope_store: Arc<dyn ScopeStore>,
+    repositories: Arc<WriterRepositoryBundle>,
+    log_storage: Operator,
+    shutdown_token: CancellationToken,
+    tenant_id: tickr_proto::TenantId,
+) -> Result<()> {
     loop {
+        redrive_requested_compactions(&repositories, tenant_id, staging.as_ref()).await?;
         let delivery = tokio::select! {
             _ = shutdown_token.cancelled() => break,
+            _ = tokio::time::sleep(Duration::from_millis(100)) => continue,
             result = staging.next() => result
                 .map_err(|error| anyhow!("receive selected Compaction delivery: {error}"))?,
         };
@@ -1164,28 +1625,190 @@ pub async fn run_selected_compaction_drain(
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         };
+        let payload = delivery.payload().to_vec();
+        let source = delivery.source();
+        let source_reference = delivery.source_reference();
         observe_compaction_boundary(CompactionBoundary::BeforeDrainReceipt);
-        let result = drain_selected_one(
-            &repositories,
-            delivery.as_mut(),
-            log_streams.as_ref(),
-            scope_store.clone(),
-            &log_storage,
+        let result = match tokio::time::timeout(
+            COMPACTION_DRAIN_ATTEMPT_TIMEOUT,
+            drain_selected_one(
+                &repositories,
+                delivery.as_mut(),
+                log_streams.as_ref(),
+                scope_store.clone(),
+                &log_storage,
+            ),
         )
-        .await;
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(anyhow!(
+                "Compaction drain attempt timed out after {} seconds",
+                COMPACTION_DRAIN_ATTEMPT_TIMEOUT.as_secs()
+            )),
+        };
         observe_compaction_boundary(CompactionBoundary::AfterDrainReceipt);
         match result {
-            Ok(archive_identity) => delivery
-                .complete(&archive_identity)
-                .await
-                .map_err(|error| anyhow!("complete selected Compaction staging: {error}"))?,
-            Err(error) => {
-                delivery
-                    .retry(Some(Duration::from_millis(100)))
+            Ok(completion) => {
+                let finalize = async {
+                    crate::relay::send_compaction_ack(&payload)
+                        .await
+                        .context("publish committed Compaction acknowledgement")?;
+                    cleanup_selected_one(
+                        &repositories,
+                        log_streams.as_ref(),
+                        scope_store.clone(),
+                        &completion,
+                    )
                     .await
-                    .map_err(|retry| anyhow!("retry selected Compaction delivery: {retry}"))?;
-                eprintln!("compaction drain failed: {error:#} (delivery released)");
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                .await;
+                match finalize {
+                    Ok(()) => match delivery.complete(&completion.archive_identity).await {
+                        Ok(()) => {
+                            clear_failure_observation(
+                                &repositories,
+                                tenant_id,
+                                &payload,
+                                source,
+                                &source_reference,
+                            )
+                            .await;
+                        }
+                        Err(error) => {
+                            let error = anyhow!("complete selected Compaction staging: {error}");
+                            let class = classify_retryable_compaction_failure(&error);
+                            let observation = observe_retryable_failure(
+                                &repositories,
+                                tenant_id,
+                                &payload,
+                                source,
+                                &source_reference,
+                                class,
+                                &error,
+                            )
+                            .await?;
+                            if observation.should_log {
+                                eprintln!(
+                                    "Compaction completion retry: reference={source_reference} attempts={} fingerprint={} error={error:#}",
+                                    observation.attempts, observation.error_fingerprint
+                                );
+                            }
+                        }
+                    },
+                    Err(error) => {
+                        let class = classify_retryable_compaction_failure(&error);
+                        let observation = observe_retryable_failure(
+                            &repositories,
+                            tenant_id,
+                            &payload,
+                            source,
+                            &source_reference,
+                            class,
+                            &error,
+                        )
+                        .await?;
+                        if unknown_failure_due_for_quarantine(class, &observation) {
+                            let quarantine_id = persist_compaction_quarantine(
+                                &repositories,
+                                tenant_id,
+                                &payload,
+                                source,
+                                &source_reference,
+                                class.as_str(),
+                                observation.attempts,
+                                &format!("{error:#}"),
+                            )
+                            .await?;
+                            delivery.quarantine().await.map_err(|settle| {
+                                anyhow!("settle quarantined Compaction: {settle}")
+                            })?;
+                            eprintln!(
+                                "Compaction delivery quarantined after repeated unknown finalization failure: id={quarantine_id} reference={source_reference}"
+                            );
+                        } else {
+                            let delay = retry_delay(&source_reference, observation.attempts);
+                            delivery.retry(Some(delay)).await.map_err(|retry| {
+                                anyhow!("retry selected Compaction delivery: {retry}")
+                            })?;
+                            if observation.should_log {
+                                eprintln!(
+                                    "Compaction finalization retry: reference={source_reference} attempts={} delay_ms={} fingerprint={} error={error:#}",
+                                    observation.attempts,
+                                    delay.as_millis(),
+                                    observation.error_fingerprint
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            Err(error) if is_permanent_compaction_failure(&error) => {
+                let quarantine_id = persist_compaction_quarantine(
+                    &repositories,
+                    tenant_id,
+                    &payload,
+                    source,
+                    &source_reference,
+                    "permanent",
+                    1,
+                    &format!("{error:#}"),
+                )
+                .await?;
+                delivery
+                    .quarantine()
+                    .await
+                    .map_err(|settle| anyhow!("settle quarantined Compaction: {settle}"))?;
+                eprintln!(
+                    "Compaction delivery quarantined: id={quarantine_id} source={source} reference={source_reference}"
+                );
+            }
+            Err(error) => {
+                let class = classify_retryable_compaction_failure(&error);
+                let observation = observe_retryable_failure(
+                    &repositories,
+                    tenant_id,
+                    &payload,
+                    source,
+                    &source_reference,
+                    class,
+                    &error,
+                )
+                .await?;
+                if unknown_failure_due_for_quarantine(class, &observation) {
+                    let quarantine_id = persist_compaction_quarantine(
+                        &repositories,
+                        tenant_id,
+                        &payload,
+                        source,
+                        &source_reference,
+                        class.as_str(),
+                        observation.attempts,
+                        &format!("{error:#}"),
+                    )
+                    .await?;
+                    delivery
+                        .quarantine()
+                        .await
+                        .map_err(|settle| anyhow!("settle quarantined Compaction: {settle}"))?;
+                    eprintln!(
+                        "Compaction delivery quarantined after repeated unknown failure: id={quarantine_id} source={source} reference={source_reference}"
+                    );
+                } else {
+                    let delay = retry_delay(&source_reference, observation.attempts);
+                    delivery
+                        .retry(Some(delay))
+                        .await
+                        .map_err(|retry| anyhow!("retry selected Compaction delivery: {retry}"))?;
+                    if observation.should_log {
+                        eprintln!(
+                            "Compaction drain retry: source={source} reference={source_reference} attempts={} delay_ms={} fingerprint={} error={error:#}",
+                            observation.attempts,
+                            delay.as_millis(),
+                            observation.error_fingerprint
+                        );
+                    }
+                }
             }
         }
     }
@@ -1215,8 +1838,9 @@ pub async fn run_compaction_drain(
     .await
 }
 
-/// Run the NATS staging worker with a formation-selected immutable scope reader.
-/// The worker cannot open either the NATS or Redis scope substrate itself.
+/// Run the all-NATS staging workers with a formation-selected immutable scope
+/// reader. The worker cannot open either the NATS or Redis scope substrate
+/// itself.
 pub async fn run_compaction_drain_with_scope_reader(
     nats: NatsClient,
     repositories: Arc<WriterRepositoryBundle>,
@@ -1224,12 +1848,37 @@ pub async fn run_compaction_drain_with_scope_reader(
     scope_reader: Arc<dyn CompactionScopeSnapshotReader>,
     shutdown_token: CancellationToken,
 ) -> Result<()> {
-    let consumer = init_stream_and_consumer(&nats).await?;
+    republish_unmarked_compaction_jobs(&nats).await?;
+    let tenant_id = tickr_proto::TenantId::from_env();
+    let concurrency = compaction_drain_concurrency()?;
     println!(
-        "compaction_drain: worker started, subject={}, stream={}, consumer={}",
-        SUBJECT, STREAM_NAME, CONSUMER_NAME
+        "compaction_drain: workers started, subject={}, stream={}, consumer={}, concurrency={}",
+        SUBJECT, STREAM_NAME, CONSUMER_NAME, concurrency
     );
+    let workers = (0..concurrency).map(|_| {
+        run_all_nats_compaction_worker(
+            nats.clone(),
+            repositories.clone(),
+            log_storage.clone(),
+            scope_reader.clone(),
+            shutdown_token.clone(),
+            tenant_id,
+        )
+    });
+    futures::future::try_join_all(workers).await?;
+    Ok(())
+}
 
+async fn run_all_nats_compaction_worker(
+    nats: NatsClient,
+    repositories: Arc<WriterRepositoryBundle>,
+    log_storage: Operator,
+    scope_reader: Arc<dyn CompactionScopeSnapshotReader>,
+    shutdown_token: CancellationToken,
+    tenant_id: tickr_proto::TenantId,
+) -> Result<()> {
+    let consumer = init_stream_and_consumer(&nats).await?;
+    let redrive_staging = AllNatsCompactionStaging::new(nats.clone());
     let mut messages = consumer
         .stream()
         .max_messages_per_batch(4)
@@ -1238,27 +1887,48 @@ pub async fn run_compaction_drain_with_scope_reader(
         .context("opening compaction drain message stream")?;
 
     loop {
+        redrive_requested_compactions(&repositories, tenant_id, &redrive_staging).await?;
         tokio::select! {
             _ = shutdown_token.cancelled() => {
                 println!("compaction_drain: shutdown signal received");
                 break;
             }
+            _ = tokio::time::sleep(Duration::from_millis(100)) => continue,
             next = messages.next() => {
                 match next {
                     Some(Ok(msg)) => {
                         observe_compaction_boundary(CompactionBoundary::BeforeDrainReceipt);
                         observe_compaction_boundary(CompactionBoundary::AfterDrainReceipt);
+                        let source_reference = msg
+                            .info()
+                            .map(|info| {
+                                format!(
+                                    "stream={};subject={};sequence={}",
+                                    info.stream, SUBJECT, info.stream_sequence
+                                )
+                            })
+                            .unwrap_or_else(|_| "stream=unknown;subject=tickr.compaction;sequence=unknown".to_owned());
                         // Decode the proto envelope; a job that does not decode
                         // is a poison drop.
                         let job = match decode_job(&msg.payload) {
                             Some(j) => j,
                             None => {
+                                let quarantine_id = persist_compaction_quarantine(
+                                    &repositories,
+                                    tenant_id,
+                                    &msg.payload,
+                                    "all-nats",
+                                    &source_reference,
+                                    "decode",
+                                    1,
+                                    "staged Compaction envelope is undecodable",
+                                )
+                                .await?;
                                 eprintln!(
-                                    "compaction_drain: dropping undeserializable job ({} bytes)",
-                                    msg.payload.len(),
+                                    "compaction_drain: quarantined undecodable delivery id={quarantine_id} reference={source_reference}"
                                 );
-                                if let Err(e) = msg.ack().await {
-                                    eprintln!("compaction_drain: ack of poison job failed: {}", e);
+                                if let Err(error) = msg.ack().await {
+                                    eprintln!("compaction_drain: quarantine queue ack failed: {error}");
                                 }
                                 continue;
                             }
@@ -1269,59 +1939,130 @@ pub async fn run_compaction_drain_with_scope_reader(
                         if let Err(error) =
                             validate_staged_payload(&staging_store, &wfi_id, &msg.payload).await
                         {
+                            let quarantine_id = persist_compaction_quarantine(
+                                &repositories,
+                                tenant_id,
+                                &msg.payload,
+                                "all-nats",
+                                &source_reference,
+                                "identity",
+                                1,
+                                &format!("{error:#}"),
+                            )
+                            .await?;
                             eprintln!(
-                                "compaction_drain: staged payload validation failed for {}: {error:#} (NAK; queue redelivers)",
-                                wfi_id
+                                "compaction_drain: quarantined invalid staged payload id={quarantine_id} workflow={wfi_id} reference={source_reference}"
                             );
-                            if let Err(error) = msg
-                                .ack_with(jetstream::AckKind::Nak(None))
-                                .await
+                            if let Err(error) =
+                                quarantine_compaction_staging(&nats, &wfi_id).await
                             {
-                                eprintln!("compaction_drain: NAK failed: {}", error);
+                                eprintln!(
+                                    "compaction_drain: quarantine staging cleanup failed for {wfi_id}: {error:#} (NAK; queue redelivers)"
+                                );
+                                if let Err(error) =
+                                    msg.ack_with(jetstream::AckKind::Nak(None)).await
+                                {
+                                    eprintln!("compaction_drain: quarantine NAK failed: {error}");
+                                }
+                                continue;
+                            }
+                            if let Err(error) = msg.ack().await {
+                                eprintln!("compaction_drain: quarantine queue ack failed: {error}");
                             }
                             continue;
                         }
-                        match drain_one(
-                            &repositories,
-                            &nats,
-                            &log_storage,
-                            scope_reader.as_ref(),
-                            &job,
+                        let drain_result = match tokio::time::timeout(
+                            COMPACTION_DRAIN_ATTEMPT_TIMEOUT,
+                            drain_one(
+                                &repositories,
+                                &nats,
+                                &log_storage,
+                                scope_reader.as_ref(),
+                                &job,
+                            ),
                         )
                         .await
                         {
-                            Ok(()) => {
-                                observe_compaction_boundary(CompactionBoundary::BeforeScopeCleanup);
-                                if let Err(error) = cleanup_ctx_scope(&nats, &wfi_id).await {
-                                    eprintln!(
-                                        "compaction_drain: archived scope cleanup failed for {}: {error:#} (NAK; queue redelivers)",
-                                        wfi_id
+                            Ok(result) => result,
+                            Err(_) => Err(anyhow!(
+                                "Compaction drain attempt timed out after {} seconds",
+                                COMPACTION_DRAIN_ATTEMPT_TIMEOUT.as_secs()
+                            )),
+                        };
+                        match drain_result {
+                            Ok(completion) => {
+                                let finalize = async {
+                                    crate::relay::send_compaction_ack(&msg.payload)
+                                        .await
+                                        .context("publish committed Compaction acknowledgement")?;
+                                    cleanup_all_nats_one(&repositories, &nats, &completion).await?;
+                                    observe_compaction_boundary(
+                                        CompactionBoundary::BeforeScopeCleanup,
                                     );
-                                    if let Err(error) =
-                                        msg.ack_with(jetstream::AckKind::Nak(None)).await
-                                    {
-                                        eprintln!("compaction_drain: NAK failed: {}", error);
-                                    }
-                                    continue;
+                                    cleanup_ctx_scope(&nats, &wfi_id)
+                                        .await
+                                        .context("clean archived all-NATS scope")?;
+                                    observe_compaction_boundary(
+                                        CompactionBoundary::AfterScopeCleanup,
+                                    );
+                                    complete_compaction_staging(&nats, &wfi_id, &msg.payload)
+                                        .await
+                                        .context("complete all-NATS Compaction staging")
                                 }
-                                observe_compaction_boundary(CompactionBoundary::AfterScopeCleanup);
-                                if let Err(error) =
-                                    complete_compaction_staging(&nats, &wfi_id, &msg.payload).await
-                                {
-                                    eprintln!(
-                                        "compaction_drain: staging completion failed for {}: {error:#} (NAK; queue redelivers)",
-                                        wfi_id
-                                    );
-                                    if let Err(error) =
-                                        msg.ack_with(jetstream::AckKind::Nak(None)).await
-                                    {
-                                        eprintln!("compaction_drain: NAK failed: {}", error);
+                                .await;
+                                if let Err(error) = finalize {
+                                    let class = classify_retryable_compaction_failure(&error);
+                                    let observation = observe_retryable_failure(
+                                        &repositories,
+                                        tenant_id,
+                                        &msg.payload,
+                                        "all-nats",
+                                        &source_reference,
+                                        class,
+                                        &error,
+                                    )
+                                    .await?;
+                                    if unknown_failure_due_for_quarantine(class, &observation) {
+                                        let quarantine_id = persist_compaction_quarantine(
+                                            &repositories,
+                                            tenant_id,
+                                            &msg.payload,
+                                            "all-nats",
+                                            &source_reference,
+                                            class.as_str(),
+                                            observation.attempts,
+                                            &format!("{error:#}"),
+                                        )
+                                        .await?;
+                                        quarantine_compaction_staging(&nats, &wfi_id).await?;
+                                        if let Err(ack_error) = msg.ack().await {
+                                            eprintln!("compaction_drain: quarantine queue ack failed: {ack_error}");
+                                        }
+                                        eprintln!(
+                                            "compaction_drain: quarantined repeated unknown finalization failure id={quarantine_id} workflow={wfi_id} reference={source_reference}"
+                                        );
+                                    } else {
+                                        let delay = retry_delay(&source_reference, observation.attempts);
+                                        if let Err(nak_error) = msg
+                                            .ack_with(jetstream::AckKind::Nak(Some(delay)))
+                                            .await
+                                        {
+                                            eprintln!("compaction_drain: NAK failed: {nak_error}");
+                                        }
+                                        if observation.should_log {
+                                            eprintln!(
+                                                "compaction_drain: finalization retry workflow={wfi_id} attempts={} delay_ms={} fingerprint={} error={error:#}",
+                                                observation.attempts,
+                                                delay.as_millis(),
+                                                observation.error_fingerprint
+                                            );
+                                        }
                                     }
                                     continue;
                                 }
                                 if let Err(error) = msg.ack().await {
                                     eprintln!(
-                                        "compaction_drain: ack failed for {}: {} (redelivery converges)",
+                                        "compaction_drain: queue ack failed for {}: {} (redelivery converges)",
                                         wfi_id, error
                                     );
                                 } else {
@@ -1330,17 +2071,97 @@ pub async fn run_compaction_drain_with_scope_reader(
                                         wfi_id, job.projection.state
                                     );
                                 }
+                                clear_failure_observation(
+                                    &repositories,
+                                    tenant_id,
+                                    &msg.payload,
+                                    "all-nats",
+                                    &source_reference,
+                                )
+                                .await;
                             }
-                            Err(e) => {
-                                eprintln!(
-                                    "compaction_drain: archival failed for {}: {e:#} (NAK; queue redelivers)",
-                                    wfi_id
-                                );
-                                if let Err(e) = msg
-                                    .ack_with(jetstream::AckKind::Nak(None))
-                                    .await
-                                {
-                                    eprintln!("compaction_drain: NAK failed: {}", e);
+                            Err(error) => {
+                                if is_permanent_compaction_failure(&error) {
+                                    let quarantine_id = persist_compaction_quarantine(
+                                        &repositories,
+                                        tenant_id,
+                                        &msg.payload,
+                                        "all-nats",
+                                        &source_reference,
+                                        "permanent",
+                                        1,
+                                        &format!("{error:#}"),
+                                    )
+                                    .await?;
+                                    eprintln!(
+                                        "compaction_drain: quarantined permanent failure id={quarantine_id} workflow={wfi_id} reference={source_reference}"
+                                    );
+                                    if let Err(cleanup_error) =
+                                        quarantine_compaction_staging(&nats, &wfi_id).await
+                                    {
+                                        eprintln!(
+                                            "compaction_drain: quarantine staging cleanup failed for {wfi_id}: {cleanup_error:#} (NAK; queue redelivers)"
+                                        );
+                                        if let Err(nak_error) =
+                                            msg.ack_with(jetstream::AckKind::Nak(None)).await
+                                        {
+                                            eprintln!(
+                                                "compaction_drain: quarantine NAK failed: {nak_error}"
+                                            );
+                                        }
+                                        continue;
+                                    }
+                                    if let Err(error) = msg.ack().await {
+                                        eprintln!("compaction_drain: quarantine queue ack failed: {error}");
+                                    }
+                                } else {
+                                    let class = classify_retryable_compaction_failure(&error);
+                                    let observation = observe_retryable_failure(
+                                        &repositories,
+                                        tenant_id,
+                                        &msg.payload,
+                                        "all-nats",
+                                        &source_reference,
+                                        class,
+                                        &error,
+                                    )
+                                    .await?;
+                                    if unknown_failure_due_for_quarantine(class, &observation) {
+                                        let quarantine_id = persist_compaction_quarantine(
+                                            &repositories,
+                                            tenant_id,
+                                            &msg.payload,
+                                            "all-nats",
+                                            &source_reference,
+                                            class.as_str(),
+                                            observation.attempts,
+                                            &format!("{error:#}"),
+                                        )
+                                        .await?;
+                                        quarantine_compaction_staging(&nats, &wfi_id).await?;
+                                        if let Err(ack_error) = msg.ack().await {
+                                            eprintln!("compaction_drain: quarantine queue ack failed: {ack_error}");
+                                        }
+                                        eprintln!(
+                                            "compaction_drain: quarantined repeated unknown failure id={quarantine_id} workflow={wfi_id} reference={source_reference}"
+                                        );
+                                    } else {
+                                        let delay = retry_delay(&source_reference, observation.attempts);
+                                        if let Err(nak_error) = msg
+                                            .ack_with(jetstream::AckKind::Nak(Some(delay)))
+                                            .await
+                                        {
+                                            eprintln!("compaction_drain: NAK failed: {nak_error}");
+                                        }
+                                        if observation.should_log {
+                                            eprintln!(
+                                                "compaction_drain: archival retry workflow={wfi_id} attempts={} delay_ms={} fingerprint={} error={error:#}",
+                                                observation.attempts,
+                                                delay.as_millis(),
+                                                observation.error_fingerprint
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1369,6 +2190,7 @@ pub async fn run_compaction_drain_with_scope_reader(
 mod tests {
     use std::fs;
     use std::process::{Command, Stdio};
+    use std::sync::Mutex;
     use std::time::Instant;
 
     use prost::Message;
@@ -1381,13 +2203,16 @@ mod tests {
     use testcontainers_modules::testcontainers::runners::AsyncRunner;
     use testcontainers_modules::testcontainers::ImageExt;
     use tickr_ctx::nats_scope::{NatsScopeError, NatsScopeStore};
-    use tickr_migrations::{apply_target, MigrationTarget};
+    use tickr_migrations::backend::RepositoryFactory;
+    use tickr_migrations::compaction_quarantine_repository::QuarantineCompactionInput;
+    use tickr_migrations::{apply_sqlite, apply_target, sqlite_writer_options, MigrationTarget};
     use tickr_proto::archive::{ArchiveProjection, CompactionEnvelope};
+    use tickr_proto::config::DataPlaneSql;
     use tickr_proto::coord::log_stream::content_digest;
     use tickr_proto::instance::SnapshotTaskInstance;
 
     use super::*;
-    use crate::relay::stage_compaction_and_send_ack;
+    use crate::relay::{init_relay_tx, stage_compaction};
 
     const CHILD_ENV: &str = "TICKR_TEST_COMPACTION_CHILD";
     const NATS_ENV: &str = "TICKR_TEST_COMPACTION_NATS_URL";
@@ -1717,11 +2542,8 @@ mod tests {
         let payload = fs::read(std::env::var(PAYLOAD_ENV)?)?;
 
         let (ack_tx, mut ack_rx) = tokio::sync::mpsc::channel(1);
-        stage_compaction_and_send_ack(&nats, payload, &ack_tx).await?;
-        tokio::time::timeout(Duration::from_secs(5), ack_rx.recv())
-            .await?
-            .ok_or_else(|| anyhow!("CompactionAck channel closed"))?;
-
+        init_relay_tx(ack_tx).await;
+        stage_compaction(&nats, payload).await?;
         let shutdown = CancellationToken::new();
         let drain = tokio::spawn(run_compaction_drain(
             nats.clone(),
@@ -1729,6 +2551,9 @@ mod tests {
             crate::system_tasks::log_uploader::production_log_storage()?,
             shutdown.clone(),
         ));
+        tokio::time::timeout(Duration::from_secs(5), ack_rx.recv())
+            .await?
+            .ok_or_else(|| anyhow!("CompactionAck channel closed"))?;
         let js = jetstream::new(nats);
         let mut stream = js.get_stream(STREAM_NAME).await?;
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -1926,5 +2751,309 @@ mod tests {
             );
         }
         Ok(())
+    }
+    #[tokio::test]
+    async fn startup_republishes_staged_payload_missing_queue_evidence() -> Result<()> {
+        let Some((_nats, nats_url)) = start_nats().await else {
+            return Ok(());
+        };
+        let nats = async_nats::connect(&nats_url).await?;
+        let js = jetstream::new(nats.clone());
+        let mut stream = ensure_stream(&js).await?;
+        let store = ensure_staging_store(&js).await?;
+        let (payload, _, _) = compaction_payload(Uuid::new_v4());
+        let identity = compaction_identity(&payload)?;
+        create_stage_value(
+            &store,
+            &staging_key(PAYLOAD_KEY_PREFIX, &identity),
+            &payload,
+            "raw payload",
+        )
+        .await?;
+        assert_eq!(stream.info().await?.state.messages, 0);
+
+        assert_eq!(republish_unmarked_compaction_jobs(&nats).await?, 1);
+        assert_eq!(stream.info().await?.state.messages, 1);
+        assert!(
+            read_stage_value(&store, &staging_key(QUEUED_KEY_PREFIX, &identity))
+                .await?
+                .is_some()
+        );
+
+        assert_eq!(republish_unmarked_compaction_jobs(&nats).await?, 0);
+        assert_eq!(stream.info().await?.state.messages, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn all_nats_quarantine_settles_source_and_allows_exact_redrive() -> Result<()> {
+        let Some((_nats, nats_url)) = start_nats().await else {
+            return Ok(());
+        };
+        let nats = async_nats::connect(&nats_url).await?;
+        let staging = AllNatsCompactionStaging::new(nats.clone());
+        staging.prepare().await.map_err(anyhow::Error::msg)?;
+        let workflow_instance_id = Uuid::new_v4();
+        let (payload, _, _) = compaction_payload(workflow_instance_id);
+        staging.stage(&payload).await.map_err(anyhow::Error::msg)?;
+        let delivery = staging
+            .next()
+            .await
+            .map_err(anyhow::Error::msg)?
+            .expect("staged all-NATS delivery");
+        delivery.quarantine().await.map_err(anyhow::Error::msg)?;
+
+        let js = jetstream::new(nats.clone());
+        let mut stream = js.get_stream(STREAM_NAME).await?;
+        assert_eq!(stream.info().await?.state.messages, 0);
+        let store = ensure_staging_store(&js).await?;
+        let identity = workflow_instance_id.to_string();
+        assert!(
+            read_stage_value(&store, &staging_key(PAYLOAD_KEY_PREFIX, &identity))
+                .await?
+                .is_none()
+        );
+        assert!(
+            read_stage_value(&store, &staging_key(QUEUED_KEY_PREFIX, &identity))
+                .await?
+                .is_none()
+        );
+        staging
+            .prepare_redrive(&payload)
+            .await
+            .map_err(anyhow::Error::msg)?;
+
+        staging.stage(&payload).await.map_err(anyhow::Error::msg)?;
+        assert_eq!(stream.info().await?.state.messages, 1);
+        Ok(())
+    }
+
+    struct RecordingStaging {
+        payloads: Mutex<Vec<Vec<u8>>>,
+        failure: Option<&'static str>,
+    }
+
+    impl CompactionStaging for RecordingStaging {
+        fn prepare(&self) -> CompactionFuture<'_, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn stage<'a>(
+            &'a self,
+            encoded_compaction: &'a [u8],
+        ) -> CompactionFuture<'a, Result<(), String>> {
+            if let Some(failure) = self.failure {
+                return Box::pin(async move { Err(failure.to_owned()) });
+            }
+            Box::pin(async move {
+                self.payloads
+                    .lock()
+                    .map_err(|_| "recording staging mutex poisoned".to_owned())?
+                    .push(encoded_compaction.to_vec());
+                Ok(())
+            })
+        }
+
+        fn next(
+            &self,
+        ) -> CompactionFuture<'_, Result<Option<Box<dyn CompactionStagingDelivery>>, String>>
+        {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    #[tokio::test]
+    async fn requested_redrive_republishes_exact_quarantined_bytes_once() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let url = format!("sqlite://{}", directory.path().join("tickr.db").display());
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(sqlite_writer_options(&url, true)?)
+            .await?;
+        apply_sqlite(MigrationTarget::Conductor, &pool).await?;
+        pool.close().await;
+        let repositories = RepositoryFactory::new(DataPlaneSql::Sqlite { url })
+            .open_writer()
+            .await?;
+        let payload = b"exact-quarantined-envelope";
+        let tenant_id = tickr_proto::TenantId::from_slug("redrive-test");
+        let quarantined = repositories
+            .quarantine_compaction(QuarantineCompactionInput {
+                tenant_id,
+                workflow_instance_id: Some(Uuid::new_v4()),
+                payload,
+                source: "all-redis",
+                source_reference: "stream=1-0;identity=test",
+                failure_class: "decode",
+                reason: "decode failed",
+                attempts: 1,
+                now: Utc::now(),
+            })
+            .await?;
+        repositories
+            .request_compaction_redrive(tenant_id, quarantined.id, "test-redrive", Utc::now())
+            .await?;
+        let staging = RecordingStaging {
+            payloads: Mutex::new(Vec::new()),
+            failure: None,
+        };
+
+        let (first, second) = tokio::join!(
+            redrive_requested_compactions(&repositories, tenant_id, &staging),
+            redrive_requested_compactions(&repositories, tenant_id, &staging),
+        );
+        assert_eq!(first? + second?, 1);
+        let recorded = staging
+            .payloads
+            .lock()
+            .map_err(|_| anyhow!("recording staging mutex poisoned"))?;
+        assert_eq!(recorded.as_slice(), &[payload.to_vec()]);
+        drop(recorded);
+        assert_eq!(
+            redrive_requested_compactions(&repositories, tenant_id, &staging).await?,
+            0
+        );
+        let recovered = repositories
+            .compaction_quarantine(tenant_id, quarantined.id)
+            .await?
+            .expect("quarantine evidence is retained after recovery");
+        assert_eq!(
+            recovered.state,
+            tickr_migrations::compaction_quarantine_repository::CompactionQuarantineState::Recovered
+        );
+        assert_eq!(
+            repositories
+                .compaction_quarantine_history(tenant_id, quarantined.id)
+                .await?
+                .iter()
+                .map(|event| event.state)
+                .collect::<Vec<_>>(),
+            vec![
+                tickr_migrations::compaction_quarantine_repository::CompactionQuarantineState::Quarantined,
+                tickr_migrations::compaction_quarantine_repository::CompactionQuarantineState::RedrivePending,
+                tickr_migrations::compaction_quarantine_repository::CompactionQuarantineState::Redriving,
+                tickr_migrations::compaction_quarantine_repository::CompactionQuarantineState::Recovered,
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejected_redrive_is_recorded_and_can_be_requested_again() -> Result<()> {
+        use tickr_migrations::compaction_quarantine_repository::CompactionQuarantineState;
+
+        let directory = tempfile::tempdir()?;
+        let url = format!("sqlite://{}", directory.path().join("tickr.db").display());
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(sqlite_writer_options(&url, true)?)
+            .await?;
+        apply_sqlite(MigrationTarget::Conductor, &pool).await?;
+        pool.close().await;
+        let repositories = RepositoryFactory::new(DataPlaneSql::Sqlite { url })
+            .open_writer()
+            .await?;
+        let tenant_id = tickr_proto::TenantId::from_slug("redrive-failure-test");
+        let quarantined = repositories
+            .quarantine_compaction(QuarantineCompactionInput {
+                tenant_id,
+                workflow_instance_id: None,
+                payload: b"retriable-quarantined-envelope",
+                source: "lite-local",
+                source_reference: "row=1",
+                failure_class: "staging",
+                reason: "initial staging failed",
+                attempts: 1,
+                now: Utc::now(),
+            })
+            .await?;
+        repositories
+            .request_compaction_redrive(tenant_id, quarantined.id, "failing-attempt", Utc::now())
+            .await?;
+        let failing = RecordingStaging {
+            payloads: Mutex::new(Vec::new()),
+            failure: Some("staging remains unavailable"),
+        };
+        assert_eq!(
+            redrive_requested_compactions(&repositories, tenant_id, &failing).await?,
+            0
+        );
+        let failed = repositories
+            .compaction_quarantine(tenant_id, quarantined.id)
+            .await?
+            .expect("failed redrive evidence remains readable");
+        assert_eq!(failed.state, CompactionQuarantineState::RedriveFailed);
+        assert_eq!(
+            failed.redrive_error.as_deref(),
+            Some("staging remains unavailable")
+        );
+
+        repositories
+            .request_compaction_redrive(tenant_id, quarantined.id, "recovery-attempt", Utc::now())
+            .await?;
+        let recovered = RecordingStaging {
+            payloads: Mutex::new(Vec::new()),
+            failure: None,
+        };
+        assert_eq!(
+            redrive_requested_compactions(&repositories, tenant_id, &recovered).await?,
+            1
+        );
+        assert_eq!(
+            repositories
+                .compaction_quarantine(tenant_id, quarantined.id)
+                .await?
+                .expect("recovered quarantine evidence remains readable")
+                .state,
+            CompactionQuarantineState::Recovered
+        );
+        Ok(())
+    }
+    #[test]
+    fn retry_policy_bounds_unknown_failures_without_escalating_transient_failures() {
+        use tickr_migrations::compaction_quarantine_repository::CompactionFailureObservation;
+
+        let first_seen_at = Utc::now();
+        let mut observation = CompactionFailureObservation {
+            attempts: COMPACTION_UNKNOWN_MAX_ATTEMPTS - 1,
+            first_seen_at,
+            last_seen_at: first_seen_at + COMPACTION_UNKNOWN_MAX_AGE
+                - chrono::Duration::milliseconds(1),
+            error_fingerprint: "stable".to_owned(),
+            should_log: false,
+        };
+        assert!(!unknown_failure_due_for_quarantine(
+            CompactionFailureClass::Unknown,
+            &observation
+        ));
+        observation.attempts += 1;
+        assert!(unknown_failure_due_for_quarantine(
+            CompactionFailureClass::Unknown,
+            &observation
+        ));
+        observation.attempts = 1;
+        observation.last_seen_at = first_seen_at + COMPACTION_UNKNOWN_MAX_AGE;
+        assert!(unknown_failure_due_for_quarantine(
+            CompactionFailureClass::Unknown,
+            &observation
+        ));
+        assert!(!unknown_failure_due_for_quarantine(
+            CompactionFailureClass::Transient,
+            &observation
+        ));
+
+        assert_eq!(
+            classify_retryable_compaction_failure(&anyhow!("connection reset by peer")),
+            CompactionFailureClass::Transient
+        );
+        assert_eq!(
+            classify_retryable_compaction_failure(&anyhow!("opaque provider failure")),
+            CompactionFailureClass::Unknown
+        );
+        assert_eq!(
+            retry_delay("stable-delivery", 3),
+            retry_delay("stable-delivery", 3)
+        );
+        assert!(retry_delay("stable-delivery", u64::MAX) < Duration::from_secs(7));
     }
 }

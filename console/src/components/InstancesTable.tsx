@@ -6,7 +6,7 @@ import { StateBadge } from '@/components/StateBadge';
 import type { WorkflowInstance } from '@/api/client';
 
 /** Terminal run states — everything else is "live" (non-terminal). */
-const TERMINAL = new Set(['Completed', 'Failed']);
+const TERMINAL = new Set(['Completed', 'Failed', 'Cancelled']);
 const pad = (n: number) => (n < 10 ? `0${n}` : `${n}`);
 
 /** Scheduled time as a relative day + clock ("today 14:32" / "3d ago 09:00"). */

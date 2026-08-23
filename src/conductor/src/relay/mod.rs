@@ -18,12 +18,13 @@ pub use service::publish_dispatch_and_deliver;
 pub use service::run_streaming;
 pub use service::run_streaming_with_roles;
 pub use service::run_streaming_with_task_events;
+pub use service::send_compaction_ack;
 pub use service::send_gate_outcome;
 pub use service::send_patch_workflow_instance;
 pub use service::send_signal;
 pub use service::send_workflow_registration;
 #[cfg(test)]
-pub(crate) use service::stage_compaction_and_send_ack;
+pub(crate) use service::stage_compaction;
 pub use service::task_event_consumer;
 pub use service::try_send_gate_outcome;
 pub use service::try_send_signal;

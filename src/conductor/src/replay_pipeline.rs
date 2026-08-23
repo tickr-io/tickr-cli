@@ -173,9 +173,22 @@ pub enum ReplayError {
     Archive(#[source] anyhow::Error),
 }
 
-/// The deterministic replay instance id, `UUIDv5(source_instance_id,
-/// signal_id)`. The UUID pair is the stable cross-plane replay identity.
-pub fn replay_instance_id(source_instance_id: Uuid, signal_id: Uuid) -> Uuid {
+/// Deterministic replay Workflow-instance id. The UUIDv5 name binds the
+/// Workflow, source run, and replay Signal; the Workflow id's first four bytes
+/// replace the digest prefix so existing live lookup routing remains valid.
+/// UUID version and RFC variant bits are outside that prefix and remain intact.
+pub fn replay_instance_id(workflow_id: Uuid, source_instance_id: Uuid, signal_id: Uuid) -> Uuid {
+    const REPLAY_NAMESPACE: Uuid = Uuid::from_bytes(*b"tickr_replay_id\0");
+    let mut name = [0_u8; 48];
+    name[..16].copy_from_slice(workflow_id.as_bytes());
+    name[16..32].copy_from_slice(source_instance_id.as_bytes());
+    name[32..].copy_from_slice(signal_id.as_bytes());
+    let mut bytes = *Uuid::new_v5(&REPLAY_NAMESPACE, &name).as_bytes();
+    bytes[..4].copy_from_slice(&workflow_id.as_bytes()[..4]);
+    Uuid::from_bytes(bytes)
+}
+
+fn legacy_replay_instance_id(source_instance_id: Uuid, signal_id: Uuid) -> Uuid {
     const REPLAY_NAMESPACE: Uuid = Uuid::from_bytes(*b"tickr_replay_id\0");
     let mut name = [0_u8; 32];
     name[..16].copy_from_slice(source_instance_id.as_bytes());
@@ -257,7 +270,7 @@ pub async fn process_replay(
     {
         Some(source) => source,
         None => {
-            let replay_id = replay_instance_id(req.source_instance_id, signal_id);
+            let replay_id = legacy_replay_instance_id(req.source_instance_id, signal_id);
             let input = ReplayLifecycleInput {
                 replay_instance_id: replay_id,
                 source_instance_id: req.source_instance_id,
@@ -285,6 +298,7 @@ pub async fn process_replay(
             };
         }
     };
+    let workflow_id = archived.workflow_id;
     let source_run = source_run_from_repository(req.source_instance_id, &archived);
 
     // Fireability is validated before the lifecycle insert. Invalid input
@@ -297,6 +311,7 @@ pub async fn process_replay(
         _ => default_resume_from(seed_graph),
     };
     let (seed, report) = mint_replay_seed(
+        workflow_id,
         req.source_instance_id,
         seed_graph,
         archived.projection.tasks.clone(),
@@ -305,7 +320,7 @@ pub async fn process_replay(
         signal_id,
     )
     .map_err(map_seed_reject)?;
-    let replay_id = replay_instance_id(req.source_instance_id, signal_id);
+    let replay_id = replay_instance_id(workflow_id, req.source_instance_id, signal_id);
     let seed_pre_grounded = seed_pre_grounded_ids(&seed);
 
     let ancestors = gather_ancestors(repositories, &source_run)
@@ -474,21 +489,24 @@ async fn build_drive_inputs(
     archived: &ReplaySource,
     shadow_writes: Vec<CarriedKey>,
 ) -> Result<DriveInputs> {
-    let expected_replay_id = replay_instance_id(row.source_instance_id, row.signal_id);
-    if row.replay_instance_id != expected_replay_id {
+    let workflow_id = archived.workflow_id;
+    let source_run = source_run_from_repository(row.source_instance_id, archived);
+    let expected_replay_id = replay_instance_id(workflow_id, row.source_instance_id, row.signal_id);
+    let legacy_replay_id = legacy_replay_instance_id(row.source_instance_id, row.signal_id);
+    if row.replay_instance_id != expected_replay_id && row.replay_instance_id != legacy_replay_id {
         anyhow::bail!(
-            "replay identity mismatch: row {} but source/signal derive {}",
+            "replay identity mismatch: row {} but workflow/source/signal derive {}",
             row.replay_instance_id,
             expected_replay_id
         );
     }
-    let source_run = source_run_from_repository(row.source_instance_id, archived);
     let seed_graph = archived
         .projection
         .graph
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("archived projection carries no graph"))?;
     let (seed, _report) = mint_replay_seed(
+        workflow_id,
         row.source_instance_id,
         seed_graph,
         archived.projection.tasks.clone(),
@@ -836,4 +854,25 @@ pub async fn fetch_row(
     replay_instance_id: Uuid,
 ) -> Result<Option<ReplayRow>, RepositoryError> {
     repositories.replay_lifecycle(replay_instance_id).await
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    #[test]
+    fn replay_identity_matches_cross_plane_known_vector_and_live_lookup_prefix() {
+        let workflow_id = Uuid::parse_str("11223344-5566-4788-99aa-bbccddeeff00").unwrap();
+        let source_instance_id = Uuid::parse_str("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee").unwrap();
+        let signal_id = Uuid::parse_str("01234567-89ab-4cde-8f01-23456789abcd").unwrap();
+        let replay_id = replay_instance_id(workflow_id, source_instance_id, signal_id);
+
+        assert_eq!(
+            replay_id,
+            Uuid::parse_str("11223344-65cf-5588-a187-8c623427b37e").unwrap()
+        );
+        assert_eq!(&replay_id.as_bytes()[..4], &workflow_id.as_bytes()[..4]);
+        assert_eq!(replay_id.get_version_num(), 5);
+        assert_eq!(replay_id.get_variant(), uuid::Variant::RFC4122);
+    }
 }

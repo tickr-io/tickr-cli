@@ -28,7 +28,7 @@ const REPLAY_STATUSES: &[&str] = &[
     STATUS_RELEASED,
     STATUS_VERSION_UNRESOLVABLE,
 ];
-const TERMINAL_WORKFLOW_STATES: &[&str] = &["Completed", "Failed"];
+const TERMINAL_WORKFLOW_STATES: &[&str] = &["Completed", "Failed", "Cancelled"];
 const MAX_REPLAY_LEASE_BATCH: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

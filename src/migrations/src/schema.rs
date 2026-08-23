@@ -45,6 +45,9 @@ struct EnumSpec {
 
 const TABLES: &[&str] = &[
     "events",
+    "compaction_drain_failures",
+    "compaction_quarantine",
+    "compaction_quarantine_history",
     "local_compaction_staging",
     "local_task_cancellation_ack_outbox",
     "local_task_cancellation_fences",
@@ -88,6 +91,108 @@ const COLUMNS: &[ColumnSpec] = &[
     column!("events", "event_type", Text, false),
     column!("events", "payload", Json, false),
     column!("events", "archived_at", Timestamp, false),
+    column!("compaction_drain_failures", "tenant_id", Uuid, false),
+    column!(
+        "compaction_drain_failures",
+        "workflow_instance_id",
+        Uuid,
+        true
+    ),
+    column!("compaction_drain_failures", "payload_digest", Text, false),
+    column!("compaction_drain_failures", "source", Text, false),
+    column!("compaction_drain_failures", "source_reference", Text, false),
+    column!("compaction_drain_failures", "failure_class", Text, false),
+    column!(
+        "compaction_drain_failures",
+        "error_fingerprint",
+        Text,
+        false
+    ),
+    column!("compaction_drain_failures", "reason", Text, false),
+    column!("compaction_drain_failures", "attempts", Integer, false),
+    column!(
+        "compaction_drain_failures",
+        "first_seen_at",
+        Timestamp,
+        false
+    ),
+    column!(
+        "compaction_drain_failures",
+        "last_seen_at",
+        Timestamp,
+        false
+    ),
+    column!("compaction_quarantine", "id", Uuid, false),
+    column!("compaction_quarantine", "tenant_id", Uuid, false),
+    column!("compaction_quarantine", "workflow_instance_id", Uuid, true),
+    column!("compaction_quarantine", "payload_digest", Text, false),
+    column!("compaction_quarantine", "payload", Bytes, false),
+    column!("compaction_quarantine", "source", Text, false),
+    column!("compaction_quarantine", "source_reference", Text, false),
+    column!("compaction_quarantine", "failure_class", Text, false),
+    column!("compaction_quarantine", "error_fingerprint", Text, false),
+    column!("compaction_quarantine", "reason", Text, false),
+    column!("compaction_quarantine", "attempts", Integer, false),
+    column!("compaction_quarantine", "first_seen_at", Timestamp, false),
+    column!("compaction_quarantine", "last_seen_at", Timestamp, false),
+    column!("compaction_quarantine", "state", Enum, false),
+    column!("compaction_quarantine", "redrive_key", Text, true),
+    column!("compaction_quarantine", "redrive_id", Uuid, true),
+    column!(
+        "compaction_quarantine",
+        "redrive_requested_at",
+        Timestamp,
+        true
+    ),
+    column!(
+        "compaction_quarantine",
+        "redrive_started_at",
+        Timestamp,
+        true
+    ),
+    column!(
+        "compaction_quarantine",
+        "redrive_completed_at",
+        Timestamp,
+        true
+    ),
+    column!("compaction_quarantine", "redrive_error", Text, true),
+    column!("compaction_quarantine_history", "id", Uuid, false),
+    column!(
+        "compaction_quarantine_history",
+        "quarantine_id",
+        Uuid,
+        false
+    ),
+    column!("compaction_quarantine_history", "tenant_id", Uuid, false),
+    column!("compaction_quarantine_history", "state", Enum, false),
+    column!("compaction_quarantine_history", "redrive_id", Uuid, true),
+    column!(
+        "compaction_quarantine_history",
+        "idempotency_key",
+        Text,
+        true
+    ),
+    column!(
+        "compaction_quarantine_history",
+        "failure_class",
+        Text,
+        false
+    ),
+    column!(
+        "compaction_quarantine_history",
+        "error_fingerprint",
+        Text,
+        false
+    ),
+    column!("compaction_quarantine_history", "reason", Text, false),
+    column!("compaction_quarantine_history", "attempts", Integer, false),
+    column!(
+        "compaction_quarantine_history",
+        "occurred_at",
+        Timestamp,
+        false
+    ),
     column!(
         "local_task_dispatch_quarantine",
         "dispatch_key",
@@ -420,6 +525,18 @@ const PRIMARY_KEYS: &[KeySpec] = &[
         columns: &["seq"],
     },
     KeySpec {
+        table: "compaction_drain_failures",
+        columns: &["tenant_id", "payload_digest", "source", "source_reference"],
+    },
+    KeySpec {
+        table: "compaction_quarantine",
+        columns: &["id"],
+    },
+    KeySpec {
+        table: "compaction_quarantine_history",
+        columns: &["id"],
+    },
+    KeySpec {
         table: "local_compaction_staging",
         columns: &["workflow_instance_id"],
     },
@@ -519,6 +636,10 @@ const UNIQUE_KEYS: &[KeySpec] = &[
         columns: &["id"],
     },
     KeySpec {
+        table: "compaction_quarantine_history",
+        columns: &["quarantine_id", "idempotency_key", "state"],
+    },
+    KeySpec {
         table: "local_task_dispatches",
         columns: &["task_instance_id", "workflow_instance_id"],
     },
@@ -555,6 +676,13 @@ const FOREIGN_KEYS: &[ForeignKeySpec] = &[
         referenced_table: "workflow_instances",
         referenced_columns: &["id"],
         on_delete: "CASCADE",
+    },
+    ForeignKeySpec {
+        table: "compaction_quarantine_history",
+        columns: &["quarantine_id"],
+        referenced_table: "compaction_quarantine",
+        referenced_columns: &["id"],
+        on_delete: "NO ACTION",
     },
     ForeignKeySpec {
         table: "local_task_cancellation_ack_outbox",
@@ -629,6 +757,28 @@ const FOREIGN_KEYS: &[ForeignKeySpec] = &[
 ];
 
 const ENUMS: &[EnumSpec] = &[
+    EnumSpec {
+        table: "compaction_quarantine",
+        column: "state",
+        values: &[
+            "quarantined",
+            "redrive-pending",
+            "redriving",
+            "recovered",
+            "redrive-failed",
+        ],
+    },
+    EnumSpec {
+        table: "compaction_quarantine_history",
+        column: "state",
+        values: &[
+            "quarantined",
+            "redrive-pending",
+            "redriving",
+            "recovered",
+            "redrive-failed",
+        ],
+    },
     EnumSpec {
         table: "workflow_patch_task_builds",
         column: "status",

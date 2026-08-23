@@ -1,18 +1,18 @@
 //! Tickr Lite's local Compaction stage and drain roles.
 //!
-//! Relay handling only stores the published envelope and returns its ACK. The
-//! drain owns every irreversible archive side effect, and it purges each local
-//! source only after the linked archive transaction has committed.
+//! Relay handling only stores the published envelope. The drain commits and
+//! reads back the exact archive, publishes `COMPACTION_ACK`, then retries
+//! nonessential source cleanup independently.
 
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tickr_conductor::system_tasks::build_ack;
 use tickr_migrations::archive_repository::{
     ArchiveTerminalWorkflowInput, LocalCompactionArchiveCompletion,
 };
-use tickr_migrations::backend::WriterRepositoryBundle;
+use tickr_migrations::backend::{RepositoryError, RepositoryErrorKind, WriterRepositoryBundle};
+use tickr_migrations::compaction_quarantine_repository::QuarantineCompactionInput;
 use tickr_migrations::compaction_repository::{
     LocalCompactionDrainRecord, PurgeLocalCompactionOutcome, StageLocalCompactionInput,
     StageLocalCompactionOutcome,
@@ -23,7 +23,6 @@ use tickr_migrations::scope_repository::{
 };
 use tickr_migrations::task_pickup_repository::LocalTaskLogStream;
 use tickr_proto::codec::compaction::decode_envelope;
-use tickr_proto::ConductorRelayMessage;
 use uuid::Uuid;
 
 use crate::data_directory::DataDirectory;
@@ -77,9 +76,8 @@ impl<'a> LocalCompactionStager<'a> {
         Self { repository }
     }
 
-    /// Stage bytes before returning `COMPACTION_ACK`; no terminal archive
-    /// repository operation is reachable from this method.
-    pub async fn stage_for_relay(&self, payload: &[u8]) -> Result<ConductorRelayMessage> {
+    /// Stage exact bytes durably; the drain owns archive acknowledgement.
+    pub async fn stage_for_relay(&self, payload: &[u8]) -> Result<()> {
         let envelope = decode_envelope(payload).context("decode Compaction envelope")?;
         let projection = envelope
             .projection
@@ -122,9 +120,7 @@ impl<'a> LocalCompactionStager<'a> {
             StageLocalCompactionOutcome::Staged
             | StageLocalCompactionOutcome::AlreadyStaged
             | StageLocalCompactionOutcome::AlreadyComplete
-            | StageLocalCompactionOutcome::AlreadyPurged => {
-                Ok(build_ack(&projection.id, &envelope.correlation))
-            }
+            | StageLocalCompactionOutcome::AlreadyPurged => Ok(()),
         }
     }
 }
@@ -132,6 +128,7 @@ impl<'a> LocalCompactionStager<'a> {
 pub struct LocalCompactionDrain<'a> {
     repository: &'a WriterRepositoryBundle,
     data_directory: &'a DataDirectory,
+    tenant_id: Option<tickr_proto::TenantId>,
 }
 
 impl<'a> LocalCompactionDrain<'a> {
@@ -142,6 +139,19 @@ impl<'a> LocalCompactionDrain<'a> {
         Self {
             repository,
             data_directory,
+            tenant_id: None,
+        }
+    }
+
+    pub const fn new_for_tenant(
+        repository: &'a WriterRepositoryBundle,
+        data_directory: &'a DataDirectory,
+        tenant_id: tickr_proto::TenantId,
+    ) -> Self {
+        Self {
+            repository,
+            data_directory,
+            tenant_id: Some(tenant_id),
         }
     }
 
@@ -165,8 +175,47 @@ impl<'a> LocalCompactionDrain<'a> {
                 payload,
                 payload_digest,
             } => {
-                self.drain_staged(workflow_instance_id, payload, payload_digest)
-                    .await?
+                if let Err(error) = self
+                    .drain_staged(
+                        workflow_instance_id,
+                        payload.clone(),
+                        payload_digest.clone(),
+                    )
+                    .await
+                {
+                    if !is_permanent_compaction_failure(&error) {
+                        return Err(error);
+                    }
+                    let source_reference = format!(
+                        "workflow_instance_id={workflow_instance_id};digest={payload_digest}"
+                    );
+                    let reason = format!("{error:#}").chars().take(2_048).collect::<String>();
+                    let quarantine = self
+                        .repository
+                        .quarantine_compaction(QuarantineCompactionInput {
+                            tenant_id: self
+                                .tenant_id
+                                .unwrap_or_else(tickr_proto::TenantId::from_env),
+                            workflow_instance_id: Some(workflow_instance_id),
+                            payload: &payload,
+                            source: "lite-local",
+                            source_reference: &source_reference,
+                            failure_class: "permanent",
+                            reason: &reason,
+                            attempts: 1,
+                            now: Utc::now(),
+                        })
+                        .await
+                        .context("persist local Compaction quarantine")?;
+                    self.repository
+                        .discard_quarantined_local_compaction(workflow_instance_id, &payload_digest)
+                        .await
+                        .context("settle quarantined local Compaction staging")?;
+                    eprintln!(
+                        "local Compaction quarantined: id={} reference={source_reference}",
+                        quarantine.id
+                    );
+                }
             }
             LocalCompactionDrainRecord::Complete {
                 workflow_instance_id,
@@ -179,6 +228,9 @@ impl<'a> LocalCompactionDrain<'a> {
                 let references: Vec<FinalLogReference> =
                     serde_json::from_value(final_log_references)
                         .context("decode committed final-Log references")?;
+                tickr_conductor::relay::send_compaction_ack(&payload)
+                    .await
+                    .context("publish committed local Compaction acknowledgement")?;
                 self.finish_cleanup(
                     workflow_instance_id,
                     &payload,
@@ -305,6 +357,9 @@ impl<'a> LocalCompactionDrain<'a> {
         // Completion is part of the archive transaction. Separate observation
         // proves that no crash can expose one durable effect without the other.
         observe_compaction_boundary(CompactionBoundary::CompletionRecorded);
+        tickr_conductor::relay::send_compaction_ack(&payload)
+            .await
+            .context("publish committed local Compaction acknowledgement")?;
 
         self.finish_cleanup(
             workflow_instance_id,
@@ -410,6 +465,29 @@ impl<'a> LocalCompactionDrain<'a> {
         }
     }
 }
+fn is_permanent_compaction_failure(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<RepositoryError>()
+            .is_some_and(|repository| {
+                matches!(
+                    repository.kind(),
+                    RepositoryErrorKind::ConstraintConflict
+                        | RepositoryErrorKind::CorruptStoredValue
+                        | RepositoryErrorKind::IncompatibleSchema
+                )
+            })
+    }) || {
+        let rendered = format!("{error:#}");
+        [
+            "payload digest mismatch",
+            "identity does not match",
+            "invalid workflow instance id",
+        ]
+        .iter()
+        .any(|marker| rendered.contains(marker))
+    }
+}
 
 fn archive_scope_entries(
     snapshot: &tickr_migrations::scope_repository::TickrCtxScopeSnapshot,
@@ -468,9 +546,8 @@ fn digest(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::io::Write as _;
     use std::os::unix::fs::PermissionsExt;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::process::{Command, Stdio};
 
     use chrono::Duration;
@@ -504,7 +581,7 @@ mod tests {
         data_path: PathBuf,
         database_url: String,
         payload_path: PathBuf,
-        acknowledgement_path: PathBuf,
+        stage_marker_path: PathBuf,
         fixture: Fixture,
         stream: Option<LogStreamIdentity>,
         signal_id: Option<Uuid>,
@@ -566,7 +643,7 @@ mod tests {
         let payload_path = temporary.path().join("compaction-envelope.bin");
         fs::write(&payload_path, &fixture.payload).unwrap();
         TestFormation {
-            acknowledgement_path: temporary.path().join("compaction-ack.bin"),
+            stage_marker_path: temporary.path().join("compaction-stage.marker"),
             _temporary: temporary,
             data_path,
             database_url,
@@ -708,8 +785,8 @@ mod tests {
             .env("TICKR_COMPACTION_CHILD_DATABASE", &formation.database_url)
             .env("TICKR_COMPACTION_CHILD_PAYLOAD", &formation.payload_path)
             .env(
-                "TICKR_COMPACTION_CHILD_ACK",
-                &formation.acknowledgement_path,
+                "TICKR_COMPACTION_CHILD_STAGE_MARKER",
+                &formation.stage_marker_path,
             )
             .env("TICKR_COMPACTION_CHILD_OPERATION", operation)
             .env("TICKR_COMPACTION_CRASH_AT", crash_at)
@@ -732,21 +809,22 @@ mod tests {
             let writer = open_writer(&database_url).await;
             match operation.as_str() {
                 "stage" => {
-                    let acknowledgement = LocalCompactionStager::new(&writer)
+                    LocalCompactionStager::new(&writer)
                         .stage_for_relay(&payload)
                         .await
                         .unwrap();
-                    assert!(!acknowledgement.payload.is_empty());
-                    if std::env::var("TICKR_COMPACTION_CRASH_AT").as_deref() == Ok("after-ack") {
-                        let mut marker =
-                            fs::File::create(std::env::var("TICKR_COMPACTION_CHILD_ACK").unwrap())
-                                .unwrap();
-                        marker.write_all(&acknowledgement.payload).unwrap();
-                        marker.sync_all().unwrap();
+                    if std::env::var("TICKR_COMPACTION_CRASH_AT").as_deref() == Ok("after-stage") {
+                        fs::write(
+                            std::env::var("TICKR_COMPACTION_CHILD_STAGE_MARKER").unwrap(),
+                            b"staged-without-ack",
+                        )
+                        .unwrap();
                         std::process::exit(86);
                     }
                 }
                 "drain" => {
+                    let (ack_tx, _ack_rx) = tokio::sync::mpsc::channel(1);
+                    tickr_conductor::relay::init_relay_tx(ack_tx).await;
                     assert!(LocalCompactionDrain::new(&writer, &data_directory)
                         .drain_next()
                         .await
@@ -767,7 +845,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn relay_stage_and_ack_survive_real_process_crashes_without_archiving() {
+    async fn relay_stage_survives_real_process_crashes_without_acknowledging() {
         let formation = empty_formation().await;
         assert_eq!(
             child_status(&formation, "stage", "staging-committed").code(),
@@ -792,18 +870,18 @@ mod tests {
         pool.close().await;
 
         assert_eq!(
-            child_status(&formation, "stage", "after-ack").code(),
+            child_status(&formation, "stage", "after-stage").code(),
             Some(86)
         );
-        assert!(!fs::read(&formation.acknowledgement_path)
-            .unwrap()
-            .is_empty());
+        assert_eq!(
+            fs::read(&formation.stage_marker_path).unwrap(),
+            b"staged-without-ack"
+        );
         let writer = open_writer(&formation.database_url).await;
-        let duplicate_ack = LocalCompactionStager::new(&writer)
+        LocalCompactionStager::new(&writer)
             .stage_for_relay(&formation.fixture.payload)
             .await
             .unwrap();
-        assert!(!duplicate_ack.payload.is_empty());
         writer.close().await;
 
         let pool = open_test_pool(&formation.database_url).await;
@@ -840,6 +918,8 @@ mod tests {
 
             let data_directory = DataDirectory::admit(&formation.data_path).unwrap();
             let writer = open_writer(&formation.database_url).await;
+            let (ack_tx, _ack_rx) = tokio::sync::mpsc::channel(4);
+            tickr_conductor::relay::init_relay_tx(ack_tx).await;
             let progressed = LocalCompactionDrain::new(&writer, &data_directory)
                 .drain_next()
                 .await
@@ -1037,15 +1117,23 @@ mod tests {
             corrupt(&formation, corruption).await;
             let data_directory = DataDirectory::admit(&formation.data_path).unwrap();
             let writer = open_writer(&formation.database_url).await;
-            let error = LocalCompactionDrain::new(&writer, &data_directory)
+            let quarantined = match LocalCompactionDrain::new(&writer, &data_directory)
                 .drain_next()
                 .await
-                .expect_err("corrupt Compaction input must not archive");
-            assert!(
-                format!("{error:#}").contains(corruption.expected()),
-                "unexpected error for {}: {error:#}",
-                corruption.expected()
-            );
+            {
+                Ok(progressed) => {
+                    assert!(progressed, "quarantine must settle the staged delivery");
+                    true
+                }
+                Err(error) => {
+                    assert!(
+                        format!("{error:#}").contains(corruption.expected()),
+                        "unexpected retryable error for {}: {error:#}",
+                        corruption.expected()
+                    );
+                    false
+                }
+            };
             writer.close().await;
             drop(data_directory);
 
@@ -1057,14 +1145,42 @@ mod tests {
                     .await
                     .unwrap();
             assert_eq!(archives, 0);
-            let state: String = sqlx::query_scalar(
-                "SELECT state FROM local_compaction_staging WHERE workflow_instance_id = ?1",
+            if quarantined {
+                let (reason, payload): (String, Vec<u8>) = sqlx::query_as(
+                    "SELECT reason, payload FROM compaction_quarantine WHERE workflow_instance_id = ?1",
+                )
+                .bind(formation.fixture.workflow_instance_id.to_string())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert!(
+                    reason.contains(corruption.expected()),
+                    "unexpected quarantine reason for {}: {reason}",
+                    corruption.expected()
+                );
+                if matches!(corruption, Corruption::CorruptCompactionPayload) {
+                    assert_eq!(payload, vec![0]);
+                } else {
+                    assert_eq!(payload, formation.fixture.payload);
+                }
+            } else {
+                let quarantine_count: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM compaction_quarantine WHERE workflow_instance_id = ?1",
+                )
+                .bind(formation.fixture.workflow_instance_id.to_string())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(quarantine_count, 0);
+            }
+            let staged: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM local_compaction_staging WHERE workflow_instance_id = ?1",
             )
             .bind(formation.fixture.workflow_instance_id.to_string())
             .fetch_one(&pool)
             .await
             .unwrap();
-            assert_eq!(state, "staged");
+            assert_eq!(staged, i64::from(!quarantined));
             pool.close().await;
             if matches!(corruption, Corruption::MissingLog) {
                 assert!(!log_journal_path(&formation).exists());

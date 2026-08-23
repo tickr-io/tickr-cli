@@ -38,9 +38,14 @@ describe('InstancesTable', () => {
   });
 
   it('liveOnly scopes the table to non-terminal runs', () => {
-    const data = [inst({ id: 'done', state: 'Completed' }), inst({ id: 'running', state: 'InProgress' })];
+    const data = [
+      inst({ id: 'done', state: 'Completed' }),
+      inst({ id: 'failed', state: 'Failed' }),
+      inst({ id: 'cancelled', state: 'Cancelled' }),
+      inst({ id: 'running', state: 'InProgress' }),
+    ];
     const { unmount } = renderTable(data, false);
-    expect(dataRows()).toHaveLength(2);
+    expect(dataRows()).toHaveLength(4);
     unmount();
     renderTable(data, true);
     expect(dataRows()).toHaveLength(1);

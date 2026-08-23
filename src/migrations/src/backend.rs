@@ -489,6 +489,81 @@ mod tests {
         pool.close().await;
         Some((container, url))
     }
+    async fn assert_compaction_quarantine_lifecycle(writer: &WriterRepositoryBundle) {
+        use crate::compaction_quarantine_repository::{
+            CompactionQuarantineState, CompactionRedriveRequestOutcome, QuarantineCompactionInput,
+        };
+
+        let tenant_id = tickr_proto::TenantId::from_slug("repository-parity");
+        let quarantined = writer
+            .quarantine_compaction(QuarantineCompactionInput {
+                tenant_id,
+                workflow_instance_id: Some(uuid::Uuid::new_v4()),
+                payload: b"repository-parity-payload",
+                source: "test",
+                source_reference: "delivery-1",
+                failure_class: "decode",
+                reason: "opaque envelope",
+                attempts: 2,
+                now: chrono::Utc::now(),
+            })
+            .await
+            .unwrap();
+        let requested = writer
+            .request_compaction_redrive(
+                tenant_id,
+                quarantined.id,
+                "repository-parity-redrive",
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap();
+        let CompactionRedriveRequestOutcome::Requested(requested) = requested else {
+            panic!("first redrive request must create a durable attempt");
+        };
+        let redrive_id = requested
+            .redrive_id
+            .expect("requested redrive has durable identity");
+        let claim_at = chrono::Utc::now();
+        assert!(writer
+            .claim_compaction_redrive(tenant_id, quarantined.id, redrive_id, claim_at)
+            .await
+            .unwrap());
+        assert!(!writer
+            .claim_compaction_redrive(
+                tenant_id,
+                quarantined.id,
+                redrive_id,
+                claim_at + chrono::Duration::seconds(1),
+            )
+            .await
+            .unwrap());
+        let claimed = writer
+            .compaction_quarantine(tenant_id, quarantined.id)
+            .await
+            .unwrap()
+            .expect("redriving quarantine remains readable");
+        assert_eq!(claimed.state, CompactionQuarantineState::Redriving);
+        assert!(writer
+            .mark_compaction_recovered(tenant_id, quarantined.id, redrive_id, chrono::Utc::now(),)
+            .await
+            .unwrap());
+        assert_eq!(
+            writer
+                .compaction_quarantine_history(tenant_id, quarantined.id)
+                .await
+                .unwrap()
+                .iter()
+                .map(|event| event.state)
+                .collect::<Vec<_>>(),
+            vec![
+                CompactionQuarantineState::Quarantined,
+                CompactionQuarantineState::RedrivePending,
+                CompactionQuarantineState::Redriving,
+                CompactionQuarantineState::Recovered,
+            ]
+        );
+    }
 
     #[test]
     fn shared_selector_defaults_and_refuses_unsupported_sqlite_topologies() {
@@ -616,6 +691,7 @@ mod tests {
             .is_err());
         reader.verify_schema().await.unwrap();
         reader.probe().await.unwrap();
+        assert_compaction_quarantine_lifecycle(&writer).await;
         writer.close().await;
         reader.close().await;
     }
@@ -672,6 +748,7 @@ mod tests {
         let writer = factory.open_writer().await.unwrap();
         writer.verify_schema().await.unwrap();
         writer.probe().await.unwrap();
+        assert_compaction_quarantine_lifecycle(&writer).await;
         writer.close().await;
 
         let reader = factory.open_read_only().await.unwrap();

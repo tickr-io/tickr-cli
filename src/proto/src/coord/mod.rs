@@ -96,6 +96,9 @@ impl CompactionStagingSeal {
 /// One durable Compaction delivery held until archive commit and source purge.
 pub trait CompactionStagingDelivery: Send {
     fn payload(&self) -> &[u8];
+    /// Formation and durable delivery coordinates used for operator evidence.
+    fn source(&self) -> &'static str;
+    fn source_reference(&self) -> String;
 
     fn load_seal(&self) -> CompactionFuture<'_, Result<Option<CompactionStagingSeal>, String>>;
 
@@ -120,11 +123,21 @@ pub trait CompactionStagingDelivery: Send {
         self: Box<Self>,
         delay: Option<Duration>,
     ) -> CompactionFuture<'static, Result<(), String>>;
+    /// Settle a delivery only after its exact bytes were durably quarantined.
+    fn quarantine(self: Box<Self>) -> CompactionFuture<'static, Result<(), String>>;
 }
 
 /// Relay producer and drain consumer sides of the selected CompactionStaging role.
 pub trait CompactionStaging: Send + Sync {
     fn prepare(&self) -> CompactionFuture<'_, Result<(), String>>;
+    /// Clear formation-native transient processing evidence before an operator
+    /// redrive while retaining durable completed identity.
+    fn prepare_redrive<'a>(
+        &'a self,
+        _encoded_compaction: &'a [u8],
+    ) -> CompactionFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
 
     fn stage<'a>(
         &'a self,

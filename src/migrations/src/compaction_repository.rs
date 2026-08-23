@@ -249,6 +249,31 @@ impl WriterRepositoryBundle {
         tx.commit().await.map_err(repository_sqlx_error)?;
         Ok(outcome)
     }
+
+    /// Remove one exact staged envelope after its bytes have been committed to
+    /// the operator quarantine. A mismatched or completed record is untouched.
+    pub async fn discard_quarantined_local_compaction(
+        &self,
+        workflow_instance_id: Uuid,
+        payload_digest: &str,
+    ) -> Result<bool, RepositoryError> {
+        validate_digest(payload_digest)?;
+        let BackendPool::Sqlite(pool) = &self.pool else {
+            return Err(configuration_error(
+                CompactionRepositoryError::RequiresSqlite,
+            ));
+        };
+        let deleted = sqlx::query(
+            "DELETE FROM local_compaction_staging \
+             WHERE workflow_instance_id = ?1 AND payload_digest = ?2 AND state = 'staged'",
+        )
+        .bind(encode_uuid(workflow_instance_id))
+        .bind(payload_digest)
+        .execute(pool)
+        .await
+        .map_err(repository_sqlx_error)?;
+        Ok(deleted.rows_affected() == 1)
+    }
 }
 
 async fn stage_local_compaction_sqlite(

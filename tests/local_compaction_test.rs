@@ -20,7 +20,6 @@ use tickr_migrations::{apply_sqlite, sqlite_writer_options, MigrationTarget};
 use tickr_proto::archive::{ArchiveProjection, CompactionEnvelope};
 use tickr_proto::config::DataPlaneSql;
 use tickr_proto::instance::SnapshotTaskInstance;
-use tickr_proto::ConductorRelayMessage;
 use uuid::Uuid;
 
 const TASK_ENVELOPE: &[u8] = br#"{"v":2,"type":"string","value":"terminal-value","secret":false,"producer":{"kind":"task","task_id":"task-7","task_name":"extract"},"created_at":"2026-07-22T00:00:00Z","sha256":"lineage-a"}"#;
@@ -196,19 +195,24 @@ async fn local_compaction_replays_after_restart_and_purges_only_after_archive_co
     let writer = open_writer(&url).await?;
     let stream = create_scope_and_claimed_log(&writer, &data_directory, &fixture).await?;
 
-    let acknowledgement: ConductorRelayMessage = LocalCompactionStager::new(&writer)
+    LocalCompactionStager::new(&writer)
         .stage_for_relay(&fixture.payload)
         .await?;
-    assert!(!acknowledgement.payload.is_empty());
     assert_eq!(
         staging_state(&url, fixture.workflow_instance_id).await?.0,
         "staged"
     );
     writer.close().await;
 
+    let (ack_tx, mut ack_rx) = tokio::sync::mpsc::channel(1);
+    tickr_conductor::relay::init_relay_tx(ack_tx).await;
     let writer = open_writer(&url).await?;
     let drain = LocalCompactionDrain::new(&writer, &data_directory);
     assert!(drain.drain_next().await?);
+    let acknowledgement = tokio::time::timeout(std::time::Duration::from_secs(1), ack_rx.recv())
+        .await?
+        .expect("local Compaction drain must publish archive acknowledgement");
+    assert!(!acknowledgement.payload.is_empty());
     assert!(!drain.drain_next().await?);
     assert_eq!(
         staging_state(&url, fixture.workflow_instance_id).await?,
@@ -295,6 +299,45 @@ async fn local_compaction_refuses_to_invent_a_missing_log_generation() -> Result
         staging_state(&url, fixture.workflow_instance_id).await?.0,
         "staged"
     );
+    writer.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_poison_compaction_is_quarantined_once_without_starving_the_drain() -> Result<()> {
+    let (_temporary, url, data_directory) = test_formation().await?;
+    let fixture = fixture();
+    let writer = open_writer(&url).await?;
+    LocalCompactionStager::new(&writer)
+        .stage_for_relay(&fixture.payload)
+        .await?;
+
+    let corrupt_payload = b"corrupt-current-protocol-envelope".to_vec();
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(sqlite_writer_options(&url, false)?)
+        .await?;
+    sqlx::query("UPDATE local_compaction_staging SET payload = ?2 WHERE workflow_instance_id = ?1")
+        .bind(fixture.workflow_instance_id.to_string())
+        .bind(serde_json::to_string(&corrupt_payload)?)
+        .execute(&pool)
+        .await?;
+    pool.close().await;
+
+    let tenant_id = tickr_proto::TenantId::from_slug("local-poison-test");
+    let drain = LocalCompactionDrain::new_for_tenant(&writer, &data_directory, tenant_id);
+    assert!(drain.drain_next().await?);
+    assert!(!drain.drain_next().await?);
+    let reader = RepositoryFactory::new(DataPlaneSql::Sqlite { url: url.clone() })
+        .open_read_only()
+        .await?;
+    let quarantined = reader
+        .list_compaction_quarantine(tenant_id, None, None, 10)
+        .await?;
+    assert_eq!(quarantined.records.len(), 1);
+    assert_eq!(quarantined.records[0].payload, corrupt_payload);
+    assert_eq!(quarantined.records[0].attempts, 1);
+    reader.close().await;
     writer.close().await;
     Ok(())
 }

@@ -209,6 +209,98 @@ components:
       - detail
       - detection_window
       type: object
+    CompactionQuarantinePageResponse:
+      properties:
+        items:
+          items:
+            $ref: '#/components/schemas/CompactionQuarantineResponse'
+          type: array
+        next_cursor:
+          type:
+          - string
+          - 'null'
+      required:
+      - items
+      type: object
+    CompactionQuarantineResponse:
+      properties:
+        attempts:
+          format: int64
+          minimum: 0
+          type: integer
+        error_fingerprint:
+          type: string
+        failure_class:
+          type: string
+        first_seen_at:
+          type: string
+        id:
+          type: string
+        last_seen_at:
+          type: string
+        latest_error:
+          type: string
+        payload_digest:
+          type: string
+        redrive_completed_at:
+          type:
+          - string
+          - 'null'
+        redrive_error:
+          type:
+          - string
+          - 'null'
+        redrive_id:
+          type:
+          - string
+          - 'null'
+        redrive_requested_at:
+          type:
+          - string
+          - 'null'
+        redrive_started_at:
+          type:
+          - string
+          - 'null'
+        source:
+          type: string
+        source_reference:
+          type: string
+        state:
+          type: string
+        tenant_id:
+          type: string
+        workflow_instance_id:
+          type:
+          - string
+          - 'null'
+      required:
+      - id
+      - tenant_id
+      - payload_digest
+      - source
+      - source_reference
+      - state
+      - failure_class
+      - error_fingerprint
+      - latest_error
+      - attempts
+      - first_seen_at
+      - last_seen_at
+      type: object
+    CompactionRedriveResponse:
+      properties:
+        id:
+          type: string
+        redrive_id:
+          type: string
+        state:
+          type: string
+      required:
+      - id
+      - redrive_id
+      - state
+      type: object
     ComponentHealth:
       description: Public API contract.
       properties:
@@ -1517,6 +1609,50 @@ components:
       - id
       - workflow_count
       type: object
+    TerminalRunResponse:
+      properties:
+        archived_at:
+          type: string
+        id:
+          type: string
+        name:
+          type: string
+        scheduled_at:
+          type:
+          - string
+          - 'null'
+        state:
+          type: string
+        task_count:
+          minimum: 0
+          type: integer
+        workflow_id:
+          type: string
+        workflow_version:
+          format: int64
+          type: integer
+      required:
+      - id
+      - workflow_id
+      - workflow_version
+      - name
+      - state
+      - archived_at
+      - task_count
+      type: object
+    TerminalRunsPageResponse:
+      properties:
+        items:
+          items:
+            $ref: '#/components/schemas/TerminalRunResponse'
+          type: array
+        next_cursor:
+          type:
+          - string
+          - 'null'
+      required:
+      - items
+      type: object
     Trigger:
       description: Public API contract.
       oneOf:
@@ -1805,6 +1941,76 @@ paths:
                 $ref: '#/components/schemas/HelloResponse'
           description: Public API contract.
       summary: API operation
+  /api/compaction/quarantine:
+    get:
+      operationId: list_compaction_quarantine_handler
+      parameters:
+      - in: query
+        name: state
+        required: false
+        schema:
+          type:
+          - string
+          - 'null'
+      - in: query
+        name: cursor
+        required: false
+        schema:
+          type:
+          - string
+          - 'null'
+      - in: query
+        name: limit
+        required: false
+        schema:
+          format: int32
+          maximum: 100
+          minimum: 1
+          type:
+          - integer
+          - 'null'
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CompactionQuarantinePageResponse'
+          description: Public API contract.
+        '400':
+          description: Public API contract.
+      summary: List tenant-scoped Compaction quarantine records
+  /api/compaction/quarantine/{id}/redrive:
+    post:
+      operationId: redrive_compaction_quarantine_handler
+      parameters:
+      - description: Public API contract.
+        in: path
+        name: id
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CompactionRedriveResponse'
+          description: Public API contract.
+        '202':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CompactionRedriveResponse'
+          description: Public API contract.
+        '400':
+          description: Public API contract.
+        '404':
+          description: Public API contract.
+        '409':
+          description: Public API contract.
+        '503':
+          description: Public API contract.
+      summary: Idempotently request redrive of one quarantined Compaction delivery
   /api/dashboard/clock:
     get:
       description: Public API contract.
@@ -1945,6 +2151,67 @@ paths:
         '500':
           description: Public API contract.
       summary: API operation
+  /api/runs:
+    get:
+      operationId: list_terminal_runs_handler
+      parameters:
+      - in: query
+        name: workflow_id
+        required: false
+        schema:
+          type:
+          - string
+          - 'null'
+      - in: query
+        name: state
+        required: false
+        schema:
+          type:
+          - string
+          - 'null'
+      - in: query
+        name: scheduled_from
+        required: false
+        schema:
+          type:
+          - string
+          - 'null'
+      - in: query
+        name: scheduled_to
+        required: false
+        schema:
+          type:
+          - string
+          - 'null'
+      - in: query
+        name: cursor
+        required: false
+        schema:
+          type:
+          - string
+          - 'null'
+      - in: query
+        name: limit
+        required: false
+        schema:
+          format: int32
+          maximum: 100
+          minimum: 1
+          type:
+          - integer
+          - 'null'
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TerminalRunsPageResponse'
+          description: Public API contract.
+        '400':
+          description: Public API contract.
+        '500':
+          description: Public API contract.
+      summary: List terminal Workflow runs
   /api/signals/cancel:
     post:
       description: Public API contract.

@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_nats::Client as NatsClient;
+use chrono::Utc;
 use serde_json::json;
 use sqlx::sqlite::SqlitePoolOptions;
 use testcontainers_modules::nats::{Nats, NatsServerCmd};
@@ -20,6 +21,7 @@ use tickr_conductor::api_commands_consumer::{handle_local_request, ApiCommandsSt
 use tickr_conductor::gate_index_lifecycle::gate_index;
 use tickr_conductor::wakeup_translator::DefaultRelaySender;
 use tickr_migrations::backend::{ReadOnlyRepositoryBundle, RepositoryFactory};
+use tickr_migrations::compaction_quarantine_repository::QuarantineCompactionInput;
 use tickr_proto::config::DataPlaneSql;
 use tokio_util::sync::CancellationToken;
 
@@ -155,7 +157,7 @@ async fn spawn_api(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn http_register_reaches_the_sole_local_sqlite_writer() {
+async fn http_commands_reach_the_sole_local_sqlite_writer() {
     if !nickel_available() {
         eprintln!("skipping: nickel is unavailable");
         return;
@@ -168,6 +170,20 @@ async fn http_register_reaches_the_sole_local_sqlite_writer() {
     let directory = tempfile::tempdir().unwrap();
     let (writer_repository, reader_repository) =
         open_sqlite_roles(&directory.path().join("data-plane.db")).await;
+    let quarantined = writer_repository
+        .quarantine_compaction(QuarantineCompactionInput {
+            tenant_id: tickr_proto::TenantId::from_env(),
+            workflow_instance_id: None,
+            payload: b"operator-redrive-envelope",
+            source: "lite-local",
+            source_reference: "workflow_instance_id=test",
+            failure_class: "decode",
+            reason: "test poison",
+            attempts: 1,
+            now: Utc::now(),
+        })
+        .await
+        .unwrap();
 
     let state = ApiCommandsState {
         definition_repository: Arc::new(writer_repository),
@@ -191,6 +207,60 @@ async fn http_register_reaches_the_sole_local_sqlite_writer() {
     }));
     let base = spawn_api(nats, command_bus, reader_repository).await;
     let client = reqwest::Client::new();
+    let terminal_runs = client
+        .get(format!("{base}/api/runs?limit=1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(terminal_runs.status(), 200);
+    let terminal_runs: serde_json::Value = terminal_runs.json().await.unwrap();
+    assert_eq!(terminal_runs["items"], json!([]));
+    assert_eq!(terminal_runs["next_cursor"], serde_json::Value::Null);
+    assert_eq!(
+        client
+            .get(format!("{base}/api/runs?state=InProgress"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    let quarantine = client
+        .get(format!("{base}/api/compaction/quarantine?limit=1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(quarantine.status(), 200);
+    let quarantine: serde_json::Value = quarantine.json().await.unwrap();
+    assert_eq!(quarantine["items"][0]["id"], quarantined.id.to_string());
+
+    let redrive = client
+        .post(format!(
+            "{base}/api/compaction/quarantine/{}/redrive",
+            quarantined.id
+        ))
+        .header("Idempotency-Key", "local-command-redrive")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(redrive.status(), 202);
+    let redrive: serde_json::Value = redrive.json().await.unwrap();
+    assert_eq!(redrive["id"], quarantined.id.to_string());
+    assert_eq!(redrive["state"], "redrive-pending");
+    let repeated = client
+        .post(format!(
+            "{base}/api/compaction/quarantine/{}/redrive",
+            quarantined.id
+        ))
+        .header("Idempotency-Key", "local-command-redrive")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(repeated.status(), 200);
+    assert_eq!(
+        repeated.json::<serde_json::Value>().await.unwrap()["redrive_id"],
+        redrive["redrive_id"]
+    );
 
     let malformed = client
         .post(format!("{base}/api/workflows/register"))

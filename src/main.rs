@@ -1,4 +1,6 @@
+mod compaction_cmd;
 mod examples_cmd;
+mod runs_cmd;
 mod tenant_cmd;
 use tickr::setup_cmd;
 
@@ -44,6 +46,16 @@ enum Commands {
     Tenant {
         #[command(subcommand)]
         command: tenant_cmd::TenantCommand,
+    },
+    /// Operate the Data-plane Compaction lifecycle through its local API.
+    Compaction {
+        #[command(subcommand)]
+        command: compaction_cmd::CompactionCommand,
+    },
+    /// Inspect terminal Workflow runs through the local Data-plane API.
+    Runs {
+        #[command(subcommand)]
+        command: runs_cmd::RunsCommand,
     },
     /// Configure a private Tickr Lite installation.
     Setup(setup_cmd::SetupArgs),
@@ -414,6 +426,8 @@ async fn main() -> Result<()> {
         Commands::Api => Box::pin(run_api(shutdown.clone())),
         Commands::Executor => Box::pin(run_executor()),
         Commands::Tenant { command } => Box::pin(tenant_cmd::run(command)),
+        Commands::Compaction { command } => Box::pin(compaction_cmd::run(command)),
+        Commands::Runs { command } => Box::pin(runs_cmd::run(command)),
         Commands::Setup(args) => Box::pin(setup_cmd::run(args)),
         Commands::Examples(args) => Box::pin(examples_cmd::run(args, shutdown.clone())),
         Commands::Migrate { formation } => Box::pin(migrate_cmd::run(formation)),

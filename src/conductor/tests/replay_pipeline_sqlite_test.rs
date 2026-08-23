@@ -21,8 +21,8 @@ use tickr_conductor::replay_rehydration::RehydrationPlan;
 use tickr_migrations::backend::{RepositoryErrorKind, RepositoryFactory, WriterRepositoryBundle};
 use tickr_migrations::encoding::{encode_json, encode_timestamp, encode_uuid};
 use tickr_migrations::replay_repository::{
-    LeasedReplay, ReplayLeaseCandidate, ReplayLeaseRequest, ReplayLifecycleStatus,
-    ReplayRedriveCandidate, ReplaySettlementOutcome,
+    ReplayLeaseCandidate, ReplayLeaseRequest, ReplayLifecycleStatus, ReplayRedriveCandidate,
+    ReplaySettlementOutcome,
 };
 use tickr_proto::archive as ap;
 use tickr_proto::config::DataPlaneSql;
@@ -935,7 +935,7 @@ async fn file_backed_sqlite_drive_and_settlement_laws_survive_interruption() {
     assert!(!row.pre_grounded.is_empty());
     assert_eq!(
         replay_id,
-        replay_instance_id(fixture.source_id, row.signal_id)
+        replay_instance_id(fixture.workflow_id, fixture.source_id, row.signal_id)
     );
     assert_eq!(
         failing.0.lock().await.len(),

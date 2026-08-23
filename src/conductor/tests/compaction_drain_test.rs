@@ -292,6 +292,12 @@ async fn start_postgres_with_migrations() -> Option<(common::DbGuard, sqlx::PgPo
     common::test_db().await
 }
 
+async fn install_compaction_ack_sink() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    tickr_conductor::relay::init_relay_tx(tx).await;
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+}
+
 /// Poll until the archive holds the workflow_instance row or the deadline
 /// elapses. Returns whether the row appeared.
 async fn wait_for_archived(pool: &sqlx::PgPool, wfi_id: Uuid, deadline: Duration) -> bool {
@@ -492,6 +498,7 @@ async fn drain_archives_a_staged_job() -> Result<(), Box<dyn std::error::Error>>
     stage_compaction_payload(&nats, staged_bytes).await?;
 
     let shutdown = CancellationToken::new();
+    install_compaction_ack_sink().await;
     let drain_handle = tokio::spawn(run_compaction_drain(
         nats.clone(),
         Arc::clone(&repositories),
@@ -653,7 +660,7 @@ async fn duplicate_jobs_converge() -> Result<(), Box<dyn std::error::Error>> {
     )
     .await?;
     stage_compaction_payload(&nats, bytes.clone()).await?;
-    stage_compaction_payload(&nats, bytes).await?;
+    stage_compaction_payload(&nats, bytes.clone()).await?;
     let mut staged_stream = js.get_stream(compaction_drain::STREAM_NAME).await?;
     assert_eq!(
         staged_stream.info().await?.state.messages,
@@ -662,6 +669,7 @@ async fn duplicate_jobs_converge() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let shutdown = CancellationToken::new();
+    install_compaction_ack_sink().await;
     let drain_handle = tokio::spawn(run_compaction_drain(
         nats.clone(),
         Arc::clone(&repositories),
@@ -681,6 +689,24 @@ async fn duplicate_jobs_converge() -> Result<(), Box<dyn std::error::Error>> {
         assert!(
             std::time::Instant::now() < deadline,
             "both duplicate jobs must drain"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Simulate retained exact bytes whose role-local completion marker was
+    // lost after archive commit and cleanup. Repository equality must bypass
+    // now-absent Log staging, re-acknowledge, and settle the duplicate.
+    let staging = js
+        .get_key_value(tickr_proto::coord::all_nats::COMPACTION_STAGING_BUCKET)
+        .await?;
+    staging.delete(&format!("complete.{wfi_id}")).await?;
+    stage_compaction_payload(&nats, bytes).await?;
+    assert_eq!(stream.info().await?.state.messages, 1);
+    let duplicate_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while stream.info().await?.state.messages > 0 {
+        assert!(
+            std::time::Instant::now() < duplicate_deadline,
+            "exact archived handoff must settle without restored Log staging"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -780,6 +806,7 @@ async fn signal_cleanup_sql_failure_is_non_fatal_after_archive_commit(
     stage_compaction_payload(&nats, encode_proto_job(&payload)).await?;
 
     let shutdown = CancellationToken::new();
+    install_compaction_ack_sink().await;
     let drain_handle = tokio::spawn(run_compaction_drain(
         nats.clone(),
         Arc::clone(&repositories),
@@ -816,7 +843,7 @@ async fn signal_cleanup_sql_failure_is_non_fatal_after_archive_commit(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn failed_tasks_logs_are_archived_and_records_purged(
+async fn duplicate_terminal_log_deliveries_converge_to_one_exact_archive(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let Some((_nats_container, nats)) = start_nats().await else {
         return Ok(());
@@ -843,6 +870,17 @@ async fn failed_tasks_logs_are_archived_and_records_purged(
         &[b"attempt output\n", b"panic: it broke\n"],
     )
     .await?;
+    // Redelivery of the exact same accepted records and terminal marker must
+    // converge by record identity; the archive cannot concatenate duplicates.
+    stage_log_batches(
+        &nats,
+        payload.workflow_id,
+        payload.instance_id,
+        &ti.id,
+        &[b"attempt output\n", b"panic: it broke\n"],
+    )
+    .await?;
+    publish_marker(&nats, payload.workflow_id, payload.instance_id, &ti.id, 1).await?;
     publish_marker(&nats, payload.workflow_id, payload.instance_id, &ti.id, 1).await?;
 
     let storage = memory_operator();
@@ -850,6 +888,7 @@ async fn failed_tasks_logs_are_archived_and_records_purged(
     stage_compaction_payload(&nats, encode_proto_job(&payload)).await?;
 
     let shutdown = CancellationToken::new();
+    install_compaction_ack_sink().await;
     let drain_handle = tokio::spawn(run_compaction_drain(
         nats.clone(),
         Arc::clone(&repositories),
@@ -879,7 +918,7 @@ async fn failed_tasks_logs_are_archived_and_records_purged(
     assert_eq!(
         gunzip(&blob.to_vec()),
         b"attempt output\npanic: it broke\n".to_vec(),
-        "blob must hold the concatenated batches — and never the marker"
+        "duplicate terminal Log deliveries must archive one exact ordered concatenation"
     );
 
     // The marker survives archival as the sidecar object.
@@ -972,6 +1011,7 @@ async fn retried_attempts_get_separate_subjects_and_blobs() -> Result<(), Box<dy
     stage_compaction_payload(&nats, encode_proto_job(&payload)).await?;
 
     let shutdown = CancellationToken::new();
+    install_compaction_ack_sink().await;
     let drain_handle = tokio::spawn(run_compaction_drain(
         nats.clone(),
         Arc::clone(&repositories),

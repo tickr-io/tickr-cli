@@ -168,23 +168,16 @@ pub async fn init_relay_tx(tx: mpsc::Sender<ConductorRelayMessage>) {
 }
 
 #[cfg(test)]
-pub(crate) async fn stage_compaction_and_send_ack(
+pub(crate) async fn stage_compaction(
     nats: &async_nats::Client,
     payload: Vec<u8>,
-    ack_tx: &mpsc::Sender<ConductorRelayMessage>,
 ) -> Result<(String, String)> {
-    stage_compaction_through_role_and_send_ack(
-        &AllNatsCompactionStaging::new(nats.clone()),
-        payload,
-        ack_tx,
-    )
-    .await
+    stage_compaction_through_role(&AllNatsCompactionStaging::new(nats.clone()), payload).await
 }
 
-async fn stage_compaction_through_role_and_send_ack(
+async fn stage_compaction_through_role(
     staging: &dyn CompactionStaging,
     payload: Vec<u8>,
-    ack_tx: &mpsc::Sender<ConductorRelayMessage>,
 ) -> Result<(String, String)> {
     let envelope = decode_envelope(&payload)?;
     let projection = envelope
@@ -197,14 +190,28 @@ async fn stage_compaction_through_role_and_send_ack(
         .stage(&payload)
         .await
         .map_err(|error| anyhow::anyhow!("stage Compaction through selected role: {error}"))?;
-    let acknowledgement = build_ack(&workflow_instance_id, &envelope.correlation);
+    Ok((workflow_instance_id, state))
+}
+
+/// Publish the archive acknowledgement encoded by one committed Compaction
+/// delivery. Callers must invoke this only after exact archive read-back.
+pub async fn send_compaction_ack(payload: &[u8]) -> Result<()> {
+    let envelope = decode_envelope(payload)?;
+    let projection = envelope
+        .projection
+        .as_ref()
+        .expect("decode_envelope guarantees a projection");
+    let acknowledgement = build_ack(&projection.id, &envelope.correlation);
     observe_compaction_boundary(CompactionBoundary::BeforeCrossPlaneAcknowledgement);
-    ack_tx
-        .send(acknowledgement)
+    let tx_guard = RELAY_TX.lock().await;
+    let tx = tx_guard
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("Relay channel not initialized"))?;
+    tx.send(acknowledgement)
         .await
         .map_err(|error| anyhow::anyhow!("send CompactionAck: {error}"))?;
     observe_compaction_boundary(CompactionBoundary::AfterCrossPlaneAcknowledgement);
-    Ok((workflow_instance_id, state))
+    Ok(())
 }
 
 /// Register a protobuf workflow definition through the Conductor relay.
@@ -2056,20 +2063,14 @@ async fn try_run_streaming(
                                 }
                             },
                             Ok(EntityType::Compaction) => {
-                                // Server is shipping a terminal workflow + its task_instances
-                                // for archival. Stage-then-drain: the payload is staged
-                                // durably in the per-tenant NATS work queue and ACK'd
-                                // immediately — ACK means "durably staged", not "archived",
-                                // so live-state retirement is not gated on object-storage or
-                                // SQL repository latency. The Compaction drain worker performs
-                                // the archival from the staged queue.
-                                let ack_tx = tx_for_updates.clone();
+                                // Relay receipt only durably stages the exact envelope. The
+                                // drain publishes CompactionAck after archive commit and exact
+                                // read-back; until then the Control plane retains live state.
                                 let staging = compaction_staging_clone.clone();
                                 tokio::spawn(async move {
-                                    match stage_compaction_through_role_and_send_ack(
+                                    match stage_compaction_through_role(
                                         staging.as_ref(),
                                         msg.payload.to_vec(),
-                                        &ack_tx,
                                     )
                                     .await
                                     {
@@ -2080,9 +2081,8 @@ async fn try_run_streaming(
                                             );
                                         }
                                         Err(error) => {
-                                            // No ACK means durable staging was not confirmed.
                                             eprintln!(
-                                                "compaction staging failed: {error:#} (no ACK; server will re-ship)"
+                                                "compaction staging failed: {error:#} (server retains live state and will re-ship)"
                                             );
                                         }
                                     }
@@ -2293,8 +2293,8 @@ pub trait LiteRelayRoles: Send + Sync {
     /// Fence and forward one server-authored task cancellation locally.
     async fn stage_task_cancellation(&self, payload: &[u8]) -> Result<()>;
 
-    /// Durably stage one Compaction and return its published acknowledgement.
-    async fn stage_compaction(&self, payload: &[u8]) -> Result<ConductorRelayMessage>;
+    /// Durably stage one Compaction; archival publishes its acknowledgement.
+    async fn stage_compaction(&self, payload: &[u8]) -> Result<()>;
 
     /// Emit an advisory wake after durable ByTag materialization is recorded.
     fn signal_applied(&self, signal_id: Uuid);
@@ -2444,10 +2444,7 @@ async fn try_run_streaming_lite(
                         roles.stage_task_cancellation(&message.payload).await?;
                     }
                     Ok(EntityType::Compaction) => {
-                        let acknowledgement = roles.stage_compaction(&message.payload).await?;
-                        tx.send(acknowledgement).await.map_err(|error| anyhow::anyhow!(
-                            "send local Compaction acknowledgement: {error}"
-                        ))?;
+                        roles.stage_compaction(&message.payload).await?;
                     }
                     Ok(EntityType::CancelPrecondition) => {
                         if let Ok(cancel) = tc::CancelPrecondition::decode(&message.payload[..]) {
@@ -3536,8 +3533,8 @@ mod lite_relay_tests {
             Ok(())
         }
 
-        async fn stage_compaction(&self, _payload: &[u8]) -> Result<ConductorRelayMessage> {
-            Ok(ConductorRelayMessage::default())
+        async fn stage_compaction(&self, _payload: &[u8]) -> Result<()> {
+            Ok(())
         }
 
         fn signal_applied(&self, _signal_id: Uuid) {}

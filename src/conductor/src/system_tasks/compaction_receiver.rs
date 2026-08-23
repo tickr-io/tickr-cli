@@ -178,6 +178,41 @@ pub(crate) async fn persist_compaction_projection_with_scope(
     )
     .await
 }
+
+/// Verify that the selected repository already contains the exact linked
+/// archive represented by this payload and sealed scope, without writing.
+pub(crate) async fn terminal_archive_matches_projection_with_scope(
+    repository: &WriterRepositoryBundle,
+    projection: &ap::ArchiveProjection,
+    shipped_at: Option<DateTime<Utc>>,
+    scope_snapshot: &CompactionScopeSnapshot,
+) -> Result<bool> {
+    let workflow_instance_id = Uuid::parse_str(&projection.id).with_context(|| {
+        format!(
+            "archive projection carried an unparseable id `{}`",
+            projection.id
+        )
+    })?;
+    let workflow_id = Uuid::parse_str(&projection.workflow_id).with_context(|| {
+        format!(
+            "archive projection carried an unparseable workflow_id `{}`",
+            projection.workflow_id
+        )
+    })?;
+    let ctx_envelope = scope_archive_entries(scope_snapshot)?;
+    let log_uris = derive_log_uris(projection, workflow_id, workflow_instance_id);
+    let runtime_params = derive_runtime_params(projection, shipped_at);
+    repository
+        .terminal_archive_matches(&ArchiveTerminalWorkflowInput {
+            projection,
+            ctx_envelope,
+            runtime_params,
+            log_uris,
+            archived_at: shipped_at.unwrap_or_else(Utc::now),
+        })
+        .await
+        .context("verify exact linked terminal archive")
+}
 /// Persist an archive enriched by an already sealed selected-role snapshot.
 /// Redis archive evidence and cleanup remain owned by the role adapter.
 pub async fn persist_compaction_projection_with_selected_scope(

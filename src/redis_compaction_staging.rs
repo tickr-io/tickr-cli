@@ -85,7 +85,7 @@ const REDIS_COMPACTION_STAGING_COMMANDS: &[&str] = &[
 ];
 const COMPACTION_STAGING_SCRIPT_NAME: &str = "compaction-staging-v1";
 const COMPACTION_STAGING_SCRIPT_SHA256: &str =
-    "35cdc220705d18c6c2ed8baab53d39ac888847a31b3c1a4299e94ff9565c43ee";
+    "03a47bab83db2fffbbcd353d17f898ef1c1e6c2eb9b2336c116a1e7d8a8ebcf0";
 
 const COMPACTION_STAGING_SCRIPT: &str = r#"local operation = ARGV[1]
 local group = ARGV[2]
@@ -247,6 +247,48 @@ if operation == 'archive' then
     redis.call('HINCRBY', KEYS[10], 'used_bytes', units)
     redis.call('HINCRBY', KEYS[10], 'archive_commits', 1)
     return state('archived', '')
+end
+
+if operation == 'quarantine' then
+    local stored_digest = redis.call('HGET', KEYS[2], identity)
+    local stored_id = redis.call('HGET', KEYS[3], identity)
+    local stored_units = tonumber(redis.call('HGET', KEYS[5], identity) or '-1')
+    local pending_identity = redis.call('HGET', KEYS[6], stream_id)
+    if stored_digest ~= digest or stored_id ~= stream_id or stored_units < 0
+        or pending_identity ~= identity then
+        return state('ineligible', stream_id)
+    end
+    if not entry_exists(stream_id) then
+        return state('trimmed', stream_id)
+    end
+    local stored_references = tonumber(redis.call('HGET', KEYS[12], identity) or '0')
+    local stored_archive_digest = redis.call('HGET', KEYS[9], identity)
+    redis.call('XACK', KEYS[1], group, stream_id)
+    redis.call('XDEL', KEYS[1], stream_id)
+    redis.call('HDEL', KEYS[2], identity)
+    redis.call('HDEL', KEYS[3], identity)
+    redis.call('HDEL', KEYS[4], identity)
+    redis.call('HDEL', KEYS[5], identity)
+    redis.call('HDEL', KEYS[6], stream_id)
+    redis.call('HDEL', KEYS[7], identity)
+    redis.call('HDEL', KEYS[8], identity)
+    redis.call('HDEL', KEYS[9], identity)
+    redis.call('HDEL', KEYS[12], identity)
+    redis.call('HINCRBY', KEYS[10], 'used_bytes', -stored_units)
+    redis.call('HINCRBY', KEYS[10], 'staged_envelopes', -1)
+    redis.call('HINCRBY', KEYS[10], 'pending_deliveries', -1)
+    redis.call('HINCRBY', KEYS[10], 'sealed_references', -stored_references)
+    if stored_archive_digest then
+        redis.call('HINCRBY', KEYS[10], 'archive_commits', -1)
+    end
+    if number_field(KEYS[10], 'used_bytes') < 0
+        or number_field(KEYS[10], 'staged_envelopes') < 0
+        or number_field(KEYS[10], 'pending_deliveries') < 0
+        or number_field(KEYS[10], 'sealed_references') < 0
+        or number_field(KEYS[10], 'archive_commits') < 0 then
+        return state('accounting', stream_id)
+    end
+    return state('quarantined', stream_id)
 end
 
 if operation == 'complete' then
@@ -1061,6 +1103,25 @@ impl RedisCompactionStaging {
             _ => Err(self.accounting_failure(RedisRoleCapabilityFailure::Accounting)),
         }
     }
+    async fn quarantine(
+        &self,
+        delivery: &RedisCompactionDelivery,
+    ) -> Result<(), RedisCompactionStagingError> {
+        let generation = self.capability.guard_admission()?;
+        let mutation = ScriptMutation::quarantine(&self.keys, delivery, &self.config)?;
+        let output = self.commit_mutation(&mutation).await?;
+        let state = self.decode_state(&output)?;
+        self.capability.report_quota(state);
+        self.capability.guard_acknowledgement(generation)?;
+        match output.first().map(Vec::as_slice) {
+            Some(b"quarantined") => Ok(()),
+            Some(b"trimmed") => {
+                Err(self.accounting_failure(RedisRoleCapabilityFailure::UnexpectedTrim))
+            }
+            Some(b"ineligible") => Err(RedisCompactionStagingError::ArchiveNotCommitted),
+            _ => Err(self.accounting_failure(RedisRoleCapabilityFailure::Accounting)),
+        }
+    }
 
     async fn load_seal(
         &self,
@@ -1298,6 +1359,16 @@ impl CompactionStagingDelivery for RedisCompactionRoleDelivery {
     fn payload(&self) -> &[u8] {
         self.delivery.payload()
     }
+    fn source(&self) -> &'static str {
+        "all-redis"
+    }
+
+    fn source_reference(&self) -> String {
+        format!(
+            "stream_id={};identity={}",
+            self.delivery.stream_id, self.delivery.identity
+        )
+    }
 
     fn load_seal(&self) -> CompactionFuture<'_, Result<Option<CompactionStagingSeal>, String>> {
         Box::pin(async move {
@@ -1363,6 +1434,14 @@ impl CompactionStagingDelivery for RedisCompactionRoleDelivery {
             }
             drop(self);
             Ok(())
+        })
+    }
+    fn quarantine(self: Box<Self>) -> CompactionFuture<'static, Result<(), String>> {
+        Box::pin(async move {
+            self.staging
+                .quarantine(&self.delivery)
+                .await
+                .map_err(|error| error.to_string())
         })
     }
 }
@@ -1765,6 +1844,11 @@ enum MutationKind {
         digest: String,
         archive_digest: String,
     },
+    Quarantine {
+        stream_id: String,
+        identity: String,
+        digest: String,
+    },
 }
 
 impl ScriptMutation {
@@ -1899,6 +1983,29 @@ impl ScriptMutation {
         )
     }
 
+    fn quarantine(
+        keys: &RedisCompactionStagingKeys,
+        delivery: &RedisCompactionDelivery,
+        config: &RedisCompactionStagingConfig,
+    ) -> Result<Self, RedisCompactionStagingError> {
+        let stable = format!(
+            "{}:{}:{}",
+            delivery.stream_id, delivery.identity, delivery.payload_digest
+        )
+        .into_bytes();
+        Self::new(
+            keys,
+            keys.operation(&delivery.identity, "quarantine"),
+            stable,
+            MutationKind::Quarantine {
+                stream_id: delivery.stream_id.clone(),
+                identity: delivery.identity.clone(),
+                digest: delivery.payload_digest.clone(),
+            },
+            config,
+        )
+    }
+
     fn new(
         keys: &RedisCompactionStagingKeys,
         operation_key: String,
@@ -1982,6 +2089,11 @@ impl ScriptMutation {
                 0,
                 archive_digest,
             ),
+            MutationKind::Quarantine {
+                stream_id,
+                identity,
+                digest,
+            } => ("quarantine", identity, digest, &[], 0, stream_id, 0, ""),
         }
     }
 }
@@ -2039,8 +2151,8 @@ impl RedisStableMutation for ScriptMutation {
                 Ok(RedisStableMutationOutcome::Replayed(output))
             }
             Some(
-                b"created" | b"staged" | b"claimed" | b"sealed" | b"archived" | b"fenced"
-                | b"missing" | b"trimmed" | b"accounting" | b"ineligible",
+                b"created" | b"staged" | b"claimed" | b"sealed" | b"archived" | b"quarantined"
+                | b"fenced" | b"missing" | b"trimmed" | b"accounting" | b"ineligible",
             ) => Ok(RedisStableMutationOutcome::Applied(output)),
             _ => Err(RedisMutationError::rejected()),
         }
@@ -2134,6 +2246,25 @@ impl RedisStableMutation for ScriptMutation {
                     Some(actual) if actual == expected => RedisStableMutationRecovery::Matching,
                     Some(_) => RedisStableMutationRecovery::IdentityConflict,
                     None => RedisStableMutationRecovery::Missing,
+                })
+            }
+            MutationKind::Quarantine { .. } => {
+                let digest_present: bool = redis::cmd("HEXISTS")
+                    .arg(&self.keys.digests)
+                    .arg(identity)
+                    .query_async(&mut *connection)
+                    .await
+                    .map_err(RedisMutationError::from_redis)?;
+                let pending_present: bool = redis::cmd("HEXISTS")
+                    .arg(&self.keys.pending)
+                    .arg(stream_id)
+                    .query_async(connection)
+                    .await
+                    .map_err(RedisMutationError::from_redis)?;
+                Ok(if digest_present || pending_present {
+                    RedisStableMutationRecovery::Missing
+                } else {
+                    RedisStableMutationRecovery::Matching
                 })
             }
         }
