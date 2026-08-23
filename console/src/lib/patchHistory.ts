@@ -7,12 +7,11 @@
  * replayed.
  *
  * The delta is read from each applied-patch record's *lowered ops* (what the
- * patch actually did to the live graph): AddNode/AddEdge are the additions,
+ * Patch actually did to the live graph): AddNode/AddEdge are the additions,
  * RemoveNode/RemoveEdge the removals. Removed structures are ghosted using the
- * prior version's stored snapshot for their geometry — so ghosting is available
- * for every version whose predecessor was retained. Version 0 (the pristine
- * spawn shape) is produced by no apply and is not retained as a snapshot, so the
- * first patch's removals cannot be positioned; its additions still light up.
+ * prior version's stored snapshot for their geometry. Newly created instances
+ * retain v0, so this also covers the first Patch; legacy histories may omit v0
+ * and degrade honestly to additions only.
  */
 
 import type {
@@ -113,9 +112,9 @@ export function buildVersionHistory(snapshot: InstanceSnapshot): VersionEntry[] 
 /**
  * The stored graph for a version, loaded directly (no replay):
  * - the current version → the live `graph` (its snapshot mirrors it);
- * - a past patched version → its retained `version_snapshots` entry;
- * - the pristine v0 of a *never-patched* instance → the live `graph`;
- * - the pristine v0 of a *patched* instance → undefined (not retained).
+ * - any past version, including retained v0 → its `version_snapshots` entry;
+ * - v0 of a never-patched instance → the live `graph`;
+ * - a version absent from legacy history → undefined.
  */
 export function graphForVersion(
   snapshot: InstanceSnapshot,

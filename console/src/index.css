@@ -306,6 +306,6 @@
 .hg-edge-added { filter: drop-shadow(0 0 3px hsl(var(--success) / .5)); }
 .hg-edge-ghost { pointer-events: none; }
 
-/* Pristine (v0) not retained: versions are stored from the first patch onward,
-   so the spawn shape has no snapshot to load — an honest note, never a replay. */
+/* Legacy patched instances can lack a pristine v0 snapshot. Preserve an honest
+   unavailable state for those rows rather than reconstructing by Patch replay. */
 .hg-pristine-note { padding: 24px 16px; border: 1px dashed hsl(var(--border)); border-radius: 8px; background: hsl(var(--muted) / .2); color: hsl(var(--muted-foreground)); font-size: 13px; line-height: 1.5; }

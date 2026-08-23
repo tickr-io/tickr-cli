@@ -34,6 +34,12 @@ function def(id: string, name: string) {
 // and the reshaped snapshot keyed by the version it produced — exactly what the
 // substrate persists.
 function snap(): InstanceSnapshot {
+  const v0Graph: SnapshotGraph = {
+    start: 'n-start',
+    end: 'n-end',
+    nodes: [node('A'), node('B')],
+    edges: [edge('e-ab', ['A'], ['B'])],
+  } as unknown as SnapshotGraph;
   const v1Graph: SnapshotGraph = {
     start: 'n-start',
     end: 'n-end',
@@ -85,7 +91,7 @@ function snap(): InstanceSnapshot {
         ],
       },
     ],
-    version_snapshots: { '1': v1Graph },
+    version_snapshots: { '0': v0Graph, '1': v1Graph },
   } as unknown as InstanceSnapshot;
 }
 
@@ -128,12 +134,16 @@ describe('patchHistory — version list', () => {
 });
 
 describe('patchHistory — graph selection', () => {
-  it('loads the current version from the live graph and a past version from its stored snapshot', () => {
+  it('loads current and past versions directly, including the pristine baseline', () => {
     const s = snap();
     expect(currentVersion(s)).toBe(2);
     expect(graphForVersion(s, 2)).toBe(s.graph);
     expect(graphForVersion(s, 1)).toBe(s.version_snapshots!['1']);
-    // v0 of a patched instance was never retained.
+    expect(graphForVersion(s, 0)).toBe(s.version_snapshots!['0']);
+  });
+  it('preserves honest absence for a legacy patched instance without v0', () => {
+    const s = snap();
+    delete s.version_snapshots!['0'];
     expect(graphForVersion(s, 0)).toBeUndefined();
   });
 });
@@ -149,11 +159,18 @@ describe('patchHistory — delta', () => {
     expect(d.removedNodeIds.size).toBe(0);
   });
 
-  it('the first patch lights up additions but cannot ghost removals (v0 not retained)', () => {
+  it('uses the pristine baseline to ghost removals from the first patch', () => {
     const d = computeDelta(snap(), 1)!;
     expect([...d.addedNodes]).toEqual(['X']);
     expect(d.addedEdges).toEqual(new Set(['e-ax', 'e-xb']));
-    // Prior is v0 (not retained) → the removed e-ab has no recoverable geometry.
+    expect(d.ghostEdges).toEqual([{ id: 'e-ab', from: 'A', to: 'B' }]);
+  });
+
+  it('keeps first-patch additions but cannot place legacy removals without v0', () => {
+    const s = snap();
+    delete s.version_snapshots!['0'];
+    const d = computeDelta(s, 1)!;
+    expect([...d.addedNodes]).toEqual(['X']);
     expect(d.ghostEdges).toEqual([]);
   });
 

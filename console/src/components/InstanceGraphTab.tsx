@@ -235,9 +235,9 @@ export function InstanceGraphTab({
   const selectVersion = onSelectVersion ?? (() => {});
 
   // Which graph the tab paints: the live graph by default (and for the current
-  // version), a past version's retained snapshot when one is selected. The
-  // pristine v0 of a patched instance was never retained — `undefined` here, and
-  // the tab shows an honest note rather than fabricating a shape by replay.
+  // version), or a past version's retained snapshot. A legacy patched instance
+  // may lack v0; `undefined` keeps that absence honest rather than fabricating
+  // a shape by replaying Patch records.
   const renderGraph =
     selectedVersion == null ? snapshot.graph : graphForVersion(snapshot, selectedVersion);
   const pristineUnavailable = selectedVersion != null && renderGraph === undefined;
@@ -299,8 +299,8 @@ export function InstanceGraphTab({
   );
 
   // A genuinely empty instance (no tasks, nothing to navigate) is the only case
-  // that short-circuits; a patched instance always renders the timeline so the
-  // operator can pick another version even when the pristine shape is gone.
+  // that short-circuits; a patched instance always renders the timeline so a
+  // legacy run with no v0 snapshot can still select a retained version.
   if (model.tasks.length === 0 && !hasHistory) {
     return (
       <Card>
@@ -403,8 +403,8 @@ export function InstanceGraphTab({
         )}
         {pristineUnavailable ? (
           <div className="hg-pristine-note">
-            The pristine (v{selectedVersion}) graph was not retained — versions are stored from the
-            first patch onward, so there is no earlier snapshot to load directly. Pick v
+            This instance has no retained v{selectedVersion} snapshot. It predates pristine graph
+            capture, so there is no stored graph to load directly. Pick v
             {history.find((e) => !e.pristine)?.version ?? 1} or later to see the graph and its delta.
           </div>
         ) : (

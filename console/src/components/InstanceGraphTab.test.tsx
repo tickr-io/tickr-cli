@@ -113,6 +113,54 @@ function fixture(): InstanceSnapshot {
   } as unknown as InstanceSnapshot;
 }
 
+function versionedFixture(): InstanceSnapshot {
+  const snapshot = fixture();
+  const pristineGraph = {
+    start: 'n-start',
+    end: 'n-end',
+    nodes: [
+      { id: 'A', kind: 'task', ground: 'pending', grounded_at: null },
+      { id: 'E', kind: 'task', ground: 'pending', grounded_at: null },
+    ],
+    edges: [{ id: 'ae', sources: ['A'], targets: ['E'], kind: 'data', gates: [] }],
+  };
+  const patchedGraph = {
+    start: 'n-start',
+    end: 'n-end',
+    nodes: [
+      { id: 'A', kind: 'task', ground: 'pending', grounded_at: null },
+      { id: 'B', kind: 'task', ground: 'pending', grounded_at: null },
+      { id: 'E', kind: 'task', ground: 'pending', grounded_at: null },
+    ],
+    edges: [
+      { id: 'ab', sources: ['A'], targets: ['B'], kind: 'data', gates: [] },
+      { id: 'be', sources: ['B'], targets: ['E'], kind: 'data', gates: [] },
+    ],
+  };
+  return {
+    ...snapshot,
+    version: 1,
+    graph: patchedGraph,
+    applied_patches: [
+      {
+        patch_key: 'patch-1',
+        prior_version: 0,
+        version: 1,
+        reason: null,
+        provenance: 'external',
+        applied_at: '2026-08-23T12:00:00Z',
+        ops: [
+          { op: 'AddNode', node_id: 'B', sources: [], targets: [] },
+          { op: 'RemoveEdge', edge_id: 'ae', sources: [], targets: [] },
+          { op: 'AddEdge', sources: ['A'], targets: ['B'] },
+          { op: 'AddEdge', sources: ['B'], targets: ['E'] },
+        ],
+      },
+    ],
+    version_snapshots: { '0': pristineGraph, '1': patchedGraph },
+  } as unknown as InstanceSnapshot;
+}
+
 const dotBg = (root: HTMLElement, taskId: string) =>
   (root.querySelector(`[data-task="${taskId}"] .hg-dot`) as HTMLElement).style.background;
 const legendBg = (root: HTMLElement, state: string) =>
@@ -132,6 +180,43 @@ describe('InstanceGraphTab', () => {
       expect(dotBg(container, taskId)).toBe(legendBg(container, state));
       expect(dotBg(container, taskId)).not.toBe('');
     }
+  });
+
+  it('renders retained v0 and the first Patch delta directly', () => {
+    const snapshot = versionedFixture();
+    const pristine = render(
+      <MemoryRouter>
+        <InstanceGraphTab snapshot={snapshot} selectedVersion={0} />
+      </MemoryRouter>,
+    );
+    expect(pristine.container.querySelector('[data-task="A"]')).not.toBeNull();
+    expect(pristine.container.querySelector('[data-task="E"]')).not.toBeNull();
+    expect(pristine.container.querySelector('[data-task="B"]')).toBeNull();
+    expect(pristine.queryByText(/no retained v0 snapshot/i)).toBeNull();
+    pristine.unmount();
+
+    const patched = render(
+      <MemoryRouter>
+        <InstanceGraphTab snapshot={snapshot} selectedVersion={1} />
+      </MemoryRouter>,
+    );
+    expect(
+      patched.container.querySelector('[data-task="B"]')?.getAttribute('data-added'),
+    ).toBe('true');
+    expect(patched.container.querySelector('[data-ghost-edge="ae"]')).not.toBeNull();
+    expect(patched.container.textContent).toContain('v1 delta (live)');
+  });
+
+  it('keeps the explicit unavailable state for a legacy history without v0', () => {
+    const snapshot = versionedFixture();
+    delete snapshot.version_snapshots!['0'];
+    const legacy = render(
+      <MemoryRouter>
+        <InstanceGraphTab snapshot={snapshot} selectedVersion={0} />
+      </MemoryRouter>,
+    );
+    expect(legacy.getByText(/no retained v0 snapshot/i)).toBeInTheDocument();
+    expect(legacy.container.querySelector('[data-task]')).toBeNull();
   });
 
   it('renders ordinary cancellation muted and timeout cancellation destructive', () => {
