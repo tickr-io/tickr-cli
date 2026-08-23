@@ -955,6 +955,7 @@ async fn dashboard_clock_handler(
             .map(|r| super::dto::ClockInstance {
                 id: r.id.to_string(),
                 workflow_id: r.workflow_id.to_string(),
+                name: r.name,
                 workflow_name: r.workflow_name,
                 scheduled_at: r.scheduled_at.map(|dt| dt.to_rfc3339()),
                 state: r.state,

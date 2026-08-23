@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { Check, Copy, RotateCcw } from 'lucide-react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -29,6 +29,9 @@ import {
   isAbnormalEnd,
   attemptDurationMs,
 } from '@/lib/taskSlice';
+const TASK_TABS = ['overview', 'logs', 'context', 'gates', 'events'] as const;
+
+
 
 function fmtDate(iso: string | null | undefined) {
   if (!iso) return '—';
@@ -260,6 +263,7 @@ export function TaskDetailPage() {
     instanceId: string;
     taskId: string;
   }>();
+  const [searchParams, setSearchParams] = useSearchParams();
 
   const inst = useInstanceSnapshot(instanceId, {
     refetchInterval: (query) => {
@@ -269,11 +273,20 @@ export function TaskDetailPage() {
       if (ti && isTerminalTaskState(ti.state)) return false;
       // Instance-terminal implies nothing further changes either.
       const s = normalizeState(snap.state);
-      if (s === 'completed' || s === 'failed') return false;
+      if (s === 'completed' || s === 'failed' || s === 'cancelled') return false;
       return 5_000;
     },
   });
-  const [tab, setTab] = useState('overview');
+  const requestedTab = searchParams.get('tab');
+  const tab =
+    requestedTab && (TASK_TABS as readonly string[]).includes(requestedTab)
+      ? requestedTab
+      : 'overview';
+  const setTab = (next: string) => {
+    const params = new URLSearchParams(searchParams);
+    params.set('tab', next);
+    setSearchParams(params);
+  };
 
   const taskInstance = inst.data && taskId ? findTaskInstance(inst.data, taskId) : null;
   const taskDef = inst.data && taskInstance ? taskDefFor(inst.data, taskInstance) : null;

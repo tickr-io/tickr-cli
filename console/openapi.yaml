@@ -160,6 +160,9 @@ components:
       properties:
         id:
           type: string
+        name:
+          description: Public API contract.
+          type: string
         scheduled_at:
           type:
           - string
@@ -173,6 +176,7 @@ components:
       required:
       - id
       - workflow_id
+      - name
       - workflow_name
       - state
       type: object

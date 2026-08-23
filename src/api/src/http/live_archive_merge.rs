@@ -192,6 +192,7 @@ mod tests {
         ClockInstance {
             id: id.to_string(),
             workflow_id: "00000000-0000-0000-0000-000000000000".to_string(),
+            name: "run".to_string(),
             workflow_name: "wf".to_string(),
             scheduled_at: None,
             state: state.to_string(),

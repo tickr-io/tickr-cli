@@ -17,6 +17,7 @@ function instance(state: string, hour: number): ClockInstance {
   d.setHours(hour, 0, 0, 0);
   return {
     id: `${state}-${hour}`,
+    name: `${state} run`,
     workflow_id: 'wf-1',
     workflow_name: `wf ${state}`,
     scheduled_at: d.toISOString(),

@@ -13,6 +13,7 @@ function atLocal(hour: number, minute: number): string {
 function inst(state: string, hour: number, minute: number): ClockInstance {
   return {
     id: `${state}-${hour}:${minute}`,
+    name: `${state} run`,
     workflow_id: '00000000-0000-0000-0000-000000000000',
     workflow_name: 'wf',
     scheduled_at: atLocal(hour, minute),

@@ -1,5 +1,4 @@
 import { useMemo, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
 import { CalendarIcon } from 'lucide-react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import {
@@ -15,7 +14,7 @@ import { Calendar } from '@/components/ui/calendar';
 import { useDashboardClock } from '@/api/hooks';
 import { QueryError, EmptyState } from '@/components/QueryStates';
 import { DashHeader } from '@/components/DashHeader';
-import { StateBadge } from '@/components/StateBadge';
+import { DashboardRunCard } from '@/components/DashboardRunCard';
 import { useResizeObserver } from '@/hooks/useResizeObserver';
 import {
   Clock,
@@ -122,13 +121,6 @@ function bucketRangeLabel(seg: DecodedSegment): string {
   return `${fmt(startHour, startMin)} – ${fmt(carryEndHour, carryEndMin)}`;
 }
 
-/** Local HH:MM for an instance's RFC3339 scheduled_at. */
-function localHHMM(iso: string | null | undefined): string {
-  if (!iso) return '—';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '—';
-  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-}
 
 function dotStyle(color: string): React.CSSProperties {
   return color.startsWith('#') ? { backgroundColor: color } : { backgroundColor: `hsl(${color})` };
@@ -215,6 +207,11 @@ export function DashboardPage() {
   const clockSize = Math.max(240, Math.min(560, Math.floor(Math.min(hostWidth, hostHeight) || 0)));
 
   const [selectedSegmentId, setSelectedSegmentId] = useState<string | null>(null);
+  const [expandedInstanceId, setExpandedInstanceId] = useState<string | null>(null);
+  const selectSegment = (id: string | null) => {
+    setSelectedSegmentId(id);
+    setExpandedInstanceId(null);
+  };
   const decoded = useMemo(() => decodeSegmentId(selectedSegmentId), [selectedSegmentId]);
   const matched = useMemo(
     () => (decoded ? instancesInSegment(filteredInstances, decoded) : []),
@@ -299,7 +296,7 @@ export function DashboardPage() {
                     now={isToday ? undefined : selectedDate}
                     ariaLabel={`Workflow timeline for ${dateLabel}`}
                     selectedSegmentId={selectedSegmentId}
-                    onSegmentSelect={setSelectedSegmentId}
+                    onSegmentSelect={selectSegment}
                   />
                 )}
                 {isLoading && (
@@ -340,8 +337,13 @@ export function DashboardPage() {
         </Card>
       )}
 
-      <Sheet open={!!decoded} onOpenChange={(open) => !open && setSelectedSegmentId(null)}>
-        <SheetContent className="flex flex-col gap-0 p-0">
+      <Sheet
+        open={!!decoded}
+        onOpenChange={(open) => {
+          if (!open) selectSegment(null);
+        }}
+      >
+        <SheetContent className="flex w-full flex-col gap-0 p-0 sm:max-w-md">
           <SheetHeader>
             {decoded ? (
               <>
@@ -357,7 +359,7 @@ export function DashboardPage() {
               <SheetTitle>Segment</SheetTitle>
             )}
           </SheetHeader>
-          <div className="flex-1 overflow-y-auto px-2 py-2">
+          <div className="flex-1 overflow-y-auto p-3">
             {matched.length === 0 ? (
               <div className="px-4 py-8">
                 <EmptyState
@@ -366,27 +368,17 @@ export function DashboardPage() {
                 />
               </div>
             ) : (
-              <ul className="divide-y divide-border">
-                {matched.map((inst) => (
-                  <li key={inst.id}>
-                    <Link
-                      to={`/workflows/${inst.workflow_id}`}
-                      onClick={() => setSelectedSegmentId(null)}
-                      className="flex items-center justify-between gap-3 rounded-md px-4 py-3 hover:bg-accent"
-                    >
-                      <div className="min-w-0">
-                        <div className="truncate font-medium">{inst.workflow_name || 'unnamed'}</div>
-                        <div className="truncate font-mono text-xs text-muted-foreground">
-                          {inst.id}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <span className="tabular-nums text-xs text-muted-foreground">
-                          {localHHMM(inst.scheduled_at)}
-                        </span>
-                        <StateBadge state={inst.state} />
-                      </div>
-                    </Link>
+              <ul className="space-y-2">
+                {matched.map((instance) => (
+                  <li key={instance.id}>
+                    <DashboardRunCard
+                      instance={instance}
+                      expanded={expandedInstanceId === instance.id}
+                      onExpandedChange={(expanded) =>
+                        setExpandedInstanceId(expanded ? instance.id : null)
+                      }
+                      onNavigate={() => selectSegment(null)}
+                    />
                   </li>
                 ))}
               </ul>

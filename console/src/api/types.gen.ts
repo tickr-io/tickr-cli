@@ -704,6 +704,8 @@ export interface components {
         /** @description Public API contract. */
         ClockInstance: {
             id: string;
+            /** @description Public API contract. */
+            name: string;
             scheduled_at?: string | null;
             state: string;
             workflow_id: string;

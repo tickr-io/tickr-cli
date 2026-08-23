@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { Calendar, Check, Copy, Play, Radio, RotateCcw, Zap, type LucideIcon } from 'lucide-react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -19,6 +19,18 @@ import { InstanceGatesTab } from '@/components/InstanceGatesTab';
 import { InstanceContextTab } from '@/components/InstanceContextTab';
 import { InstanceCodeTab } from '@/components/InstanceCodeTab';
 import { formatRunHandle, runHandleSource } from '@/lib/runHandle';
+const INSTANCE_TABS = [
+  'overview',
+  'tasks',
+  'graph',
+  'timeline',
+  'gates',
+  'events',
+  'context',
+  'code',
+] as const;
+
+
 
 function fmtDate(iso: string | null | undefined) {
   if (!iso) return '—';
@@ -406,24 +418,34 @@ function TasksTab({
 // nothing about when the instance fired.
 export function InstanceDetailPage() {
   const { workflowId, instanceId } = useParams<{ workflowId: string; instanceId: string }>();
+  const [searchParams, setSearchParams] = useSearchParams();
 
   // One polled query drives the whole page; the per-tab renderings below are
   // pure functions of this snapshot. Polling stops at terminal state.
   const inst = useInstanceSnapshot(instanceId);
-  const [tab, setTab] = useState('overview');
+  const requestedTab = searchParams.get('tab');
+  const tab =
+    requestedTab && (INSTANCE_TABS as readonly string[]).includes(requestedTab)
+      ? requestedTab
+      : 'overview';
   // The version picked in the patch-history timeline (Graph tab), lifted here so
   // the Code tab focuses the same patch. `null` = the live/current version.
   const [selectedVersion, setSelectedVersion] = useState<number | null>(null);
   // True when the user arrived on the Context tab via the Overview's
   // originating-signal-id link — the trigger grouping highlights once.
   const [contextFocus, setContextFocus] = useState(false);
+  const setTabParam = (next: string) => {
+    const params = new URLSearchParams(searchParams);
+    params.set('tab', next);
+    setSearchParams(params);
+  };
   const openContextAtTrigger = () => {
     setContextFocus(true);
-    setTab('context');
+    setTabParam('context');
   };
   const changeTab = (next: string) => {
     setContextFocus(false);
-    setTab(next);
+    setTabParam(next);
   };
 
   const handle = formatRunHandle(inst.data ? runHandleSource(inst.data) : null);

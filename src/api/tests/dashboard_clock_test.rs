@@ -50,6 +50,9 @@ async fn archive_rows_carry_id_name_and_verbatim_state() -> Result<(), Box<dyn s
     // The day-clock reads the snapshotted workflow name straight off the JSONB.
     blob.as_object_mut()
         .unwrap()
+        .insert("name".into(), serde_json::json!("Friday settlement"));
+    blob.as_object_mut()
+        .unwrap()
         .insert("workflow_name".into(), serde_json::json!("nightly-etl"));
     common::insert_instance(&pool, &blob).await;
 
@@ -57,6 +60,7 @@ async fn archive_rows_carry_id_name_and_verbatim_state() -> Result<(), Box<dyn s
     let rows = repository.archived_dashboard_instances(None, None).await?;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].id, inst, "row carries the instance id for dedup");
+    assert_eq!(rows[0].name, "Friday settlement");
     assert_eq!(rows[0].workflow_id, wf);
     assert_eq!(
         rows[0].workflow_name, "nightly-etl",
@@ -95,6 +99,7 @@ async fn live_decodes_and_merge_resolves_collision_to_archive(
         serde_json::json!({
             "id": shared,
             "workflow_id": "00000000-0000-0000-0000-000000000000",
+            "name": "Live settlement",
             "workflow_name": "etl",
             "scheduled_at": "2026-06-05T09:00:00+00:00",
             "state": "InProgress",
@@ -102,6 +107,7 @@ async fn live_decodes_and_merge_resolves_collision_to_archive(
         serde_json::json!({
             "id": "11111111-1111-1111-1111-111111111111",
             "workflow_id": "00000000-0000-0000-0000-000000000000",
+            "name": "Upcoming settlement",
             "workflow_name": "live-only",
             "scheduled_at": "2026-06-05T10:00:00+00:00",
             "state": "Scheduled",
@@ -117,6 +123,7 @@ async fn live_decodes_and_merge_resolves_collision_to_archive(
     let archive = vec![ClockInstance {
         id: shared.clone(),
         workflow_id: "00000000-0000-0000-0000-000000000000".to_string(),
+        name: "Archived settlement".to_string(),
         workflow_name: "etl".to_string(),
         scheduled_at: Some("2026-06-05T09:00:00+00:00".to_string()),
         state: "Completed".to_string(),
@@ -125,6 +132,7 @@ async fn live_decodes_and_merge_resolves_collision_to_archive(
     let merged = merge_clock_instances(live, archive);
     assert_eq!(merged.len(), 2, "shared id deduped; live-only kept");
     let shared_row = merged.iter().find(|c| c.id == shared).unwrap();
+    assert_eq!(shared_row.name, "Archived settlement");
     assert_eq!(shared_row.state, "Completed", "archive wins on collision");
     Ok(())
 }

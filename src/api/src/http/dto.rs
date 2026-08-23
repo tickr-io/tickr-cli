@@ -311,6 +311,8 @@ pub struct TaskInstanceResponse {
 pub struct ClockInstance {
     pub id: String,
     pub workflow_id: String,
+    /// Run name — the Workflow instance's human-readable primary identity.
+    pub name: String,
     pub workflow_name: String,
     pub scheduled_at: Option<String>,
     pub state: String,

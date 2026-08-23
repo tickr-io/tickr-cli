@@ -124,6 +124,7 @@ pub struct ArchivedCalendarCandidate {
 pub struct ArchivedDashboardInstance {
     pub id: Uuid,
     pub workflow_id: Uuid,
+    pub name: String,
     pub workflow_name: String,
     pub scheduled_at: Option<DateTime<Utc>>,
     pub state: String,
@@ -935,6 +936,7 @@ fn decode_dashboard_instance(
     Ok(ArchivedDashboardInstance {
         id: row_id,
         workflow_id: row_workflow_id,
+        name: projection.name,
         workflow_name: if projection.workflow_name.is_empty() {
             fallback_name.unwrap_or_default()
         } else {

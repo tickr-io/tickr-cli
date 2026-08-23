@@ -133,7 +133,7 @@ export function useWorkflowCalendar(
 /** A workflow instance state with no further transitions — polling stops here. */
 function isTerminalInstanceState(state: string | undefined): boolean {
   const s = normalizeState(state);
-  return s === 'completed' || s === 'failed';
+  return s === 'completed' || s === 'failed' || s === 'cancelled';
 }
 
 /**
