@@ -605,6 +605,7 @@ struct InstancesQuery {
 struct DayAcc {
     completed: i64,
     failed: i64,
+    cancelled: i64,
     in_progress: i64,
     scheduled: i64,
 }
@@ -705,7 +706,13 @@ async fn workflow_calendar_handler(
         match candidate.instance.state.as_str() {
             "Completed" => acc.completed += 1,
             "Failed" => acc.failed += 1,
-            _ => unreachable!("archive repository returned a non-terminal calendar candidate"),
+            "Cancelled" => acc.cancelled += 1,
+            other => {
+                eprintln!(
+                    "workflow_calendar_handler: archive repository returned unsupported terminal state {other:?}"
+                );
+                return internal_error("roll up the calendar");
+            }
         }
     }
     for instance in &live_rows {
@@ -740,9 +747,10 @@ async fn workflow_calendar_handler(
             date,
             completed: a.completed,
             failed: a.failed,
+            cancelled: a.cancelled,
             in_progress: a.in_progress,
             scheduled: a.scheduled,
-            total: a.completed + a.failed + a.in_progress + a.scheduled,
+            total: a.completed + a.failed + a.cancelled + a.in_progress + a.scheduled,
         })
         .collect();
 

@@ -4,8 +4,8 @@ import { RunCalendar } from './RunCalendar';
 import type { DayCounts } from '@/api/client';
 
 function day(date: string, over: Partial<DayCounts> = {}): DayCounts {
-  const d = { date, completed: 0, failed: 0, in_progress: 0, scheduled: 0, total: 0, ...over };
-  d.total = d.completed + d.failed + d.in_progress + d.scheduled;
+  const d = { date, completed: 0, failed: 0, cancelled: 0, in_progress: 0, scheduled: 0, total: 0, ...over };
+  d.total = d.completed + d.failed + d.cancelled + d.in_progress + d.scheduled;
   return d;
 }
 
@@ -16,17 +16,23 @@ function cellFor(date: string): HTMLElement {
 const noop = () => {};
 
 describe('RunCalendar', () => {
-  it('applies the colour tier rule via l-{level} (failure ▸ scheduled ▸ in-progress ▸ completed)', () => {
+  it('applies the colour tier rule via l-{level} (failure ▸ scheduled ▸ in-progress ▸ cancelled ▸ completed)', () => {
     const days = [
       day('2026-01-02', { completed: 3, failed: 1 }), // any failure → failed
       day('2026-01-05', { completed: 2 }), // all completed
       day('2026-01-06', { in_progress: 1, completed: 5 }), // in-progress
+      day('2026-01-07', { cancelled: 2, completed: 4 }), // cancelled, no failure
+      day('2026-01-08', { failed: 1, cancelled: 1 }), // failure outranks cancellation
     ];
     render(<RunCalendar days={days} year={2026} month={0} onDayClick={vi.fn()} onNavigate={noop} />);
     expect(cellFor('2026-01-02')).toHaveAttribute('data-level', 'failed');
     expect(cellFor('2026-01-02').className).toContain('l-failed');
     expect(cellFor('2026-01-05')).toHaveAttribute('data-level', 'completed');
     expect(cellFor('2026-01-06')).toHaveAttribute('data-level', 'in_progress');
+    expect(cellFor('2026-01-07')).toHaveAttribute('data-level', 'cancelled');
+    expect(cellFor('2026-01-07')).toHaveAttribute('title', 'Jan 7 · 2 cancelled · 4 completed');
+    expect(cellFor('2026-01-08')).toHaveAttribute('data-level', 'failed');
+    expect(cellFor('2026-01-08')).toHaveAttribute('title', 'Jan 8 · 1 failed · 1 cancelled');
     expect(cellFor('2026-01-03')).toHaveAttribute('data-level', 'none'); // no data
   });
 
@@ -70,7 +76,7 @@ describe('RunCalendar', () => {
         onNavigate={noop}
       />,
     );
-    expect(cellFor('2026-03-01')).toHaveAttribute('title', 'Mar 1 · 3 runs');
+    expect(cellFor('2026-03-01')).toHaveAttribute('title', 'Mar 1 · 3 completed');
   });
 
   it('invokes onDayClick with the date, and with null when the active day is re-clicked', () => {

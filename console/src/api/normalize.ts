@@ -60,17 +60,15 @@ export function normalizeState(raw: string | null | undefined): CanonicalState {
 }
 
 /**
- * The day-clock's four display buckets. Distinct from `normalizeState`, which
- * stays canonical so the workflow detail page can show `Cancelled` verbatim
- * (DC: folding is a presentation decision, not a loss of information). Here the
- * substrate's transient-by-construction states (`PendingSchedule`,
- * `Triggered`) fold into `scheduled`, and the terminal-not-success states
- * (`Cancelled`, `Killed`, `TimedOut`) fold into `failed`, so the four-bucket
- * dial reads honestly without exposing internal-only transitions. States
- * outside the four families (`Pending`, `Queued`, `Skipped`, `Unknown`) are
- * not bucketed — they return `null` and the dial omits them.
+ * The day-clock's five display buckets. Distinct from `normalizeState`, which
+ * stays canonical so the workflow detail page can show substrate states
+ * verbatim. The substrate's transient-by-construction states
+ * (`PendingSchedule`, `Triggered`) fold into `scheduled`; `Killed` and
+ * `TimedOut` fold into `failed`; first-class Workflow cancellation remains a
+ * distinct `cancelled` outcome. States outside the five families (`Pending`,
+ * `Queued`, `Skipped`, `Unknown`) are not bucketed — they return `null`.
  */
-export type ClockBucket = 'scheduled' | 'in_progress' | 'completed' | 'failed';
+export type ClockBucket = 'scheduled' | 'in_progress' | 'completed' | 'failed' | 'cancelled';
 
 const CLOCK_FOLD: Partial<Record<CanonicalState, ClockBucket>> = {
   scheduled: 'scheduled',
@@ -78,7 +76,7 @@ const CLOCK_FOLD: Partial<Record<CanonicalState, ClockBucket>> = {
   in_progress: 'in_progress',
   completed: 'completed',
   failed: 'failed',
-  cancelled: 'failed',
+  cancelled: 'cancelled',
   killed: 'failed',
   timed_out: 'failed',
 };

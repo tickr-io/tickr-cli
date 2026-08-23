@@ -82,6 +82,8 @@ function CalendarSection({
       <CardContent>
         {calendar.isLoading ? (
           <Skeleton className="h-48 w-full max-w-[320px] rounded-md" />
+        ) : calendar.error ? (
+          <QueryError error={calendar.error as Error} onRetry={() => calendar.refetch()} />
         ) : neverRun ? (
           <EmptyState
             title="No runs yet"

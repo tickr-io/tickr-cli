@@ -208,16 +208,17 @@ pub struct UpcomingInstanceResponse {
 }
 
 /// One day's per-state instance counts for the Run calendar, keyed by date in
-/// the requested IANA timezone. Terminal counts (`completed` / `failed`) come
-/// from the selected terminal archive; non-terminal (`in_progress` / `scheduled`) from
-/// the live source. `total` is their sum. The UI maps these onto a single cell
-/// colour via the Calendar colour tier rule — the wire carries counts, not a
-/// colour or a "future" flag.
+/// the requested IANA timezone. Terminal counts (`completed` / `failed` /
+/// `cancelled`) come from the selected terminal archive; non-terminal
+/// (`in_progress` / `scheduled`) from the live source. `total` is their sum.
+/// The UI maps these onto a single cell colour via the Calendar colour tier
+/// rule — the wire carries counts, not a colour or a "future" flag.
 #[derive(Serialize, Deserialize, ToSchema, Debug, Clone, PartialEq, Eq)]
 pub struct DayCounts {
     pub date: String,
     pub completed: i64,
     pub failed: i64,
+    pub cancelled: i64,
     pub in_progress: i64,
     pub scheduled: i64,
     pub total: i64,

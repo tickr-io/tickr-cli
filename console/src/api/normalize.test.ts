@@ -59,16 +59,16 @@ describe('killConfirmationLabel renders the kill-confirmation sub-status', () =>
   });
 });
 
-describe('clockBucketForState folds into the four UI buckets', () => {
+describe('clockBucketForState folds into the five UI buckets', () => {
   it('folds transient-by-construction states into scheduled', () => {
     expect(clockBucketForState('Scheduled')).toBe('scheduled');
     expect(clockBucketForState('PendingSchedule')).toBe('scheduled');
     expect(clockBucketForState('Triggered')).toBe('scheduled');
   });
 
-  it('folds terminal-not-success states into failed', () => {
+  it('keeps Workflow cancellation distinct while folding other terminal failures', () => {
     expect(clockBucketForState('Failed')).toBe('failed');
-    expect(clockBucketForState('Cancelled')).toBe('failed');
+    expect(clockBucketForState('Cancelled')).toBe('cancelled');
     expect(clockBucketForState('Killed')).toBe('failed');
     expect(clockBucketForState('TimedOut')).toBe('failed');
   });
@@ -78,7 +78,7 @@ describe('clockBucketForState folds into the four UI buckets', () => {
     expect(clockBucketForState('Completed')).toBe('completed');
   });
 
-  it('omits states outside the four families', () => {
+  it('omits states outside the five families', () => {
     expect(clockBucketForState('Queued')).toBeNull();
     expect(clockBucketForState('Skipped')).toBeNull();
     expect(clockBucketForState('whatever')).toBeNull();

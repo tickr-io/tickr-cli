@@ -37,18 +37,18 @@ describe('bucketsFromInstances', () => {
   it('buckets by local scheduled_at and folds state into the right family', () => {
     const { am, pm } = bucketsFromInstances([
       inst('Completed', 9, 0), // AM, index 108
-      inst('Cancelled', 9, 0), // folds to failed, same AM bucket
+      inst('Cancelled', 9, 0), // distinct cancelled bucket, same AM slot
       inst('InProgress', 15, 30), // PM, index 3*12+6 = 42
     ]);
     expect(am[108].counts.completed).toBe(1);
-    expect(am[108].counts.failed).toBe(1); // Cancelled folded in
+    expect(am[108].counts.cancelled).toBe(1);
     expect(pm[42].counts.in_progress).toBe(1);
   });
 
-  it('skips instances whose state is outside the four families', () => {
+  it('skips instances whose state is outside the five families', () => {
     const { am, pm } = bucketsFromInstances([inst('Queued', 8, 0), inst('Skipped', 13, 0)]);
     const total = [...am, ...pm].reduce(
-      (n, b) => n + b.counts.scheduled + b.counts.in_progress + b.counts.completed + b.counts.failed,
+      (n, b) => n + b.counts.scheduled + b.counts.in_progress + b.counts.completed + b.counts.failed + b.counts.cancelled,
       0,
     );
     expect(total).toBe(0);

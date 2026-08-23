@@ -9,6 +9,7 @@ const SERIES: SeriesDescriptor<ClockStatus>[] = [
   { key: 'in_progress', label: 'In progress', color: 'var(--info)' },
   { key: 'scheduled', label: 'Scheduled', color: 'var(--warning)' },
   { key: 'failed', label: 'Failed', color: 'var(--destructive)' },
+  { key: 'cancelled', label: 'Cancelled', color: 'var(--destructive)', pattern: 'dotted' },
 ];
 
 function emptyRing(): RadialBucket<ClockStatus>[] {
@@ -16,7 +17,7 @@ function emptyRing(): RadialBucket<ClockStatus>[] {
     index: i,
     start: new Date(),
     end: new Date(),
-    counts: { scheduled: 0, in_progress: 0, completed: 0, failed: 0 },
+    counts: { scheduled: 0, in_progress: 0, completed: 0, failed: 0, cancelled: 0 },
   }));
 }
 

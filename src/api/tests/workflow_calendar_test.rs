@@ -262,6 +262,7 @@ async fn seed_identical_fixtures(
     let completed = Uuid::from_u128(10);
     let failed = Uuid::from_u128(11);
     let next_year = Uuid::from_u128(12);
+    let cancelled = Uuid::from_u128(13);
     for backend in [postgres, sqlite] {
         backend.insert_workflow(workflow_id).await;
         // `archived_at` deliberately disagrees with calendar placement.
@@ -281,6 +282,15 @@ async fn seed_identical_fixtures(
                 "Failed",
                 "2026-12-31T18:14:59.999999Z",
                 "2024-01-01T00:00:00Z",
+            )
+            .await;
+        backend
+            .archive(
+                workflow_id,
+                cancelled,
+                "Cancelled",
+                "2026-06-15T01:00:00Z",
+                "2024-06-15T00:00:00Z",
             )
             .await;
         backend
@@ -360,6 +370,7 @@ async fn postgres_and_sqlite_calendar_api_laws_match() {
                     "date": "2026-01-01",
                     "completed": 1,
                     "failed": 0,
+                    "cancelled": 0,
                     "in_progress": 0,
                     "scheduled": 0,
                     "total": 1
@@ -368,14 +379,16 @@ async fn postgres_and_sqlite_calendar_api_laws_match() {
                     "date": "2026-06-15",
                     "completed": 0,
                     "failed": 0,
+                    "cancelled": 1,
                     "in_progress": 1,
                     "scheduled": 0,
-                    "total": 1
+                    "total": 2
                 },
                 {
                     "date": "2026-12-31",
                     "completed": 0,
                     "failed": 1,
+                    "cancelled": 0,
                     "in_progress": 0,
                     "scheduled": 0,
                     "total": 1

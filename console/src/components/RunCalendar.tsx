@@ -2,7 +2,7 @@ import { useMemo } from 'react';
 import { ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight } from 'lucide-react';
 import type { DayCounts } from '@/api/client';
 
-type Level = 'failed' | 'scheduled' | 'in_progress' | 'completed' | 'none';
+type Level = 'failed' | 'scheduled' | 'in_progress' | 'cancelled' | 'completed' | 'none';
 
 const MONTH_NAMES = [
   'January', 'February', 'March', 'April', 'May', 'June',
@@ -19,17 +19,21 @@ function levelOf(d: DayCounts | undefined): Level {
   if (d.failed > 0) return 'failed';
   if (d.scheduled > 0) return 'scheduled';
   if (d.in_progress > 0) return 'in_progress';
+  if (d.cancelled > 0) return 'cancelled';
   if (d.completed > 0) return 'completed';
   return 'none';
 }
 
 function label(date: Date, d: DayCounts | undefined, level: Level): string {
   const head = `${CAL_MONTHS[date.getMonth()]} ${date.getDate()}`;
-  if (level === 'scheduled') return `${head} · scheduled`;
-  if (level === 'in_progress') return `${head} · in progress`;
-  if (level === 'failed') return `${head} · ${d?.failed} failed`;
-  if (level === 'none') return `${head} · no run`;
-  return `${head} · ${d?.completed} run${(d?.completed ?? 0) > 1 ? 's' : ''}`;
+  if (!d || level === 'none') return `${head} · no run`;
+  const counts: string[] = [];
+  if (d.failed > 0) counts.push(`${d.failed} failed`);
+  if (d.scheduled > 0) counts.push(`${d.scheduled} scheduled`);
+  if (d.in_progress > 0) counts.push(`${d.in_progress} in progress`);
+  if (d.cancelled > 0) counts.push(`${d.cancelled} cancelled`);
+  if (d.completed > 0) counts.push(`${d.completed} completed`);
+  return `${head} · ${counts.join(' · ')}`;
 }
 
 /**
@@ -122,6 +126,7 @@ export function RunCalendar({
         <span className="cal-leg"><span className="cal-sw l-failed" />≥1 failure</span>
         <span className="cal-leg"><span className="cal-sw l-scheduled" />≥1 pending</span>
         <span className="cal-leg"><span className="cal-sw l-in_progress" />In progress</span>
+        <span className="cal-leg"><span className="cal-sw l-cancelled" />≥1 cancelled</span>
       </div>
 
       <div className="cal-mgrid" role="grid" aria-label={`${MONTH_NAMES[month]} ${year}`}>

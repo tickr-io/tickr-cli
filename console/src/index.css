@@ -89,11 +89,13 @@
    legible in both themes; the legend swatches below stay full-strength. */
 .cal-mcell.l-completed { background: hsl(var(--success) / .28); }
 .cal-mcell.l-failed { background: hsl(var(--destructive) / .28); }
+.cal-mcell.l-cancelled { background: repeating-linear-gradient(135deg, hsl(var(--destructive) / .2) 0 4px, hsl(var(--destructive) / .08) 4px 8px); }
 .cal-mcell.l-in_progress { background: hsl(var(--info) / .28); }
 .cal-mcell.l-scheduled { background: hsl(var(--warning) / .28); }
 .cal-mcell.l-none { background: hsl(var(--muted) / .4); color: hsl(var(--muted-foreground)); }
 .cal-sw.l-completed { background: hsl(var(--success)); }
 .cal-sw.l-failed { background: hsl(var(--destructive)); }
+.cal-sw.l-cancelled { background: repeating-linear-gradient(135deg, hsl(var(--destructive)) 0 2px, hsl(var(--destructive) / .25) 2px 4px); }
 .cal-sw.l-in_progress { background: hsl(var(--info)); }
 .cal-sw.l-scheduled { background: hsl(var(--warning) / .5); }
 .cal-legend { display: flex; gap: 14px; font-size: 12px; color: hsl(var(--muted-foreground)); flex-wrap: wrap; }

@@ -390,6 +390,9 @@ components:
     DayCounts:
       description: Public API contract.
       properties:
+        cancelled:
+          format: int64
+          type: integer
         completed:
           format: int64
           type: integer
@@ -411,6 +414,7 @@ components:
       - date
       - completed
       - failed
+      - cancelled
       - in_progress
       - scheduled
       - total

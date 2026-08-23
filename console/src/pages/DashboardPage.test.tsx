@@ -54,6 +54,7 @@ const sampleDay: ClockResponse = {
     instance('Completed', 10),
     instance('InProgress', 11),
     instance('Failed', 14),
+    instance('Cancelled', 15),
     instance('Scheduled', 16),
   ],
   live_data_available: true,
@@ -62,13 +63,14 @@ const sampleDay: ClockResponse = {
 describe('DashboardPage stat list', () => {
   beforeEach(() => mockClock.mockReset());
 
-  it('derives the four-row counts from the merged instance list', () => {
+  it('derives the five-row counts from the merged instance list', () => {
     setClock(sampleDay);
     renderPage();
     expect(within(statRow(/In progress/)).getByText('1')).toBeInTheDocument();
     expect(within(statRow(/Scheduled/)).getByText('1')).toBeInTheDocument();
     expect(within(statRow(/Completed/)).getByText('2')).toBeInTheDocument();
     expect(within(statRow(/Failed/)).getByText('1')).toBeInTheDocument();
+    expect(within(statRow(/Cancelled/)).getByText('1')).toBeInTheDocument();
   });
 
   it('toggles a status off the dial when its row is clicked', () => {
@@ -83,14 +85,15 @@ describe('DashboardPage stat list', () => {
   it('blocks toggling the last enabled status off (last-one-on guard)', () => {
     setClock(sampleDay);
     renderPage();
-    // Turn off three of the four; the fourth must refuse to turn off.
+    // Turn off four of the five; the fifth must refuse to turn off.
     fireEvent.click(statRow(/In progress/));
     fireEvent.click(statRow(/Scheduled/));
     fireEvent.click(statRow(/Completed/));
-    const failed = statRow(/Failed/);
-    expect(failed).toHaveAttribute('aria-pressed', 'true');
-    fireEvent.click(failed);
-    expect(failed).toHaveAttribute('aria-pressed', 'true');
+    fireEvent.click(statRow(/Failed/));
+    const cancelled = statRow(/Cancelled/);
+    expect(cancelled).toHaveAttribute('aria-pressed', 'true');
+    fireEvent.click(cancelled);
+    expect(cancelled).toHaveAttribute('aria-pressed', 'true');
   });
 
   it('shows a degraded indicator when the live half is unavailable', () => {

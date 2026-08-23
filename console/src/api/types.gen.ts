@@ -798,6 +798,8 @@ export interface components {
         /** @description Public API contract. */
         DayCounts: {
             /** Format: int64 */
+            cancelled: number;
+            /** Format: int64 */
             completed: number;
             date: string;
             /** Format: int64 */

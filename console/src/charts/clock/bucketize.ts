@@ -2,12 +2,12 @@ import type { ClockInstance } from '@/api/client';
 import { clockBucketForState } from '@/api/normalize';
 import { TOTAL_BUCKETS, type RadialBucket } from './types';
 
-export type ClockStatus = 'scheduled' | 'in_progress' | 'completed' | 'failed';
+export type ClockStatus = 'scheduled' | 'in_progress' | 'completed' | 'failed' | 'cancelled';
 
-const COUNTED_STATUSES: ClockStatus[] = ['scheduled', 'in_progress', 'completed', 'failed'];
+const COUNTED_STATUSES: ClockStatus[] = ['scheduled', 'in_progress', 'completed', 'failed', 'cancelled'];
 
 function emptyCounts(): Record<ClockStatus, number> {
-  return { scheduled: 0, in_progress: 0, completed: 0, failed: 0 };
+  return { scheduled: 0, in_progress: 0, completed: 0, failed: 0, cancelled: 0 };
 }
 
 function ringDate(half: 'am' | 'pm', bucketIndex: number, dayAnchor: Date): { start: Date; end: Date } {
@@ -63,8 +63,8 @@ export function instanceSlot(
 /**
  * Bucketize day-clock instances into AM/PM 144-bucket rings. Each instance's
  * `scheduled_at` (RFC3339) is read in local time — the dial renders local — and
- * its substrate `state` is folded into one of the four UI buckets via
- * `clockBucketForState`. Instances whose state isn't one of the four families
+ * its substrate `state` is folded into one of the five UI buckets via
+ * `clockBucketForState`. Instances whose state isn't one of the five families
  * (or with no schedule) are skipped. The geometry (144 buckets) is unchanged
  * for this slice — the per-hour rebucketing lands with the DC-0002 dial port.
  */

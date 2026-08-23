@@ -35,6 +35,7 @@ const STATUS_SERIES: SeriesDescriptor<ClockStatus>[] = [
   { key: 'in_progress', label: 'In progress', color: 'var(--info)' },
   { key: 'scheduled', label: 'Scheduled', color: 'var(--warning)' },
   { key: 'failed', label: 'Failed', color: 'var(--destructive)', pattern: 'dashed' },
+  { key: 'cancelled', label: 'Cancelled', color: 'var(--destructive)', pattern: 'dotted' },
 ];
 
 // Stat-list rows, in DC-0008 reading order.
@@ -43,6 +44,7 @@ const STAT_ROWS: { key: ClockStatus; label: string; color: string }[] = [
   { key: 'scheduled', label: 'Scheduled', color: 'var(--warning)' },
   { key: 'completed', label: 'Completed', color: 'var(--success)' },
   { key: 'failed', label: 'Failed', color: 'var(--destructive)' },
+  { key: 'cancelled', label: 'Cancelled', color: 'var(--destructive)' },
 ];
 
 type ViewMode = 'live' | 'past' | 'future';
@@ -156,7 +158,7 @@ export function DashboardPage() {
   const instances = useMemo(() => data?.instances ?? [], [data?.instances]);
   const liveDegraded = !!data && !data.live_data_available;
 
-  // Counts for the four-row stat list, derived from the same merged instance
+  // Counts for the five-row stat list, derived from the same merged instance
   // list the dial buckets — so the numbers and the curves never disagree.
   // Toggling a row hides it on the dial but does not change the counts.
   const counts = useMemo(() => {
@@ -165,6 +167,7 @@ export function DashboardPage() {
       scheduled: 0,
       completed: 0,
       failed: 0,
+      cancelled: 0,
     };
     for (const inst of instances) {
       const b = clockBucketForState(inst.state);
