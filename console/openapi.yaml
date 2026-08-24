@@ -1745,6 +1745,14 @@ components:
           oneOf:
           - type: 'null'
           - $ref: '#/components/schemas/FormationHealth'
+        installation_authentication:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/InstallationAuthenticationMode'
+        installation_authentication_warning:
+          type:
+          - string
+          - 'null'
         local_coordination:
           oneOf:
           - type: 'null'
@@ -1848,6 +1856,11 @@ components:
       required:
       - kind
       type: object
+    InstallationAuthenticationMode:
+      enum:
+      - required
+      - disabled
+      type: string
     InstanceContext:
       properties:
         gates:

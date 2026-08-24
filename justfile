@@ -255,6 +255,19 @@ test *args:
     docker info >/dev/null
     scripts/test_with_isolated_postgres.sh {{args}}
 
+# Real cross-repository authenticated lifecycle path. The explicit Control-plane
+# root keeps product worktree selection in the caller's authority.
+authenticated-lifecycle-smoke ctrl_root:
+    docker info >/dev/null
+    CARGO_TARGET_DIR="{{ctrl_root}}/target" cargo build --locked --manifest-path "{{ctrl_root}}/Cargo.toml" -p tickr_frontend --features smoke-test-harness --example authenticated_lifecycle_smoke_harness
+    TICKR_AUTHENTICATED_LIFECYCLE_HARNESS="{{ctrl_root}}/target/debug/examples/authenticated_lifecycle_smoke_harness" cargo test --locked -p tickr --test authenticated_lifecycle_smoke_test authenticated_lifecycle_smoke -- --ignored --exact --test-threads=1
+
+# Real cross-repository authentication-disabled Tickr Lite lifecycle.
+disabled-lite-smoke ctrl_root:
+    docker info >/dev/null
+    CARGO_TARGET_DIR="{{ctrl_root}}/target" cargo build --locked --manifest-path "{{ctrl_root}}/Cargo.toml" -p tickr_frontend --features smoke-test-harness --example disabled_lite_smoke_harness
+    TICKR_DISABLED_LITE_SMOKE_HARNESS="{{ctrl_root}}/target/debug/examples/disabled_lite_smoke_harness" cargo test --locked -p tickr --test disabled_lite_smoke_test disabled_lite_smoke -- --ignored --exact --test-threads=1
+
 # Run the complete supportability evidence against disposable external services.
 all-redis-release-gate:
     scripts/all_redis_release_gate.sh

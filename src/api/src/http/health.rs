@@ -31,7 +31,9 @@ use tickr_proto::coord::{
 use utoipa::ToSchema;
 
 use crate::commands::client::{ping_command_bus, CommandBus};
-use crate::http::control_plane_client::{ControlPlaneClient, ControlPlaneClientError};
+use crate::http::control_plane_client::{
+    ControlPlaneClient, ControlPlaneClientError, InstallationAuthenticationMode,
+};
 
 /// The KV bucket the health surface probes for JetStream reachability. Later
 /// slices populate it with executor component-liveness keys; here it is read-only
@@ -457,6 +459,10 @@ pub struct HealthResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event_pull: Option<EventPullHealth>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub installation_authentication: Option<InstallationAuthenticationMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub installation_authentication_warning: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub formation: Option<FormationHealth>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub readiness: Option<ReadinessHealth>,
@@ -627,60 +633,83 @@ pub async fn check_conductor(nats: &Client, deadline: Duration) -> ComponentHeal
 ///
 /// Instantaneous like the other HTTP/command probes: a red row recovers on the
 /// very next request, so its detection window is the request itself.
-pub async fn check_control_plane(control_plane: &ControlPlaneClient) -> ComponentHealth {
+struct ControlPlaneObservation {
+    component: ComponentHealth,
+    installation_authentication: Option<InstallationAuthenticationMode>,
+}
+
+async fn observe_control_plane(control_plane: &ControlPlaneClient) -> ControlPlaneObservation {
     match control_plane.internal_health().await {
-        Ok(rollup) => match rollup.status.as_str() {
-            "healthy" => ComponentHealth::instant(
-                ComponentStatus::Healthy,
-                "Control plane up (Frontend + live store)",
-            ),
-            "degraded" => ComponentHealth::instant(
-                ComponentStatus::Degraded,
-                "Control plane degraded (Frontend up, live store degraded)",
-            ),
-            _ => ComponentHealth::instant(
-                ComponentStatus::Unhealthy,
-                "Control plane rollup unhealthy",
-            ),
-        },
-        Err(ControlPlaneClientError::Unauthenticated) => ComponentHealth::instant(
-            ComponentStatus::Unhealthy,
-            "Control plane authentication rejected",
-        ),
-        Err(ControlPlaneClientError::Forbidden) => ComponentHealth::instant(
-            ComponentStatus::Unhealthy,
-            "Control plane Tenant authorization rejected",
-        ),
-        Err(ControlPlaneClientError::Timeout) => ComponentHealth::instant(
-            ComponentStatus::Unhealthy,
-            "Control plane request timed out",
-        ),
-        Err(ControlPlaneClientError::Unreachable) => ComponentHealth::instant(
-            ComponentStatus::Unhealthy,
-            "Control plane unavailable via Frontend",
-        ),
-        Err(ControlPlaneClientError::NotFound) => ComponentHealth::instant(
-            ComponentStatus::Unhealthy,
-            "Control plane health route unavailable",
-        ),
-        Err(ControlPlaneClientError::Server { .. }) => ComponentHealth::instant(
-            ComponentStatus::Unhealthy,
-            "Control plane health request rejected",
-        ),
-        Err(ControlPlaneClientError::Decode(_)) => ComponentHealth::instant(
-            ComponentStatus::Unhealthy,
-            "Control plane health response invalid",
-        ),
-        Err(
-            ControlPlaneClientError::MissingBearerToken
-            | ControlPlaneClientError::InvalidBearerToken
-            | ControlPlaneClientError::InvalidEndpoint
-            | ControlPlaneClientError::InsecureEndpoint,
-        ) => ComponentHealth::instant(
-            ComponentStatus::Unhealthy,
-            "Control plane client configuration invalid",
-        ),
+        Ok(rollup) => {
+            let component = match rollup.status.as_str() {
+                "healthy" => ComponentHealth::instant(
+                    ComponentStatus::Healthy,
+                    "Control plane up (Frontend + live store)",
+                ),
+                "degraded" => ComponentHealth::instant(
+                    ComponentStatus::Degraded,
+                    "Control plane degraded (Frontend up, live store degraded)",
+                ),
+                _ => ComponentHealth::instant(
+                    ComponentStatus::Unhealthy,
+                    "Control plane rollup unhealthy",
+                ),
+            };
+            ControlPlaneObservation {
+                component,
+                installation_authentication: Some(rollup.installation_authentication),
+            }
+        }
+        Err(error) => {
+            let component = match error {
+                ControlPlaneClientError::Unauthenticated => ComponentHealth::instant(
+                    ComponentStatus::Unhealthy,
+                    "Control plane authentication rejected",
+                ),
+                ControlPlaneClientError::Forbidden => ComponentHealth::instant(
+                    ComponentStatus::Unhealthy,
+                    "Control plane Tenant authorization rejected",
+                ),
+                ControlPlaneClientError::Timeout => ComponentHealth::instant(
+                    ComponentStatus::Unhealthy,
+                    "Control plane request timed out",
+                ),
+                ControlPlaneClientError::Unreachable => ComponentHealth::instant(
+                    ComponentStatus::Unhealthy,
+                    "Control plane unavailable via Frontend",
+                ),
+                ControlPlaneClientError::NotFound => ComponentHealth::instant(
+                    ComponentStatus::Unhealthy,
+                    "Control plane health route unavailable",
+                ),
+                ControlPlaneClientError::Server { .. } => ComponentHealth::instant(
+                    ComponentStatus::Unhealthy,
+                    "Control plane health request rejected",
+                ),
+                ControlPlaneClientError::Decode(_) => ComponentHealth::instant(
+                    ComponentStatus::Unhealthy,
+                    "Control plane health response invalid",
+                ),
+                ControlPlaneClientError::InvalidBearerToken
+                | ControlPlaneClientError::MissingTenantIdentity
+                | ControlPlaneClientError::InvalidTenantIdentity
+                | ControlPlaneClientError::InconsistentTenantIdentity
+                | ControlPlaneClientError::InvalidEndpoint
+                | ControlPlaneClientError::InsecureEndpoint => ComponentHealth::instant(
+                    ComponentStatus::Unhealthy,
+                    "Control plane client configuration invalid",
+                ),
+            };
+            ControlPlaneObservation {
+                component,
+                installation_authentication: None,
+            }
+        }
     }
+}
+
+pub async fn check_control_plane(control_plane: &ControlPlaneClient) -> ComponentHealth {
+    observe_control_plane(control_plane).await.component
 }
 
 /// Assemble the all-NATS formation's report.
@@ -738,6 +767,10 @@ pub async fn build_health_report_with_fleet_status(
             "not selected: formation uses non-NATS coordination",
         ),
     };
+    let control_plane = observe_control_plane(control_plane).await;
+    let installation_authentication = control_plane.installation_authentication;
+    let installation_authentication_warning =
+        installation_authentication.and_then(InstallationAuthenticationMode::disabled_warning);
     HealthResponse {
         checked_at: chrono::Utc::now().to_rfc3339(),
         api: api_self(),
@@ -745,8 +778,10 @@ pub async fn build_health_report_with_fleet_status(
         nats_kv,
         executors: check_executor_fleet(executor_fleet).await,
         conductor: check_command_bus(command_bus, ping_deadline).await,
-        control_plane: check_control_plane(control_plane).await,
+        control_plane: control_plane.component,
         event_pull: None,
+        installation_authentication,
+        installation_authentication_warning,
         formation: None,
         readiness: None,
         local_coordination: None,
@@ -770,7 +805,10 @@ pub async fn build_lite_health_report(
 ) -> HealthResponse {
     let data_plane_sql = check_data_plane_sql(repositories).await;
     let conductor = check_command_bus(command_bus, ping_deadline).await;
-    let control_plane = check_control_plane(control_plane).await;
+    let control_plane = observe_control_plane(control_plane).await;
+    let installation_authentication = control_plane.installation_authentication;
+    let installation_authentication_warning =
+        installation_authentication.and_then(InstallationAuthenticationMode::disabled_warning);
     let snapshot = executor_fleet.fleet_snapshot().await.unwrap_or_else(|_| {
         tickr_executor::local_pickup::ExecutorFleetSnapshot {
             server_time_millis: 0,
@@ -821,8 +859,10 @@ pub async fn build_lite_health_report(
             snapshot.in_flight_count(),
         ),
         conductor: conductor.clone(),
-        control_plane,
+        control_plane: control_plane.component,
         event_pull: Some(event_pull),
+        installation_authentication,
+        installation_authentication_warning,
         formation: Some(formation.observed(
             readiness_status,
             if effective_ready {

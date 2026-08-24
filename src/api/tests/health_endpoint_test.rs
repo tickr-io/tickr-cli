@@ -215,12 +215,43 @@ async fn conductor_row_unhealthy_when_broker_unreachable() {
 /// stands in for the real Frontend so the Control-plane hop is exercised with no
 /// Control plane behind it. Mirrors the fake-Control-plane helpers the other API
 /// tests use.
-async fn spawn_fake_control_plane(status: &'static str) -> String {
+async fn spawn_fake_control_plane(
+    status: &'static str,
+    installation_authentication: &'static str,
+) -> String {
+    let body = serde_json::json!({
+        "status": status,
+        "installation_authentication": installation_authentication,
+        "installation_authentication_warning": "secret-upstream-warning",
+        "tenant_slug": "secret-tenant",
+        "tenant_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "credential_identity": "cred_secret_identity",
+        "credential": "secret-installation-credential",
+        "credential_digest": "secret-credential-digest",
+        "provider_token": "secret-provider-token",
+        "provider_subject": "secret-provider-subject",
+        "provider_email": "secret-provider-email@example.test",
+        "browser_session_id": "secret-browser-session-id",
+        "browser_session_token": "secret-browser-session-token",
+        "browser_session_digest": "secret-browser-session-digest",
+        "browser_binding": "secret-browser-binding",
+        "browser_binding_digest": "secret-browser-binding-digest",
+        "magic_link_token": "secret-magic-link-token",
+        "magic_link_digest": "secret-magic-link-digest",
+        "authorization_code": "secret-authorization-code",
+        "authorization_code_digest": "secret-authorization-code-digest",
+        "pkce_verifier": "secret-pkce-verifier",
+        "pkce_challenge": "secret-pkce-challenge",
+        "oauth_state": "secret-oauth-state",
+        "oauth_state_digest": "secret-oauth-state-digest",
+        "arbitrary_configuration": "postgres://secret@database/tickr",
+    });
     let app = axum::Router::new().route(
         "/api/internal/health",
-        axum::routing::get(
-            move || async move { axum::Json(serde_json::json!({ "status": status })) },
-        ),
+        axum::routing::get(move || {
+            let body = body.clone();
+            async move { axum::Json(body) }
+        }),
     );
     let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
@@ -290,7 +321,7 @@ async fn control_plane_healthy_when_frontend_rollup_healthy() {
     // A reachable Frontend returning a healthy rollup makes the Control-plane row
     // healthy. Exactly one HTTP hop to /api/internal/health; the rollup is
     // reported as one row, never split per-component.
-    let base = spawn_fake_control_plane("healthy").await;
+    let base = spawn_fake_control_plane("healthy", "required").await;
     let control_plane =
         ControlPlaneClient::new(base, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", true).unwrap();
     let row = check_control_plane(&control_plane).await;
@@ -300,6 +331,115 @@ async fn control_plane_healthy_when_frontend_rollup_healthy() {
         "healthy rollup ⇒ control-plane row healthy, got detail: {}",
         row.detail
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_health_snapshots_both_authentication_modes_and_redacts_upstream_material() {
+    let pool = PgPoolOptions::new()
+        .acquire_timeout(Duration::from_millis(50))
+        .connect_lazy("postgres://postgres:postgres@127.0.0.1:1/postgres")
+        .expect("lazy pool builds");
+    let repositories = ReadOnlyRepositoryBundle::from_postgres_pool(pool);
+    let (command_bus, _writer) = CommandBus::local(LocalCommandBusConfig::default());
+    let fleet =
+        LocalExecutorCapacity::new(Uuid::new_v4(), NonZeroUsize::new(1).unwrap()).observation();
+
+    for (mode, expected_projection) in [
+        ("required", r#"{"installation_authentication":"required"}"#),
+        (
+            "disabled",
+            concat!(
+                r#"{"installation_authentication":"disabled","#,
+                r#""installation_authentication_warning":"WARNING: installation authentication is disabled; authentication-disabled requests do not prove caller ownership."}"#
+            ),
+        ),
+    ] {
+        let base = spawn_fake_control_plane("healthy", mode).await;
+        let control_plane =
+            ControlPlaneClient::new(base, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", true)
+                .unwrap();
+
+        let report = build_health_report_with_fleet_status(
+            &repositories,
+            None,
+            &command_bus,
+            &control_plane,
+            &fleet,
+            Duration::from_millis(10),
+            None,
+        )
+        .await;
+        let json = serde_json::to_value(report).expect("Health serializes");
+        let projection = match json.get("installation_authentication_warning") {
+            Some(warning) => serde_json::json!({
+                "installation_authentication": json["installation_authentication"],
+                "installation_authentication_warning": warning,
+            }),
+            None => serde_json::json!({
+                "installation_authentication": json["installation_authentication"],
+            }),
+        };
+        assert_eq!(projection.to_string(), expected_projection);
+
+        let repeated = serde_json::to_value(
+            build_health_report_with_fleet_status(
+                &repositories,
+                None,
+                &command_bus,
+                &control_plane,
+                &fleet,
+                Duration::from_millis(10),
+                None,
+            )
+            .await,
+        )
+        .expect("repeated Health serializes");
+        let repeated_projection = match repeated.get("installation_authentication_warning") {
+            Some(warning) => serde_json::json!({
+                "installation_authentication": repeated["installation_authentication"],
+                "installation_authentication_warning": warning,
+            }),
+            None => serde_json::json!({
+                "installation_authentication": repeated["installation_authentication"],
+            }),
+        };
+        assert_eq!(repeated_projection, projection);
+
+        let rendered = json.to_string();
+        for (kind, secret) in [
+            ("upstream warning", "secret-upstream-warning"),
+            ("Tenant slug", "secret-tenant"),
+            ("TenantId", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"),
+            ("credential identity", "cred_secret_identity"),
+            ("installation credential", "secret-installation-credential"),
+            ("credential digest", "secret-credential-digest"),
+            ("provider token", "secret-provider-token"),
+            ("provider subject", "secret-provider-subject"),
+            ("provider email", "secret-provider-email@example.test"),
+            ("browser session identity", "secret-browser-session-id"),
+            ("browser session token", "secret-browser-session-token"),
+            ("browser session digest", "secret-browser-session-digest"),
+            ("browser binding", "secret-browser-binding"),
+            ("browser binding digest", "secret-browser-binding-digest"),
+            ("magic-link token", "secret-magic-link-token"),
+            ("magic-link digest", "secret-magic-link-digest"),
+            ("authorization code", "secret-authorization-code"),
+            (
+                "authorization-code digest",
+                "secret-authorization-code-digest",
+            ),
+            ("PKCE verifier", "secret-pkce-verifier"),
+            ("PKCE challenge", "secret-pkce-challenge"),
+            ("OAuth state", "secret-oauth-state"),
+            ("OAuth state digest", "secret-oauth-state-digest"),
+            (
+                "arbitrary configuration",
+                "postgres://secret@database/tickr",
+            ),
+        ] {
+            assert!(!rendered.contains(secret), "Health leaked {kind}");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

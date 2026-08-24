@@ -17,7 +17,7 @@ use crate::http::dto::{
     ClockInstance, TaskInstanceResponse, UpcomingInstanceResponse, WorkflowInstanceResponse,
 };
 use reqwest::{
-    header::{HeaderValue, AUTHORIZATION},
+    header::{HeaderName, HeaderValue, AUTHORIZATION},
     StatusCode, Url,
 };
 use std::{
@@ -30,6 +30,7 @@ use std::{
     time::Duration,
 };
 use thiserror::Error;
+use tickr_proto::installation::is_safe_tenant_slug;
 use tickr_proto::instance::InstanceSnapshot;
 use tickr_proto::TenantId;
 use uuid::Uuid;
@@ -42,15 +43,20 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(1_500);
 pub const CONTROL_PLANE_BEARER_TOKEN_ENV: &str = "TICKR_CONTROL_PLANE_BEARER_TOKEN";
 pub const ALLOW_INSECURE_CONTROL_PLANE_LOOPBACK_ENV: &str =
     "TICKR_ALLOW_INSECURE_CONTROL_PLANE_LOOPBACK";
+const TENANT_ID_ENV: &str = "TICKR_TENANT_ID";
+const TENANT_SLUG_HEADER: HeaderName = HeaderName::from_static("x-tickr-tenant-slug");
+const TENANT_ID_HEADER: HeaderName = HeaderName::from_static("x-tickr-tenant-id");
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ControlPlaneClientError {
-    #[error(
-        "TICKR_CONTROL_PLANE_BEARER_TOKEN is required when a Control-plane endpoint is configured"
-    )]
-    MissingBearerToken,
     #[error("TICKR_CONTROL_PLANE_BEARER_TOKEN must be a canonical 32-byte base64url token")]
     InvalidBearerToken,
+    #[error("resolved Installation Tenant identity is missing")]
+    MissingTenantIdentity,
+    #[error("resolved Installation Tenant identity is invalid")]
+    InvalidTenantIdentity,
+    #[error("resolved Installation Tenant slug and TenantId are inconsistent")]
+    InconsistentTenantIdentity,
     #[error("Control-plane HTTP endpoint is invalid")]
     InvalidEndpoint,
     #[error(
@@ -91,7 +97,9 @@ pub struct ControlPlaneClient {
     base_url: String,
     http: reqwest::Client,
     timeout: Duration,
-    authorization: HeaderValue,
+    authorization: Option<HeaderValue>,
+    tenant_slug: HeaderValue,
+    tenant_id: HeaderValue,
     authentication_rejected: Arc<AtomicBool>,
     /// The tenant this Data-plane API component reads back as. The shared
     /// Control plane requires the tenant on every operational read, so the
@@ -118,20 +126,54 @@ impl ControlPlaneClient {
     pub fn try_new(base_url: impl Into<String>) -> Result<Self, ControlPlaneClientError> {
         let token = std::env::var(CONTROL_PLANE_BEARER_TOKEN_ENV).ok();
         let allow_insecure_loopback = std::env::var(ALLOW_INSECURE_CONTROL_PLANE_LOOPBACK_ENV).ok();
-        Self::from_values(
+        let tenant_slug = std::env::var(tickr_proto::tenant::TENANT_SLUG_ENV).ok();
+        let tenant_id = std::env::var(TENANT_ID_ENV).ok();
+        Self::from_environment_values(
             base_url,
             token.as_deref(),
             allow_insecure_loopback.as_deref(),
+            tenant_slug.as_deref(),
+            tenant_id.as_deref(),
         )
     }
 
+    #[cfg(test)]
     fn from_values(
         base_url: impl Into<String>,
         bearer_token: Option<&str>,
         allow_insecure_loopback: Option<&str>,
     ) -> Result<Self, ControlPlaneClientError> {
-        let token = bearer_token.ok_or(ControlPlaneClientError::MissingBearerToken)?;
-        Self::new(base_url, token, allow_insecure_loopback == Some("true"))
+        let tenant_slug = TenantId::slug_from_env();
+        let tenant_id = TenantId::from_slug(&tenant_slug).to_string();
+        Self::from_environment_values(
+            base_url,
+            bearer_token,
+            allow_insecure_loopback,
+            Some(&tenant_slug),
+            Some(&tenant_id),
+        )
+    }
+
+    fn from_environment_values(
+        base_url: impl Into<String>,
+        bearer_token: Option<&str>,
+        allow_insecure_loopback: Option<&str>,
+        tenant_slug: Option<&str>,
+        tenant_id: Option<&str>,
+    ) -> Result<Self, ControlPlaneClientError> {
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|_| ControlPlaneClientError::InvalidEndpoint)?;
+        Self::with_client_and_identity(
+            http,
+            base_url,
+            bearer_token,
+            allow_insecure_loopback == Some("true"),
+            DEFAULT_TIMEOUT,
+            tenant_slug,
+            tenant_id,
+        )
     }
 
     pub fn new(
@@ -173,9 +215,41 @@ impl ControlPlaneClient {
         allow_insecure_loopback: bool,
         timeout: Duration,
     ) -> Result<Self, ControlPlaneClientError> {
-        if !is_canonical_bearer_token(bearer_token.as_bytes()) {
-            return Err(ControlPlaneClientError::InvalidBearerToken);
-        }
+        let tenant_slug = TenantId::slug_from_env();
+        let tenant_id = TenantId::from_slug(&tenant_slug).to_string();
+        Self::with_client_and_identity(
+            http,
+            base_url,
+            Some(bearer_token),
+            allow_insecure_loopback,
+            timeout,
+            Some(&tenant_slug),
+            Some(&tenant_id),
+        )
+    }
+
+    fn with_client_and_identity(
+        http: reqwest::Client,
+        base_url: impl Into<String>,
+        bearer_token: Option<&str>,
+        allow_insecure_loopback: bool,
+        timeout: Duration,
+        tenant_slug: Option<&str>,
+        tenant_id: Option<&str>,
+    ) -> Result<Self, ControlPlaneClientError> {
+        let authorization = match bearer_token {
+            Some(token) => {
+                if !is_canonical_bearer_token(token.as_bytes()) {
+                    return Err(ControlPlaneClientError::InvalidBearerToken);
+                }
+                let mut authorization = format!("Bearer {token}")
+                    .parse::<HeaderValue>()
+                    .map_err(|_| ControlPlaneClientError::InvalidBearerToken)?;
+                authorization.set_sensitive(true);
+                Some(authorization)
+            }
+            None => None,
+        };
         let base_url = base_url.into();
         let endpoint =
             Url::parse(&base_url).map_err(|_| ControlPlaneClientError::InvalidEndpoint)?;
@@ -188,17 +262,16 @@ impl ControlPlaneClient {
             "http" => return Err(ControlPlaneClientError::InsecureEndpoint),
             _ => return Err(ControlPlaneClientError::InvalidEndpoint),
         }
-        let mut authorization = format!("Bearer {bearer_token}")
-            .parse::<HeaderValue>()
-            .map_err(|_| ControlPlaneClientError::InvalidBearerToken)?;
-        authorization.set_sensitive(true);
+        let (tenant_slug, tenant_id, tenant) = validated_tenant_identity(tenant_slug, tenant_id)?;
         Ok(Self {
             base_url,
             http,
             timeout,
             authorization,
+            tenant_slug,
+            tenant_id,
             authentication_rejected: Arc::new(AtomicBool::new(false)),
-            tenant: TenantId::from_env(),
+            tenant,
         })
     }
 
@@ -221,9 +294,7 @@ impl ControlPlaneClient {
             self.tenant
         );
         let response = self
-            .http
-            .get(&url)
-            .header(AUTHORIZATION, self.authorization.clone())
+            .protected_get(&url)
             .timeout(self.timeout)
             .send()
             .await
@@ -233,7 +304,7 @@ impl ControlPlaneClient {
     }
 
     /// `GET /api/workflows/instances` against the Control plane. Returns every
-    /// live cluster instance in the bearer credential's Tenant scope; the
+    /// live cluster instance in the admitted Tenant scope; the
     /// latest-run-state resolver folds these to the newest non-terminal
     /// instance per workflow id in one round-trip.
     pub async fn list_all_workflow_instances(
@@ -244,9 +315,7 @@ impl ControlPlaneClient {
             self.base_url.trim_end_matches('/')
         );
         let response = self
-            .http
-            .get(&url)
-            .header(AUTHORIZATION, self.authorization.clone())
+            .protected_get(&url)
             .timeout(self.timeout)
             .send()
             .await
@@ -256,7 +325,7 @@ impl ControlPlaneClient {
     }
 
     /// `GET /api/workflows/{workflow_id}/instances` against the Control plane.
-    /// Returns that workflow's live instances in the credential's Tenant scope.
+    /// Returns that workflow's live instances in the admitted Tenant scope.
     pub async fn list_workflow_instances(
         &self,
         workflow_id: Uuid,
@@ -267,9 +336,7 @@ impl ControlPlaneClient {
             workflow_id
         );
         let response = self
-            .http
-            .get(&url)
-            .header(AUTHORIZATION, self.authorization.clone())
+            .protected_get(&url)
             .timeout(self.timeout)
             .send()
             .await
@@ -291,9 +358,7 @@ impl ControlPlaneClient {
             workflow_instance_id
         );
         let response = self
-            .http
-            .get(&url)
-            .header(AUTHORIZATION, self.authorization.clone())
+            .protected_get(&url)
             .timeout(self.timeout)
             .send()
             .await
@@ -327,9 +392,7 @@ impl ControlPlaneClient {
             url.push_str(&params.join("&"));
         }
         let response = self
-            .http
-            .get(&url)
-            .header(AUTHORIZATION, self.authorization.clone())
+            .protected_get(&url)
             .timeout(self.timeout)
             .send()
             .await
@@ -349,15 +412,25 @@ impl ControlPlaneClient {
             self.base_url.trim_end_matches('/')
         );
         let response = self
-            .http
-            .get(&url)
-            .header(AUTHORIZATION, self.authorization.clone())
+            .protected_get(&url)
             .timeout(self.timeout)
             .send()
             .await
             .map_err(|e| classify_reqwest_error(e, &url))?;
 
         self.decode_protected(response, &url).await
+    }
+
+    fn protected_get(&self, url: &str) -> reqwest::RequestBuilder {
+        let request = self
+            .http
+            .get(url)
+            .header(TENANT_SLUG_HEADER, self.tenant_slug.clone())
+            .header(TENANT_ID_HEADER, self.tenant_id.clone());
+        match &self.authorization {
+            Some(authorization) => request.header(AUTHORIZATION, authorization.clone()),
+            None => request,
+        }
     }
 
     async fn decode_protected<T: serde::de::DeserializeOwned>(
@@ -404,6 +477,62 @@ impl ControlPlaneClient {
     }
 }
 
+fn validated_tenant_identity(
+    tenant_slug: Option<&str>,
+    tenant_id: Option<&str>,
+) -> Result<(HeaderValue, HeaderValue, TenantId), ControlPlaneClientError> {
+    let tenant_slug = tenant_slug.ok_or(ControlPlaneClientError::MissingTenantIdentity)?;
+    let tenant_id = tenant_id.ok_or(ControlPlaneClientError::MissingTenantIdentity)?;
+    if !is_safe_tenant_slug(tenant_slug) {
+        return Err(ControlPlaneClientError::InvalidTenantIdentity);
+    }
+    let parsed_tenant_id = tenant_id
+        .parse::<TenantId>()
+        .map_err(|_| ControlPlaneClientError::InvalidTenantIdentity)?;
+    if parsed_tenant_id.to_string() != tenant_id {
+        return Err(ControlPlaneClientError::InvalidTenantIdentity);
+    }
+    if TenantId::from_slug(tenant_slug) != parsed_tenant_id {
+        return Err(ControlPlaneClientError::InconsistentTenantIdentity);
+    }
+    let mut tenant_slug = HeaderValue::from_str(tenant_slug)
+        .map_err(|_| ControlPlaneClientError::InvalidTenantIdentity)?;
+    let mut tenant_id = HeaderValue::from_str(tenant_id)
+        .map_err(|_| ControlPlaneClientError::InvalidTenantIdentity)?;
+    tenant_slug.set_sensitive(true);
+    tenant_id.set_sensitive(true);
+    Ok((tenant_slug, tenant_id, parsed_tenant_id))
+}
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    serde::Deserialize,
+    serde::Serialize,
+    utoipa::ToSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum InstallationAuthenticationMode {
+    #[default]
+    Required,
+    Disabled,
+}
+
+impl InstallationAuthenticationMode {
+    pub const DISABLED_WARNING: &'static str = "WARNING: installation authentication is disabled; authentication-disabled requests do not prove caller ownership.";
+
+    pub const fn disabled_warning(self) -> Option<&'static str> {
+        match self {
+            Self::Required => None,
+            Self::Disabled => Some(Self::DISABLED_WARNING),
+        }
+    }
+}
+
 /// The body of the Frontend's `/api/internal/health` route — the single
 /// Control-plane status the operator Health page consumes. One rollup, never
 /// per-component, because the UI reaches the Control plane only through the
@@ -411,6 +540,8 @@ impl ControlPlaneClient {
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct ControlPlaneRollup {
     pub status: String,
+    #[serde(default)]
+    pub installation_authentication: InstallationAuthenticationMode,
 }
 
 // The connect/request arm is kept distinct from the catch-all so the intent of
@@ -503,6 +634,7 @@ mod tests {
 
     const TEST_BEARER_TOKEN: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     const TEST_AUTHORIZATION: &str = "Bearer AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    const TEST_TENANT_SLUG: &str = "Legacy.Name_7";
     const TEST_CA_PEM: &str =
         include_str!("../../../conductor/src/system_tasks/testdata/control-plane-test-ca.pem");
     const TEST_SERVER_CERT_PEM: &str =
@@ -512,12 +644,10 @@ mod tests {
     );
 
     #[test]
-    fn connection_configuration_requires_canonical_secret_and_verified_transport() {
-        assert_eq!(
-            ControlPlaneClient::from_values("https://control-plane.example", None, None,)
-                .unwrap_err(),
-            ControlPlaneClientError::MissingBearerToken
-        );
+    fn connection_configuration_accepts_absent_proof_and_validates_present_secrets_and_transport() {
+        let disabled =
+            ControlPlaneClient::from_values("https://control-plane.example", None, None).unwrap();
+        assert!(disabled.authorization.is_none());
         for malformed in [
             "",
             "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
@@ -570,6 +700,81 @@ mod tests {
     }
 
     #[test]
+    fn tenant_identity_configuration_fails_closed() {
+        let slug = "Legacy.Name_7";
+        let tenant_id = TenantId::from_slug(slug).to_string();
+        let other_tenant_id = TenantId::from_slug("other-tenant").to_string();
+        for (tenant_slug, asserted_id, expected) in [
+            (None, None, ControlPlaneClientError::MissingTenantIdentity),
+            (
+                Some(slug),
+                None,
+                ControlPlaneClientError::MissingTenantIdentity,
+            ),
+            (
+                None,
+                Some(tenant_id.as_str()),
+                ControlPlaneClientError::MissingTenantIdentity,
+            ),
+            (
+                Some("tenant/child"),
+                Some(tenant_id.as_str()),
+                ControlPlaneClientError::InvalidTenantIdentity,
+            ),
+            (
+                Some("../tenant"),
+                Some(tenant_id.as_str()),
+                ControlPlaneClientError::InvalidTenantIdentity,
+            ),
+            (
+                Some("ténant"),
+                Some(tenant_id.as_str()),
+                ControlPlaneClientError::InvalidTenantIdentity,
+            ),
+            (
+                Some(slug),
+                Some("not-a-tenant-id"),
+                ControlPlaneClientError::InvalidTenantIdentity,
+            ),
+            (
+                Some(slug),
+                Some(other_tenant_id.as_str()),
+                ControlPlaneClientError::InconsistentTenantIdentity,
+            ),
+        ] {
+            assert_eq!(
+                ControlPlaneClient::with_client_and_identity(
+                    reqwest::Client::new(),
+                    "https://control-plane.example",
+                    Some(TEST_BEARER_TOKEN),
+                    false,
+                    DEFAULT_TIMEOUT,
+                    tenant_slug,
+                    asserted_id,
+                )
+                .unwrap_err(),
+                expected
+            );
+        }
+
+        let overlength = "a".repeat(64);
+        let overlength_id = TenantId::from_slug(&overlength).to_string();
+        assert_eq!(
+            ControlPlaneClient::with_client_and_identity(
+                reqwest::Client::new(),
+                "https://control-plane.example",
+                Some(TEST_BEARER_TOKEN),
+                false,
+                DEFAULT_TIMEOUT,
+                Some(&overlength),
+                Some(&overlength_id),
+            )
+            .unwrap_err(),
+            ControlPlaneClientError::InvalidTenantIdentity
+        );
+    }
+
+    #[test]
     fn diagnostics_redact_secret_and_endpoint_configuration() {
         let endpoint = "https://configuration-sentinel.invalid";
         let client = ControlPlaneClient::new(endpoint, TEST_BEARER_TOKEN, false).unwrap();
@@ -577,7 +782,10 @@ mod tests {
         assert!(!rendered.contains(TEST_BEARER_TOKEN));
         assert!(!rendered.contains(endpoint));
         assert!(rendered.contains("[REDACTED]"));
-        assert!(client.authorization.is_sensitive());
+        assert!(client
+            .authorization
+            .as_ref()
+            .is_some_and(HeaderValue::is_sensitive));
 
         let invalid_token = "credential-sentinel";
         let error = ControlPlaneClient::new(endpoint, invalid_token, false).unwrap_err();
@@ -587,6 +795,35 @@ mod tests {
         let generated_docs = crate::http::routes::openapi_yaml().unwrap();
         assert!(!generated_docs.contains(TEST_BEARER_TOKEN));
         assert!(!generated_docs.contains(endpoint));
+    }
+
+    #[test]
+    fn disabled_protected_requests_send_exact_tenant_identity_without_authorization() {
+        let tenant_id = TenantId::from_slug(TEST_TENANT_SLUG).to_string();
+        let client = ControlPlaneClient::with_client_and_identity(
+            reqwest::Client::new(),
+            "https://control-plane.example",
+            None,
+            false,
+            DEFAULT_TIMEOUT,
+            Some(TEST_TENANT_SLUG),
+            Some(&tenant_id),
+        )
+        .unwrap();
+
+        let request = client
+            .protected_get("https://control-plane.example/api/workflows/instances")
+            .build()
+            .unwrap();
+        assert!(!request.headers().contains_key(AUTHORIZATION));
+        assert_eq!(
+            request.headers().get(TENANT_SLUG_HEADER).unwrap(),
+            TEST_TENANT_SLUG
+        );
+        assert_eq!(
+            request.headers().get(TENANT_ID_HEADER).unwrap(),
+            tenant_id.as_str()
+        );
     }
 
     #[tokio::test]
@@ -611,7 +848,7 @@ mod tests {
                 get(move |headers: HeaderMap| {
                     let observed = Arc::clone(&all_observation);
                     async move {
-                        observed.store(has_authorization(&headers), Ordering::SeqCst);
+                        observed.store(has_protected_admission(&headers), Ordering::SeqCst);
                         Json(Vec::<WorkflowInstanceResponse>::new())
                     }
                 }),
@@ -621,7 +858,7 @@ mod tests {
                 get(move |Path(_id): Path<String>, headers: HeaderMap| {
                     let observed = Arc::clone(&workflow_observation);
                     async move {
-                        observed.store(has_authorization(&headers), Ordering::SeqCst);
+                        observed.store(has_protected_admission(&headers), Ordering::SeqCst);
                         Json(Vec::<WorkflowInstanceResponse>::new())
                     }
                 }),
@@ -631,7 +868,7 @@ mod tests {
                 get(move |Path(_id): Path<String>, headers: HeaderMap| {
                     let observed = Arc::clone(&instance_observation);
                     async move {
-                        observed.store(has_authorization(&headers), Ordering::SeqCst);
+                        observed.store(has_protected_admission(&headers), Ordering::SeqCst);
                         Json(InstanceSnapshot::default())
                     }
                 }),
@@ -641,7 +878,7 @@ mod tests {
                 get(move |Path(_id): Path<String>, headers: HeaderMap| {
                     let observed = Arc::clone(&tasks_observation);
                     async move {
-                        observed.store(has_authorization(&headers), Ordering::SeqCst);
+                        observed.store(has_protected_admission(&headers), Ordering::SeqCst);
                         Json(Vec::<TaskInstanceResponse>::new())
                     }
                 }),
@@ -651,7 +888,7 @@ mod tests {
                 get(move |headers: HeaderMap| {
                     let observed = Arc::clone(&clock_observation);
                     async move {
-                        observed.store(has_authorization(&headers), Ordering::SeqCst);
+                        observed.store(has_protected_admission(&headers), Ordering::SeqCst);
                         Json(Vec::<ClockInstance>::new())
                     }
                 }),
@@ -661,7 +898,7 @@ mod tests {
                 get(move |headers: HeaderMap| {
                     let observed = Arc::clone(&upcoming_observation);
                     async move {
-                        observed.store(has_authorization(&headers), Ordering::SeqCst);
+                        observed.store(has_protected_admission(&headers), Ordering::SeqCst);
                         Json(Vec::<UpcomingInstanceResponse>::new())
                     }
                 }),
@@ -677,7 +914,21 @@ mod tests {
                 }),
             );
         let base_url = spawn_http_server(app).await;
-        let client = ControlPlaneClient::new(base_url, TEST_BEARER_TOKEN, true).unwrap();
+        let tenant_id = TenantId::from_slug(TEST_TENANT_SLUG).to_string();
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let client = ControlPlaneClient::with_client_and_identity(
+            http,
+            base_url,
+            Some(TEST_BEARER_TOKEN),
+            true,
+            DEFAULT_TIMEOUT,
+            Some(TEST_TENANT_SLUG),
+            Some(&tenant_id),
+        )
+        .unwrap();
         assert!(client
             .list_all_workflow_instances()
             .await
@@ -865,10 +1116,17 @@ mod tests {
         format!("http://{address}")
     }
 
-    fn has_authorization(headers: &HeaderMap) -> bool {
+    fn has_protected_admission(headers: &HeaderMap) -> bool {
+        let tenant_id = TenantId::from_slug(TEST_TENANT_SLUG).to_string();
         headers
             .get(AUTHORIZATION)
             .is_some_and(|value| value.as_bytes() == TEST_AUTHORIZATION.as_bytes())
+            && headers
+                .get(TENANT_SLUG_HEADER)
+                .is_some_and(|value| value.as_bytes() == TEST_TENANT_SLUG.as_bytes())
+            && headers
+                .get(TENANT_ID_HEADER)
+                .is_some_and(|value| value.as_bytes() == tenant_id.as_bytes())
     }
 
     fn spawn_tls_server() -> (String, Arc<AtomicBool>) {

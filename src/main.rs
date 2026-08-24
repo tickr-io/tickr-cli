@@ -2,9 +2,9 @@ mod compaction_cmd;
 mod examples_cmd;
 mod runs_cmd;
 mod tenant_cmd;
-use tickr::setup_cmd;
+use tickr::{auth_cmd, setup_cmd};
 
-use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{env, future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use tickr::all_redis_formation::AllRedisProcessAdmission;
 use tickr::formation::{CoordinationRole, ResolvedFormationDescriptor, RoleImplementation};
+use tickr::installation_store::InstallationStore;
 use tickr::migrate_cmd::{self, MigrationFormation};
 use tickr::redis_acl_admission::{
     compose_and_reconstruct_all_redis, DistributedCoordinationBundle,
@@ -32,9 +33,12 @@ enum DistributedFormation {
 #[derive(Parser)]
 #[command(author, version, about)]
 struct Cli {
-    /// Select the complete distributed Data-plane formation.
-    #[arg(long = "formation", value_enum, default_value_t)]
-    distributed_formation: DistributedFormation,
+    /// Select complete distributed Data-plane formation.
+    #[arg(long = "formation", value_enum)]
+    distributed_formation: Option<DistributedFormation>,
+    /// Select one Installation by its exact Tenant slug for this invocation.
+    #[arg(long, global = true, value_name = "TENANT_SLUG")]
+    installation: Option<String>,
     #[command(subcommand)]
     command: Commands,
 }
@@ -58,6 +62,13 @@ enum Commands {
     Runs {
         #[command(subcommand)]
         command: runs_cmd::RunsCommand,
+    },
+    /// Authenticate an existing Account through browser loopback S256 PKCE.
+    Auth(auth_cmd::AuthArgs),
+    /// Select the Installation used by Tenant-scoped commands.
+    Installation {
+        #[command(subcommand)]
+        command: InstallationCommand,
     },
     /// Configure a private Tickr Lite installation.
     Setup(setup_cmd::SetupArgs),
@@ -88,6 +99,29 @@ fn project_liveness_deadlines(
         implementation => bail!(
             "formation admitted incompatible LivenessWatchdog implementation {implementation:?}"
         ),
+    }
+}
+
+#[derive(Subcommand)]
+enum InstallationCommand {
+    /// Atomically change the selected Installation.
+    Use {
+        /// Exact Tenant slug of an existing Installation.
+        tenant_slug: String,
+    },
+}
+
+async fn run_installation_command(command: InstallationCommand) -> Result<()> {
+    match command {
+        InstallationCommand::Use { tenant_slug } => {
+            let store = InstallationStore::from_environment()?;
+            let installation = store.select_default(&tenant_slug)?;
+            println!(
+                "Selected Installation: {}",
+                installation.installation().tenant_slug()
+            );
+            Ok(())
+        }
     }
 }
 
@@ -396,43 +430,59 @@ async fn main() -> Result<()> {
         .install_default()
         .map_err(|_| anyhow::anyhow!("Rustls crypto provider was already installed"))?;
     let cli = Cli::parse();
-    let uses_lite_profile = matches!(
+    let distributed_root = matches!(
+        &cli.command,
+        Commands::Conductor | Commands::Api | Commands::Executor
+    );
+    if !distributed_root && cli.distributed_formation.is_some() {
+        bail!("--formation applies only to distributed API, Conductor, and Executor roots");
+    }
+    let auth_requires_installation =
+        matches!(&cli.command, Commands::Auth(args) if args.requires_installation());
+    let uses_installation = matches!(
         &cli.command,
         Commands::Examples(_)
             | Commands::Migrate {
                 formation: MigrationFormation::TickrLite
             }
     );
-    let profile = if uses_lite_profile {
-        setup_cmd::load_and_apply_profile()?
+    let resolved_installation = if uses_installation {
+        Some(setup_cmd::load_installation(cli.installation.as_deref())?)
     } else {
+        if cli.installation.is_some() && !auth_requires_installation {
+            bail!("--installation applies only to Tenant-scoped Tickr Lite commands");
+        }
         None
     };
+    if let Some(installation) = resolved_installation.as_ref() {
+        let constrained =
+            installation.constrain_formation(&tickr::formation::FormationSelection::lite_local())?;
+        tickr::formation::resolve_formation(&constrained)
+            .context("applying the selected Installation Formation profile")?;
+        setup_cmd::apply_installation(installation)?;
+    }
     if matches!(&cli.command, Commands::Examples(_)) {
-        setup_cmd::change_to_release_home(profile.as_ref())?;
+        setup_cmd::change_to_release_home()?;
     }
-    if !matches!(
-        &cli.command,
-        Commands::Conductor | Commands::Api | Commands::Executor
-    ) && cli.distributed_formation != DistributedFormation::AllNats
-    {
-        bail!("--formation applies only to distributed API, Conductor, and Executor roots");
-    }
-    let selection = match cli.distributed_formation {
+    let distributed_formation = cli.distributed_formation.unwrap_or_default();
+    let selection = match distributed_formation {
         DistributedFormation::AllNats => tickr::formation::FormationSelection::all_nats(),
         DistributedFormation::AllRedis => tickr::formation::FormationSelection::all_redis(),
     };
-    let distributed_root = matches!(
-        &cli.command,
-        Commands::Conductor | Commands::Api | Commands::Executor
-    );
     let resolved_formation = if distributed_root {
         let formation = tickr::formation::resolve_formation(&selection)?;
+        env::set_var(
+            tickr_proto::installation::FORMATION_PROFILE_ENV,
+            match distributed_formation {
+                DistributedFormation::AllNats => "all-nats",
+                DistributedFormation::AllRedis => "all-redis",
+            },
+        );
         if matches!(&cli.command, Commands::Conductor | Commands::Api) {
             tickr_proto::config::data_plane_sql()
                 .context("validating data-plane SQL configuration before substrate admission")?;
         }
-        if cli.distributed_formation == DistributedFormation::AllNats {
+        if distributed_formation == DistributedFormation::AllNats {
             tickr_conductor::all_nats_formation::connect_and_admit(
                 &tickr_proto::config::nats_url(),
             )
@@ -448,17 +498,18 @@ async fn main() -> Result<()> {
         .transpose()?;
 
     let shutdown = CancellationToken::new();
+    let installation_override = cli.installation.clone();
     let future: Pin<Box<dyn Future<Output = Result<()>>>> = match cli.command {
-        Commands::Conductor if cli.distributed_formation == DistributedFormation::AllRedis => {
+        Commands::Conductor if distributed_formation == DistributedFormation::AllRedis => {
             Box::pin(run_all_redis_conductor(
                 shutdown.clone(),
                 liveness_deadlines.expect("distributed Conductor resolved liveness role"),
             ))
         }
-        Commands::Api if cli.distributed_formation == DistributedFormation::AllRedis => {
+        Commands::Api if distributed_formation == DistributedFormation::AllRedis => {
             Box::pin(run_all_redis_api(shutdown.clone()))
         }
-        Commands::Executor if cli.distributed_formation == DistributedFormation::AllRedis => {
+        Commands::Executor if distributed_formation == DistributedFormation::AllRedis => {
             Box::pin(run_all_redis_executor(shutdown.clone()))
         }
         Commands::Conductor => Box::pin(run_conductor(
@@ -470,6 +521,8 @@ async fn main() -> Result<()> {
         Commands::Tenant { command } => Box::pin(tenant_cmd::run(command)),
         Commands::Compaction { command } => Box::pin(compaction_cmd::run(command)),
         Commands::Runs { command } => Box::pin(runs_cmd::run(command)),
+        Commands::Auth(args) => Box::pin(auth_cmd::run(args, installation_override)),
+        Commands::Installation { command } => Box::pin(run_installation_command(command)),
         Commands::Setup(args) => Box::pin(setup_cmd::run(args)),
         Commands::Examples(args) => Box::pin(examples_cmd::run(args, shutdown.clone())),
         Commands::Mcp(args) => Box::pin(tickr::tickr_mcp::run(args, shutdown.clone())),
@@ -513,7 +566,10 @@ mod tests {
         for component in ["api", "conductor", "executor"] {
             let cli = Cli::try_parse_from(["tickr-cli", "--formation", "all-redis", component])
                 .expect("all-Redis is a valid distributed formation");
-            assert_eq!(cli.distributed_formation, DistributedFormation::AllRedis);
+            assert_eq!(
+                cli.distributed_formation,
+                Some(DistributedFormation::AllRedis)
+            );
             assert!(matches!(
                 cli.command,
                 Commands::Api | Commands::Conductor | Commands::Executor
@@ -522,9 +578,13 @@ mod tests {
     }
 
     #[test]
-    fn omitted_distributed_selection_remains_all_nats() {
+    fn omitted_distributed_selection_retains_all_nats_runtime_default() {
         let cli = Cli::try_parse_from(["tickr-cli", "api"]).expect("default API command");
-        assert_eq!(cli.distributed_formation, DistributedFormation::AllNats);
+        assert_eq!(cli.distributed_formation, None);
+        assert_eq!(
+            cli.distributed_formation.unwrap_or_default(),
+            DistributedFormation::AllNats
+        );
     }
 
     #[test]

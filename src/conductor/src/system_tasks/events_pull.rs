@@ -603,14 +603,14 @@ mod tests {
     }
 
     #[test]
-    fn connection_configuration_requires_a_secret_only_when_an_endpoint_exists() {
+    fn connection_configuration_accepts_disabled_proof_and_validates_present_secrets() {
         assert!(EventsPullClient::from_values(None, None, None)
             .unwrap()
             .is_none());
-        assert_eq!(
-            EventsPullClient::from_values(Some("https://control-plane.example"), None, None)
-                .unwrap_err(),
-            EventsPullConfigError::MissingBearerToken
+        assert!(
+            EventsPullClient::from_values(Some("https://control-plane.example"), None, None,)
+                .unwrap()
+                .is_some()
         );
 
         for malformed in [

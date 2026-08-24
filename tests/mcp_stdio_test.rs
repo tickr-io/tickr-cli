@@ -32,6 +32,12 @@ use testcontainers_modules::{
     postgres::Postgres,
     testcontainers::{core::ExecCommand, runners::AsyncRunner, ContainerAsync, ImageExt},
 };
+use tickr_proto::installation::installation_bootstrap::Variant as InstallationVariant;
+use tickr_proto::installation::{
+    AuthenticatedBootstrap, AuthenticationMode, ControlPlaneEndpoints, FormationProfile,
+    InstallationBootstrap, InstallationCredential, TenantTier, TickrLiteCompatibility,
+    INSTALLATION_BOOTSTRAP_SCHEMA_VERSION,
+};
 use tickr_proto::{signal as sp, task as tc, workflow as wf, ConductorRelayMessage, EntityType};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -3627,6 +3633,36 @@ const TRACER_TIMEOUT: Duration = Duration::from_secs(240);
 const TRACER_CONTROL_PLANE_TOKEN: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const TRACER_LOG_SEQUENCE: &str = "mcp-tracer:first\nmcp-tracer:second\n";
 
+fn tracer_installation_bootstrap(
+    tenant_slug: &str,
+    control_endpoint: &str,
+) -> InstallationBootstrap {
+    InstallationBootstrap {
+        schema_version: INSTALLATION_BOOTSTRAP_SCHEMA_VERSION,
+        tenant_id: tickr_proto::TenantId::from_slug(tenant_slug).to_string(),
+        tenant_slug: tenant_slug.to_owned(),
+        tenant_tier: TenantTier::Solo as i32,
+        control_plane: Some(ControlPlaneEndpoints {
+            http: control_endpoint.to_owned(),
+            relay: control_endpoint.to_owned(),
+        }),
+        formation_profile: FormationProfile::LiteLocal as i32,
+        compatibility: Some(TickrLiteCompatibility {
+            version_requirement: ">=0.1.5,<0.2.0".to_owned(),
+        }),
+        authentication: AuthenticationMode::Required as i32,
+        bootstrap_expires_at: Some("2099-01-01T00:00:00Z".to_owned()),
+        variant: Some(InstallationVariant::Authenticated(AuthenticatedBootstrap {
+            credential: Some(InstallationCredential {
+                credential_id: "mcp-tracer-credential".to_owned(),
+                credential: TRACER_CONTROL_PLANE_TOKEN.to_owned(),
+                created_at: "2026-08-01T00:00:00Z".to_owned(),
+                expires_at: "2099-01-01T00:00:00Z".to_owned(),
+            }),
+        })),
+    }
+}
+
 #[derive(Clone)]
 struct TracerTaskProjection {
     definition: wf::TaskDefinition,
@@ -3694,6 +3730,7 @@ fn tracer_dispatch(run: &TracerRunProjection, task_name: &str) -> ConductorRelay
         }
         .encode_to_vec(),
         tenant_id: None,
+        tenant_slug: None,
     }
 }
 
@@ -3788,6 +3825,7 @@ fn handle_tracer_relay_message(state: &TracerControlState, encoded: &[u8]) -> Ve
                         entity_type: EntityType::CancelTask as i32,
                         payload: cancellation.encode_to_vec(),
                         tenant_id: None,
+                        tenant_slug: None,
                     })])
                 }
                 _ => VecDeque::new(),
@@ -4007,7 +4045,10 @@ struct TracerFormation {
 
 impl TracerFormation {
     async fn spawn() -> Self {
-        let directory = tempfile::tempdir().expect("create MCP tracer directory");
+        let directory = tempfile::Builder::new()
+            .prefix("mcp")
+            .tempdir_in("/tmp")
+            .expect("create MCP tracer directory");
         let data_root = directory.path().join("data");
         std::fs::create_dir(&data_root).expect("create Tickr Lite data directory");
         std::fs::set_permissions(&data_root, std::fs::Permissions::from_mode(0o700))
@@ -4044,6 +4085,10 @@ impl TracerFormation {
                 post(accept_tracer_relay),
             )
             .route(
+                "/api/internal/events",
+                get(|| async { Json(Vec::<Value>::new()) }),
+            )
+            .route(
                 "/api/workflows/instances",
                 get(tracer_control_plane_instances),
             )
@@ -4073,9 +4118,44 @@ impl TracerFormation {
         drop(port_probe);
         let endpoint = format!("http://{api_address}");
 
+        let home = directory.path().join("home");
+        let config_home = directory.path().join("config");
+        let installation_data_home = directory.path().join("installation-data");
+        for path in [&home, &config_home, &installation_data_home] {
+            std::fs::create_dir(path).expect("create MCP tracer Installation directory");
+        }
+        let bootstrap_path = directory.path().join("installation-bootstrap.json");
+        std::fs::write(
+            &bootstrap_path,
+            serde_json::to_vec(&tracer_installation_bootstrap(
+                "mcp-live-tracer",
+                &control_endpoint,
+            ))
+            .expect("encode MCP tracer Installation bootstrap"),
+        )
+        .expect("write MCP tracer Installation bootstrap");
+        let setup = Command::new(env!("CARGO_BIN_EXE_tickr-cli"))
+            .args(["setup", "--from"])
+            .arg(&bootstrap_path)
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &config_home)
+            .env("XDG_DATA_HOME", &installation_data_home)
+            .output()
+            .await
+            .expect("setup MCP tracer Installation");
+        assert!(
+            setup.status.success(),
+            "MCP tracer Installation setup failed: {}",
+            String::from_utf8_lossy(&setup.stderr)
+        );
+
         let migration = Command::new(env!("CARGO_BIN_EXE_tickr-cli"))
             .args(["migrate", "--formation", "tickr-lite"])
             .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &config_home)
+            .env("XDG_DATA_HOME", &installation_data_home)
             .env("TICKR_SQL_BACKEND", "sqlite")
             .env("TICKR_SQL_TOPOLOGY", "single-node")
             .env("TICKR_CONDUCTOR_SQLITE_URL", &sqlite_url)
@@ -4091,6 +4171,9 @@ impl TracerFormation {
         let mut command = Command::new(env!("CARGO_BIN_EXE_tickr-lite"));
         command
             .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &config_home)
+            .env("XDG_DATA_HOME", &installation_data_home)
             .env_remove("TICKR_HOME")
             .env_remove("TICKR_CONDUCTOR_POSTGRES_URL")
             .env_remove("TICKR_NATS_URL")
@@ -4112,7 +4195,7 @@ impl TracerFormation {
             .env("TICKR_LOG_FLUSH_DEADLINE_MS", "5000")
             .stdin(Stdio::null())
             .kill_on_drop(true);
-        let child = command
+        let mut child = command
             .spawn()
             .expect("launch independent Tickr Lite formation");
 
@@ -4120,8 +4203,11 @@ impl TracerFormation {
             .timeout(Duration::from_secs(2))
             .build()
             .expect("build tracer readiness client");
-        timeout(TRACER_TIMEOUT, async {
+        let readiness = timeout(Duration::from_secs(45), async {
             loop {
+                if let Some(status) = child.try_wait().expect("inspect Tickr Lite tracer") {
+                    panic!("Tickr Lite exited before readiness: {status}");
+                }
                 let ready = client
                     .get(format!("{endpoint}/health"))
                     .send()
@@ -4134,8 +4220,21 @@ impl TracerFormation {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })
-        .await
-        .expect("Tickr Lite formation did not become ready");
+        .await;
+        if readiness.is_err() {
+            let health = match client.get(format!("{endpoint}/health")).send().await {
+                Ok(response) => {
+                    let status = response.status();
+                    let body = response.text().await.unwrap_or_default();
+                    format!("{status}: {body}")
+                }
+                Err(error) => error.to_string(),
+            };
+            panic!(
+                "Tickr Lite formation did not become ready: health={health}; relay_connected={}",
+                relay_connected.load(Ordering::Acquire)
+            );
+        }
 
         Self {
             child,
@@ -4344,6 +4443,10 @@ impl AllNatsTracerFormation {
                 post(accept_tracer_relay),
             )
             .route(
+                "/api/internal/events",
+                get(|| async { Json(Vec::<Value>::new()) }),
+            )
+            .route(
                 "/api/workflows/instances",
                 get(tracer_control_plane_instances),
             )
@@ -4465,6 +4568,10 @@ fn configure_all_nats_tracer_process(
         .env("TICKR_CONDUCTOR_POSTGRES_URL", postgres_url)
         .env("TICKR_NATS_URL", nats_url)
         .env("TICKR_TENANT_SLUG", "mcp-all-nats-tracer")
+        .env(
+            "TICKR_TENANT_ID",
+            tickr_proto::TenantId::from_slug("mcp-all-nats-tracer").to_string(),
+        )
         .env(
             "TICKR_DSL_PATHS",
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("dsl"),

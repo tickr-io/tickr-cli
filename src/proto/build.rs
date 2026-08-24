@@ -5,6 +5,7 @@ fn compile() -> Result<(), Box<dyn std::error::Error>> {
         "../../proto/tickr-api.proto",
         "../../proto/workflow-definition.proto",
         "../../proto/instance-snapshot.proto",
+        "../../proto/installation-bootstrap.proto",
     ];
 
     tonic_build::configure()
@@ -89,6 +90,18 @@ fn compile() -> Result<(), Box<dyn std::error::Error>> {
             "tickr.instance.ArchivedInstance.lifetime_evidence_availability",
             "#[serde(default)]",
         )
+        .field_attribute(
+            "tickr.installation.InstallationBootstrap.tenant_tier",
+            "#[serde(with = \"crate::installation::serde_tenant_tier\")]",
+        )
+        .field_attribute(
+            "tickr.installation.InstallationBootstrap.formation_profile",
+            "#[serde(with = \"crate::installation::serde_formation_profile\")]",
+        )
+        .field_attribute(
+            "tickr.installation.InstallationBootstrap.authentication",
+            "#[serde(with = \"crate::installation::serde_authentication_mode\")]",
+        )
         .compile_protos(&proto_files, &["../../proto"])?;
 
     // The patch (`tickr.patch`) and runnable-projection (`tickr.runnable`)
@@ -147,6 +160,7 @@ fn compile() -> Result<(), Box<dyn std::error::Error>> {
         .compile_protos(&["../../proto/signal.proto"], &["../../proto"])?;
 
     println!("cargo:rerun-if-changed=../../proto/conductor-relay.proto");
+    println!("cargo:rerun-if-changed=../../proto/installation-bootstrap.proto");
     println!("cargo:rerun-if-changed=../../proto/tickr-api.proto");
     println!("cargo:rerun-if-changed=../../proto/workflow-definition.proto");
     println!("cargo:rerun-if-changed=../../proto/instance-snapshot.proto");

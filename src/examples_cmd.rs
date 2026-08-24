@@ -382,7 +382,8 @@ async fn run_session(examples: Vec<String>, shutdown: CancellationToken) -> Resu
         .context("building the local Tickr API client")?;
     let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
 
-    let mut owned_lite = start_lite_if_absent(&client, &api_url, &release_home).await?;
+    let mut owned_lite =
+        start_lite_if_absent(&client, &api_url, &release_home, &expected_tenant_slug).await?;
     let readiness = wait_for_readiness(&client, &api_url, &expected_tenant_slug);
     let readiness_result = if let Some(child) = owned_lite.as_mut() {
         tokio::select! {
@@ -452,6 +453,7 @@ async fn start_lite_if_absent(
     client: &Client,
     api_url: &str,
     release_home: &Path,
+    tenant_slug: &str,
 ) -> Result<Option<Child>> {
     match health(client, api_url).await {
         Ok(_) => Ok(None),
@@ -468,6 +470,8 @@ async fn start_lite_if_absent(
             }
             let child = Command::new(&executable)
                 .current_dir(release_home)
+                .arg("--installation")
+                .arg(tenant_slug)
                 .stdin(Stdio::null())
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit())

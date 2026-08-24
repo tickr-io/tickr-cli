@@ -1414,6 +1414,8 @@ export interface components {
             event_pull?: null | components["schemas"]["EventPullHealth"];
             executors: components["schemas"]["ExecutorHealth"];
             formation?: null | components["schemas"]["FormationHealth"];
+            installation_authentication?: null | components["schemas"]["InstallationAuthenticationMode"];
+            installation_authentication_warning?: string | null;
             local_coordination?: null | components["schemas"]["ComponentHealth"];
             nats_kv: components["schemas"]["ComponentHealth"];
             readiness?: null | components["schemas"]["ReadinessHealth"];
@@ -1456,6 +1458,8 @@ export interface components {
             signal_name?: string | null;
             task?: string | null;
         };
+        /** @enum {string} */
+        InstallationAuthenticationMode: "required" | "disabled";
         InstanceContext: {
             gates: components["schemas"]["CtxGateScopeView"][];
             run: components["schemas"]["CtxScopeView"];

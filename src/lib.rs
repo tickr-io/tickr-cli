@@ -1,8 +1,10 @@
 pub mod all_redis_formation;
+pub mod auth_cmd;
 pub mod data_directory;
 mod embedded_console;
 pub mod formation;
 pub mod formation_manifest;
+pub mod installation_store;
 pub mod lite_supervisor;
 pub mod local_command_writer;
 pub mod local_compaction;
