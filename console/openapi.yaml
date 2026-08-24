@@ -3684,6 +3684,16 @@ paths:
     get:
       description: Public API contract.
       operationId: list_workflows_handler
+      parameters:
+      - in: query
+        name: limit
+        required: false
+        schema:
+          maximum: 200
+          minimum: 1
+          type:
+          - integer
+          - 'null'
       responses:
         '200':
           content:
@@ -3692,6 +3702,13 @@ paths:
                 items:
                   $ref: '#/components/schemas/Workflow'
                 type: array
+          description: Public API contract.
+          headers:
+            X-Tickr-Result-Truncated:
+              description: Public API contract.
+              schema:
+                type: boolean
+        '400':
           description: Public API contract.
         '500':
           description: Public API contract.
@@ -3969,6 +3986,15 @@ paths:
       description: Public API contract.
       operationId: list_task_instances_handler
       parameters:
+      - in: query
+        name: limit
+        required: false
+        schema:
+          maximum: 200
+          minimum: 1
+          type:
+          - integer
+          - 'null'
       - in: path
         name: id
         required: true
@@ -3983,6 +4009,15 @@ paths:
                   $ref: '#/components/schemas/TaskInstance'
                 type: array
           description: Public API contract.
+          headers:
+            X-Live-Data-Available:
+              description: Public API contract.
+              schema:
+                type: boolean
+            X-Tickr-Result-Truncated:
+              description: Public API contract.
+              schema:
+                type: boolean
         '400':
           description: Public API contract.
         '500':
@@ -4208,6 +4243,15 @@ paths:
           type:
           - string
           - 'null'
+      - in: query
+        name: limit
+        required: false
+        schema:
+          maximum: 200
+          minimum: 1
+          type:
+          - integer
+          - 'null'
       - in: path
         name: id
         required: true
@@ -4222,6 +4266,15 @@ paths:
                   $ref: '#/components/schemas/WorkflowInstance'
                 type: array
           description: Public API contract.
+          headers:
+            X-Live-Data-Available:
+              description: Public API contract.
+              schema:
+                type: boolean
+            X-Tickr-Result-Truncated:
+              description: Public API contract.
+              schema:
+                type: boolean
         '400':
           description: Public API contract.
         '500':

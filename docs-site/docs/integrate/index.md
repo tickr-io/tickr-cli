@@ -1,6 +1,6 @@
 ---
 title: Integrate with Tickr
-description: Drive the Data plane through HTTP, Task context, OpenAPI, and protobuf contracts.
+description: Drive the Data plane through HTTP, MCP, Task context, OpenAPI, and protobuf contracts.
 sidebar_position: 5
 ---
 
@@ -14,6 +14,7 @@ The Data-plane API is the public operational boundary used by Console and extern
 | --- | --- |
 | Register, trigger, inspect, or operate workflows | HTTP API |
 | Read and publish values inside a Task | `tickr-ctx` |
+| Use a local agent through curated Workflow tools | MCP |
 | Generate an HTTP client | OpenAPI |
 | Implement a compatible cross-process integration | Public protobuf contracts |
 
@@ -21,6 +22,7 @@ Start with the lifecycle guide before generating a client. A generated method si
 
 - [HTTP lifecycle and conventions](./http-lifecycle.md)
 - [`tickr-ctx`](./tickr-ctx.md)
+- [Local MCP clients](./mcp.md)
 - [Rendered HTTP API reference](/docs/api/tickr-api)
 - [OpenAPI source](https://github.com/tickr-io/tickr-cli/blob/main/console/openapi.yaml)
 - [Public protobuf source](https://github.com/tickr-io/tickr-cli/tree/main/proto)

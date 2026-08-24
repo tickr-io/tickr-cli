@@ -33,6 +33,9 @@ pub type EventPullDiagnostics = Arc<dyn Fn() -> super::health::EventPullHealth +
 /// consumers reading the array shape stay drop-in compatible.
 const LIVE_DATA_AVAILABLE_HEADER: axum::http::HeaderName =
     axum::http::HeaderName::from_static("x-live-data-available");
+const RESULT_TRUNCATED_HEADER: axum::http::HeaderName =
+    axum::http::HeaderName::from_static("x-tickr-result-truncated");
+const MAX_BOUNDED_TOP_LIMIT: usize = 200;
 
 fn typed_code(prefix: &str, id: Uuid) -> String {
     format!("{prefix}-{}", tickr_proto::operator_code(&id))
@@ -411,11 +414,52 @@ async fn tenant_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse
     }
 }
 
+/// Optional bounded top projection for the Workflow collection.
+#[derive(Deserialize, ToSchema, IntoParams)]
+struct WorkflowListQuery {
+    #[param(minimum = 1, maximum = 200)]
+    limit: Option<usize>,
+}
+
 /// Handler for `GET /api/workflows`. Reads the conductor's canonical
 /// `workflows` table and projects each registered workflow into the
 /// UI-facing `WorkflowResponse`. Empty list on first start; no 404.
-#[utoipa::path(summary = "API operation", description = "Public HTTP operation.", get, path = "/api/workflows", responses((status = 200, body = Vec<super::dto::WorkflowResponse>), (status = 500)))]
-async fn list_workflows_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+#[utoipa::path(
+    summary = "API operation",
+    description = "Public HTTP operation.",
+    get,
+    path = "/api/workflows",
+    params(WorkflowListQuery),
+    responses(
+        (
+            status = 200,
+            body = Vec<super::dto::WorkflowResponse>,
+            headers(
+                (
+                    "X-Tickr-Result-Truncated" = bool,
+                    description = "Whether more Workflows were observed than returned."
+                )
+            )
+        ),
+        (status = 400),
+        (status = 500)
+    )
+)]
+async fn list_workflows_handler(
+    Query(query): Query<WorkflowListQuery>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let limit = match query.limit {
+        Some(limit @ 1..=MAX_BOUNDED_TOP_LIMIT) => Some(limit),
+        Some(_) => {
+            return public_http_error(
+                StatusCode::BAD_REQUEST,
+                format!("limit must be between 1 and {MAX_BOUNDED_TOP_LIMIT}"),
+            );
+        }
+        None => None,
+    };
+
     match state.repositories.list_definitions().await {
         Ok(workflows) => {
             // Resolve each Workflow's live/archive latest state and terminal
@@ -439,7 +483,7 @@ async fn list_workflows_handler(State(state): State<Arc<AppState>>) -> impl Into
                     Default::default()
                 });
 
-            let response: Vec<super::dto::WorkflowResponse> = workflows
+            let mut workflows: Vec<super::dto::WorkflowResponse> = workflows
                 .into_iter()
                 .map(|row| {
                     let w = &row.workflow;
@@ -465,7 +509,30 @@ async fn list_workflows_handler(State(state): State<Arc<AppState>>) -> impl Into
                     }
                 })
                 .collect();
-            (StatusCode::OK, Json(response)).into_response()
+
+            // A bounded top projection is repeatable only when the complete
+            // current projection is ordered before truncation.
+            workflows.sort_by(|left, right| {
+                left.namespace
+                    .cmp(&right.namespace)
+                    .then_with(|| left.slug.cmp(&right.slug))
+                    .then_with(|| left.id.cmp(&right.id))
+            });
+            let truncated = match limit {
+                Some(limit) => {
+                    let truncated = workflows.len() > limit;
+                    workflows.truncate(limit);
+                    truncated
+                }
+                None => false,
+            };
+
+            let mut response = (StatusCode::OK, Json(workflows)).into_response();
+            response.headers_mut().insert(
+                RESULT_TRUNCATED_HEADER,
+                axum::http::HeaderValue::from_static(if truncated { "true" } else { "false" }),
+            );
+            response
         }
         Err(e) => {
             eprintln!("list_workflows_handler: failed to read workflows: {}", e);
@@ -666,12 +733,15 @@ struct CalendarQuery {
     tz: Option<String>,
 }
 
-/// Optional filters on the instance-list endpoint. `date` (with `tz`) scopes to
-/// runs scheduled on a single local day — the Run calendar's click-through.
+/// Optional filters on the Workflow-instance collection. `date` (with `tz`)
+/// scopes to instances scheduled on a single local day; `limit` bounds the
+/// ordered projection after the archive/live merge and local-date filtering.
 #[derive(Deserialize, ToSchema, IntoParams)]
 struct InstancesQuery {
     date: Option<String>,
     tz: Option<String>,
+    #[param(minimum = 1, maximum = 200)]
+    limit: Option<usize>,
 }
 
 /// Per-day accumulator while merging the two sources.
@@ -1133,7 +1203,31 @@ fn order_upcoming(
 /// Handler for `GET /api/workflows/{id}/instances`. Merges terminal archive
 /// rows with live coordinator rows. A local-date click-through narrows terminal
 /// candidates by UTC envelope and applies the same Rust bucketer to both halves.
-#[utoipa::path(summary = "API operation", description = "Public HTTP operation.", get, path = "/api/workflows/{id}/instances", params(InstancesQuery), responses((status = 200, body = Vec<super::dto::WorkflowInstanceResponse>), (status = 400), (status = 500)))]
+#[utoipa::path(
+    summary = "API operation",
+    description = "Public HTTP operation.",
+    get,
+    path = "/api/workflows/{id}/instances",
+    params(InstancesQuery),
+    responses(
+        (
+            status = 200,
+            body = Vec<super::dto::WorkflowInstanceResponse>,
+            headers(
+                (
+                    "X-Live-Data-Available" = bool,
+                    description = "Whether the live half of the archive/live merge was available."
+                ),
+                (
+                    "X-Tickr-Result-Truncated" = bool,
+                    description = "Whether more Workflow instances were observed than returned."
+                )
+            )
+        ),
+        (status = 400),
+        (status = 500)
+    )
+)]
 async fn list_workflow_instances_handler(
     Path(workflow_id): Path<String>,
     Query(q): Query<InstancesQuery>,
@@ -1148,6 +1242,17 @@ async fn list_workflow_instances_handler(
             )
                 .into_response();
         }
+    };
+
+    let limit = match q.limit {
+        Some(limit @ 1..=MAX_BOUNDED_TOP_LIMIT) => Some(limit),
+        Some(_) => {
+            return public_http_error(
+                StatusCode::BAD_REQUEST,
+                format!("limit must be between 1 and {MAX_BOUNDED_TOP_LIMIT}"),
+            );
+        }
+        None => None,
     };
 
     // Validate the timezone and local date before either live or archive reads.
@@ -1243,17 +1348,10 @@ async fn list_workflow_instances_handler(
         }
     };
 
+    let mut live_rows = live_rows;
     if let Some((date, _)) = date_filter {
         archive_rows.retain(|instance| instance_occurs_on_date(instance, date, timezone));
-        let mut filtered_live = live_rows;
-        filtered_live.retain(|instance| instance_occurs_on_date(instance, date, timezone));
-        let mut merged = super::live_archive_merge::merge_instances(filtered_live, archive_rows);
-        merged.sort_by(|a, b| {
-            b.scheduled_at
-                .cmp(&a.scheduled_at)
-                .then_with(|| b.id.cmp(&a.id))
-        });
-        return instance_list_response(merged, live_data_available);
+        live_rows.retain(|instance| instance_occurs_on_date(instance, date, timezone));
     }
 
     let mut merged = super::live_archive_merge::merge_instances(live_rows, archive_rows);
@@ -1262,7 +1360,15 @@ async fn list_workflow_instances_handler(
             .cmp(&a.scheduled_at)
             .then_with(|| b.id.cmp(&a.id))
     });
-    instance_list_response(merged, live_data_available)
+    let truncated = match limit {
+        Some(limit) => {
+            let truncated = merged.len() > limit;
+            merged.truncate(limit);
+            truncated
+        }
+        None => false,
+    };
+    instance_list_response(merged, live_data_available, truncated)
 }
 
 fn instance_occurs_on_date(
@@ -1284,11 +1390,16 @@ fn instance_occurs_on_date(
 fn instance_list_response(
     instances: Vec<super::dto::WorkflowInstanceResponse>,
     live_data_available: bool,
+    truncated: bool,
 ) -> Response {
     let mut response = (StatusCode::OK, Json(instances)).into_response();
     response.headers_mut().insert(
         LIVE_DATA_AVAILABLE_HEADER,
         axum::http::HeaderValue::from_static(if live_data_available { "true" } else { "false" }),
+    );
+    response.headers_mut().insert(
+        RESULT_TRUNCATED_HEADER,
+        axum::http::HeaderValue::from_static(if truncated { "true" } else { "false" }),
     );
     response
 }
@@ -1314,12 +1425,44 @@ fn project_archived_task(
     })
 }
 
+/// Optional bounded top projection for the Task-instance collection.
+#[derive(Deserialize, ToSchema, IntoParams)]
+struct TaskInstancesQuery {
+    #[param(minimum = 1, maximum = 200)]
+    limit: Option<usize>,
+}
+
 /// Handler for `GET /api/workflows/instances/{id}/tasks`. Merges the selected
-/// terminal archive with the live coordinator response, preserving the
-/// `live_data_available` response header.
-#[utoipa::path(summary = "API operation", description = "Public HTTP operation.", get, path = "/api/workflows/instances/{id}/tasks", responses((status = 200, body = Vec<super::dto::TaskInstanceResponse>), (status = 400), (status = 500)))]
+/// terminal archive with the live coordinator response, preserving live-data
+/// availability independently from observed truncation.
+#[utoipa::path(
+    summary = "API operation",
+    description = "Public HTTP operation.",
+    get,
+    path = "/api/workflows/instances/{id}/tasks",
+    params(TaskInstancesQuery),
+    responses(
+        (
+            status = 200,
+            body = Vec<super::dto::TaskInstanceResponse>,
+            headers(
+                (
+                    "X-Live-Data-Available" = bool,
+                    description = "Whether the live half of the archive/live merge was available."
+                ),
+                (
+                    "X-Tickr-Result-Truncated" = bool,
+                    description = "Whether more Task instances were observed than returned."
+                )
+            )
+        ),
+        (status = 400),
+        (status = 500)
+    )
+)]
 async fn list_task_instances_handler(
     Path(workflow_instance_id): Path<String>,
+    Query(query): Query<TaskInstancesQuery>,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
     let wi = match uuid::Uuid::parse_str(&workflow_instance_id) {
@@ -1331,6 +1474,17 @@ async fn list_task_instances_handler(
             )
                 .into_response();
         }
+    };
+
+    let limit = match query.limit {
+        Some(limit @ 1..=MAX_BOUNDED_TOP_LIMIT) => Some(limit),
+        Some(_) => {
+            return public_http_error(
+                StatusCode::BAD_REQUEST,
+                format!("limit must be between 1 and {MAX_BOUNDED_TOP_LIMIT}"),
+            );
+        }
+        None => None,
     };
 
     let (archive_res, control_plane_res) = tokio::join!(
@@ -1371,12 +1525,32 @@ async fn list_task_instances_handler(
         }
     };
 
-    let merged = super::live_archive_merge::merge_tasks(live_rows, archive_rows);
+    let mut merged = super::live_archive_merge::merge_tasks(live_rows, archive_rows);
+    // A bounded top projection is repeatable only when the complete
+    // archive/live merge is ordered before truncation.
+    merged.sort_by(|left, right| {
+        left.task_id
+            .cmp(&right.task_id)
+            .then_with(|| left.attempt.cmp(&right.attempt))
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    let truncated = match limit {
+        Some(limit) => {
+            let truncated = merged.len() > limit;
+            merged.truncate(limit);
+            truncated
+        }
+        None => false,
+    };
 
     let mut response = (StatusCode::OK, Json(merged)).into_response();
     response.headers_mut().insert(
         LIVE_DATA_AVAILABLE_HEADER,
         axum::http::HeaderValue::from_static(if live_data_available { "true" } else { "false" }),
+    );
+    response.headers_mut().insert(
+        RESULT_TRUNCATED_HEADER,
+        axum::http::HeaderValue::from_static(if truncated { "true" } else { "false" }),
     );
     response
 }

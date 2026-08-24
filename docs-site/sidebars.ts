@@ -45,6 +45,7 @@ const sidebars: SidebarsConfig = {
       items: [
         'integrate/http-lifecycle',
         'integrate/tickr-ctx',
+        'integrate/mcp',
       ],
     },
     {

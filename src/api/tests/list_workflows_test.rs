@@ -7,10 +7,16 @@
 //! available — the marker is the connection failure.
 
 #![cfg(not(madsim))]
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
 
+use async_nats::Client as NatsClient;
 use sqlx::postgres::PgPoolOptions;
+use testcontainers_modules::nats::{Nats, NatsServerCmd};
 use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
+use testcontainers_modules::testcontainers::ImageExt;
 use tickr_migrations::backend::ReadOnlyRepositoryBundle;
 use tickr_migrations::definition_repository::DefinitionListRow;
 use tickr_proto::workflow as wf;
@@ -44,6 +50,69 @@ fn definition_repository(pool: &sqlx::PgPool) -> ReadOnlyRepositoryBundle {
     ReadOnlyRepositoryBundle::from_postgres_pool(pool.clone())
 }
 
+async fn start_nats() -> Option<(
+    testcontainers_modules::testcontainers::ContainerAsync<Nats>,
+    NatsClient,
+)> {
+    let cmd = NatsServerCmd::default().with_jetstream();
+    let container = match Nats::default().with_cmd(&cmd).start().await {
+        Ok(container) => container,
+        Err(error) => {
+            eprintln!("skipping: NATS testcontainer unavailable: {error}");
+            return None;
+        }
+    };
+    let port = container.get_host_port_ipv4(4222).await.ok()?;
+    let client = async_nats::connect(format!("nats://127.0.0.1:{port}"))
+        .await
+        .ok()?;
+    Some((container, client))
+}
+
+async fn spawn_api(nats: NatsClient, pool: Arc<sqlx::PgPool>) -> String {
+    let control_plane = Arc::new(
+        tickr_api::http::control_plane_client::ControlPlaneClient::new(
+            "http://127.0.0.1:1".to_string(),
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            true,
+        )
+        .expect("control-plane client"),
+    );
+    let s3 = opendal::services::S3::default()
+        .bucket("ignored")
+        .endpoint("http://127.0.0.1:1")
+        .access_key_id("x")
+        .secret_access_key("x")
+        .region("us-east-1");
+    let minio = opendal::Operator::new(s3).expect("s3 stub").finish();
+    let logs = Arc::new(tickr_api::http::logs_resolver::LogsResolver::new(
+        minio,
+        Arc::new(tickr_executor::log_stream::AllNatsLogStreamProvider::new(
+            Arc::new(nats.clone()),
+            Duration::from_secs(5),
+        )),
+    ));
+    let state = tickr_api::http::routes::build_app_state(
+        Arc::new(nats),
+        Arc::new(
+            tickr_migrations::backend::ReadOnlyRepositoryBundle::from_postgres_pool(
+                pool.as_ref().clone(),
+            ),
+        ),
+        control_plane,
+        logs,
+    );
+    let app = tickr_api::http::routes::build_router(state);
+    let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .expect("bind ephemeral");
+    let address = listener.local_addr().expect("local address");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{address}")
+}
+
 /// Inserts a workflow row in the same shape the register handler writes —
 /// (id, version) PK, name, status enum, definition as JSONB. The firing
 /// trigger rides inside `definition`; there is no denormalised column.
@@ -53,11 +122,13 @@ async fn insert_workflow(pool: &sqlx::PgPool, workflow: &wf::WorkflowDefinition)
     sqlx::query(
         r#"
         INSERT INTO workflows (id, version, namespace, slug, name, status, content_hash, cosmetic_hash, definition, nickel_source)
-        VALUES ($1, $2, 'default', 'wf', $3, 'Ready', 'testhash', 'testcos', $4, '')
+        VALUES ($1, $2, $3, $4, $5, 'Ready', 'testhash', 'testcos', $6, '')
         "#,
     )
     .bind(Uuid::parse_str(&workflow.id).expect("workflow id"))
     .bind(workflow.version)
+    .bind(&workflow.namespace)
+    .bind(&workflow.slug)
     .bind(&workflow.name)
     .bind(&definition)
     .execute(pool)
@@ -306,5 +377,110 @@ async fn completed_run_counts_count_terminal_only() -> Result<(), Box<dyn std::e
         None,
         "only non-terminal instances → absent (handler maps to 0)"
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workflow_collection_limit_orders_then_truncates() -> Result<(), Box<dyn std::error::Error>>
+{
+    let container = match Postgres::default().start().await {
+        Ok(container) => container,
+        Err(error) => {
+            eprintln!("skipping: testcontainers Postgres unavailable: {error}");
+            return Ok(());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pool = Arc::new(
+        PgPoolOptions::new()
+            .max_connections(5)
+            .connect(&url)
+            .await?,
+    );
+    tickr_migrations::apply_target(tickr_migrations::MigrationTarget::Conductor, pool.as_ref())
+        .await?;
+    let Some((_nats, nats)) = start_nats().await else {
+        return Ok(());
+    };
+
+    let fixtures = [
+        ("00000000-0000-0000-0000-000000000004", "beta", "alpha"),
+        ("00000000-0000-0000-0000-000000000002", "alpha", "beta"),
+        ("00000000-0000-0000-0000-000000000003", "alpha", "alpha"),
+        ("00000000-0000-0000-0000-000000000001", "alpha", "alpha"),
+    ];
+    for (id, namespace, slug) in fixtures {
+        let mut workflow = build_workflow(slug, None);
+        workflow.id = id.to_string();
+        workflow.namespace = namespace.to_string();
+        workflow.slug = slug.to_string();
+        insert_workflow(pool.as_ref(), &workflow).await;
+    }
+
+    let base = spawn_api(nats, Arc::clone(&pool)).await;
+    let client = reqwest::Client::new();
+    let expected_ids = [
+        "00000000-0000-0000-0000-000000000001",
+        "00000000-0000-0000-0000-000000000003",
+        "00000000-0000-0000-0000-000000000002",
+        "00000000-0000-0000-0000-000000000004",
+    ];
+
+    let omitted = client.get(format!("{base}/api/workflows")).send().await?;
+    assert_eq!(omitted.status(), 200);
+    assert_eq!(omitted.headers()["x-tickr-result-truncated"], "false");
+    let rows: Vec<serde_json::Value> = omitted.json().await?;
+    assert_eq!(rows.len(), expected_ids.len(), "omission keeps every row");
+    let ids: Vec<_> = rows
+        .iter()
+        .map(|row| row["id"].as_str().expect("Workflow identity"))
+        .collect();
+    assert_eq!(ids, expected_ids, "Namespace, Slug, then identity");
+
+    let below = client
+        .get(format!("{base}/api/workflows?limit=5"))
+        .send()
+        .await?;
+    assert_eq!(below.status(), 200);
+    assert_eq!(below.headers()["x-tickr-result-truncated"], "false");
+    assert_eq!(below.json::<Vec<serde_json::Value>>().await?.len(), 4);
+
+    let at = client
+        .get(format!("{base}/api/workflows?limit=4"))
+        .send()
+        .await?;
+    assert_eq!(at.status(), 200);
+    assert_eq!(at.headers()["x-tickr-result-truncated"], "false");
+    assert_eq!(at.json::<Vec<serde_json::Value>>().await?.len(), 4);
+
+    let above = client
+        .get(format!("{base}/api/workflows?limit=3"))
+        .send()
+        .await?;
+    assert_eq!(above.status(), 200);
+    assert_eq!(above.headers()["x-tickr-result-truncated"], "true");
+    let rows = above.json::<Vec<serde_json::Value>>().await?;
+    let ids: Vec<_> = rows
+        .iter()
+        .map(|row| row["id"].as_str().expect("Workflow identity"))
+        .collect();
+    assert_eq!(ids, &expected_ids[..3], "ordering precedes truncation");
+
+    for valid_limit in [1, 200] {
+        let response = client
+            .get(format!("{base}/api/workflows?limit={valid_limit}"))
+            .send()
+            .await?;
+        assert_eq!(response.status(), 200, "limit {valid_limit} is accepted");
+    }
+    for invalid_limit in [0, 201] {
+        let response = client
+            .get(format!("{base}/api/workflows?limit={invalid_limit}"))
+            .send()
+            .await?;
+        assert_eq!(response.status(), 400, "limit {invalid_limit} is rejected");
+    }
+
     Ok(())
 }

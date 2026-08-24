@@ -32,3 +32,4 @@ pub mod redis_task_pickup;
 pub mod setup_cmd;
 pub mod terminal;
 pub mod tickr_ctx_endpoint;
+pub mod tickr_mcp;

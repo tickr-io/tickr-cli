@@ -63,6 +63,8 @@ enum Commands {
     Setup(setup_cmd::SetupArgs),
     /// Run bundled Tickr Lite examples in an interactive operational session.
     Examples(examples_cmd::ExamplesArgs),
+    /// Serve the opt-in MCP facade over stdio.
+    Mcp(tickr::tickr_mcp::McpArgs),
     /// Apply and verify the selected Data-plane SQL migrations.
     Migrate {
         /// Install or update Tickr Lite formation metadata after SQLite verification.
@@ -466,6 +468,7 @@ async fn main() -> Result<()> {
         Commands::Runs { command } => Box::pin(runs_cmd::run(command)),
         Commands::Setup(args) => Box::pin(setup_cmd::run(args)),
         Commands::Examples(args) => Box::pin(examples_cmd::run(args, shutdown.clone())),
+        Commands::Mcp(args) => Box::pin(tickr::tickr_mcp::run(args, shutdown.clone())),
         Commands::Migrate { formation } => Box::pin(migrate_cmd::run(formation)),
     };
 

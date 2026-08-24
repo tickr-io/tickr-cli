@@ -69,6 +69,82 @@ fn generated_openapi_covers_every_runtime_operation() {
 }
 
 #[test]
+fn workflow_collection_documents_limit_and_truncation() {
+    let document = serde_json::to_value(tickr_api::http::routes::openapi_document())
+        .expect("OpenAPI serializes");
+    let operation = document
+        .pointer("/paths/~1api~1workflows/get")
+        .expect("Workflow collection operation");
+    let limit = operation["parameters"]
+        .as_array()
+        .expect("Workflow collection parameters")
+        .iter()
+        .find(|parameter| parameter["name"] == "limit")
+        .expect("optional limit parameter");
+
+    assert_eq!(limit["in"], "query");
+    assert_eq!(limit["required"], false);
+    assert_eq!(limit["schema"]["minimum"], 1);
+    assert_eq!(limit["schema"]["maximum"], 200);
+    assert_eq!(
+        operation["responses"]["200"]["headers"]["X-Tickr-Result-Truncated"]["schema"]["type"],
+        "boolean"
+    );
+}
+
+#[test]
+fn workflow_instance_collection_documents_limit_and_independent_headers() {
+    let document = serde_json::to_value(tickr_api::http::routes::openapi_document())
+        .expect("OpenAPI serializes");
+    let operation = document
+        .pointer("/paths/~1api~1workflows~1{id}~1instances/get")
+        .expect("Workflow-instance collection operation");
+    let limit = operation["parameters"]
+        .as_array()
+        .expect("Workflow-instance collection parameters")
+        .iter()
+        .find(|parameter| parameter["name"] == "limit")
+        .expect("optional limit parameter");
+
+    assert_eq!(limit["in"], "query");
+    assert_eq!(limit["required"], false);
+    assert_eq!(limit["schema"]["minimum"], 1);
+    assert_eq!(limit["schema"]["maximum"], 200);
+    for header in ["X-Live-Data-Available", "X-Tickr-Result-Truncated"] {
+        assert_eq!(
+            operation["responses"]["200"]["headers"][header]["schema"]["type"], "boolean",
+            "{header} remains an independent boolean"
+        );
+    }
+}
+
+#[test]
+fn task_instance_collection_documents_limit_and_independent_headers() {
+    let document = serde_json::to_value(tickr_api::http::routes::openapi_document())
+        .expect("OpenAPI serializes");
+    let operation = document
+        .pointer("/paths/~1api~1workflows~1instances~1{id}~1tasks/get")
+        .expect("Task-instance collection operation");
+    let limit = operation["parameters"]
+        .as_array()
+        .expect("Task-instance collection parameters")
+        .iter()
+        .find(|parameter| parameter["name"] == "limit")
+        .expect("optional limit parameter");
+
+    assert_eq!(limit["in"], "query");
+    assert_eq!(limit["required"], false);
+    assert_eq!(limit["schema"]["minimum"], 1);
+    assert_eq!(limit["schema"]["maximum"], 200);
+    for header in ["X-Live-Data-Available", "X-Tickr-Result-Truncated"] {
+        assert_eq!(
+            operation["responses"]["200"]["headers"][header]["schema"]["type"], "boolean",
+            "{header} remains an independent boolean"
+        );
+    }
+}
+
+#[test]
 fn register_and_patch_success_schemas_are_closed_and_status_specific() {
     let document = serde_json::to_value(tickr_api::http::routes::openapi_document())
         .expect("OpenAPI serializes");
