@@ -17,13 +17,14 @@ import {
 // TimerElapsed — fixtures keyed to invented shapes are how the gate
 // classifier shipped dead.
 const definition = {
-  tasks: {
-    A: { name: 'a', routing_vars: ['x'] },
-    B: { name: 'b' },
-    C: { name: 'c' },
-    D: { name: 'd' },
-  },
+  tasks: [
+    { id: 'C', name: 'c' },
+    { id: 'A', name: 'a', routing_vars: ['x'] },
+    { id: 'D', name: 'd' },
+    { id: 'B', name: 'b' },
+  ],
   task_graph: {
+    start: 'start-node',
     edges: {
       e1: { id: 'e1', sources: ['A'], targets: ['B'], gates: [] },
       e2: { id: 'e2', sources: ['B', 'C'], targets: ['D'], gates: [] }, // hyperedge (2 sources)
@@ -76,13 +77,13 @@ describe('buildHyperGraphModel', () => {
   });
 
   it('render-graph carries stable ids and classifies gate kinds', () => {
-    expect(m.render.tasks.map((t) => t.id).sort()).toEqual(['A', 'B', 'C', 'D']);
-    expect(m.render.junctions).toEqual([{ id: 'junction:e2', edgeId: 'e2', gate: undefined }]);
+    expect(m.render.tasks.map((t) => t.id)).toEqual(['C', 'A', 'D', 'B']);
+    expect(m.render.junctions).toEqual([{ id: 'junction:e2', edgeId: 'e2', gates: [] }]);
 
     const e3 = m.render.edges.find((e) => e.id === 'e3');
-    expect(e3?.gate?.kind).toBe('signal');
+    expect(e3?.gates[0]?.kind).toBe('signal');
     const e4 = m.render.edges.find((e) => e.id === 'e4');
-    expect(e4?.gate?.kind).toBe('predicate');
+    expect(e4?.gates[0]?.kind).toBe('predicate');
 
     // The producing task carries its routing var (the braces chip source).
     expect(m.render.tasks.find((t) => t.id === 'A')?.routingVars).toEqual(['x']);
@@ -151,10 +152,37 @@ describe('buildHyperGraphModel', () => {
     ]);
   });
 
-  it('handles an empty / missing definition without throwing', () => {
-    const empty = buildHyperGraphModel(undefined);
+  it('diagnoses a missing authored task list outside the graph surface', () => {
+    const model = buildHyperGraphModel(undefined);
+    expect(model.diagnostics).toContainEqual(expect.objectContaining({
+      code: 'malformed-task',
+      subject: 'task',
+    }));
+    expect(model.render.tasks).toEqual([]);
+  });
+
+  it('accepts an explicitly empty authored task list', () => {
+    const empty = buildHyperGraphModel({ tasks: [], task_graph: { edges: {} } });
     expect(empty.layout.nodes).toEqual([]);
     expect(empty.render.tasks).toEqual([]);
+  });
+
+  it('diagnoses topology references absent from authored order without guessing a Task', () => {
+    const model = buildHyperGraphModel({
+      tasks: [{ id: 'known', name: 'known' }],
+      task_graph: {
+        edges: {
+          bad: { id: 'bad', sources: ['known'], targets: ['missing'], gates: [] },
+        },
+      },
+    });
+    expect(model.diagnostics).toContainEqual(expect.objectContaining({
+      code: 'missing-reference',
+      subject: 'hyperedge',
+      subjectId: 'bad',
+    }));
+    expect(model.render.tasks.map((task) => task.id)).toEqual(['known']);
+    expect(model.render.edges).toEqual([]);
   });
 });
 
@@ -163,8 +191,9 @@ const chainDef = (
   edges: Record<string, { sources: string[]; targets: string[]; gates?: unknown[]; kind?: string }>,
   tasks = ['A', 'B', 'C', 'D', 'E'],
 ) => ({
-  tasks: Object.fromEntries(tasks.map((t) => [t, { name: t.toLowerCase() }])),
+  tasks: tasks.map((id) => ({ id, name: id.toLowerCase() })),
   task_graph: {
+    start: 'start-node',
     edges: Object.fromEntries(
       Object.entries(edges).map(([id, e]) => [id, { id, gates: [], ...e }]),
     ),
@@ -322,86 +351,117 @@ describe('serpentine geometry', () => {
   });
 });
 
-describe('buildHyperGraphModel — loop lane', () => {
-  // judge→grilly→griller→judge, every step kind:Loop (the exact mkLoop shape).
-  const ringEdges = {
-    l0: { sources: ['judge'], targets: ['grilly'], kind: 'Loop' },
-    l1: { sources: ['grilly'], targets: ['griller'], kind: 'Loop' },
-    l2: { sources: ['griller'], targets: ['judge'], kind: 'Loop' },
-  };
-
-  it('lays a mkLoop ring flat: forward steps enter the layout, the closing step becomes the arc', () => {
-    const m = buildHyperGraphModel(chainDef(ringEdges, ['judge', 'grilly', 'griller']));
-    const loops = m.render.edges.filter((e) => e.isLoop);
-    expect(loops).toHaveLength(3);
-    const arcs = loops.filter((e) => e.loopArc);
-    expect(arcs).toHaveLength(1); // exactly one back-edge per ring
-    // Forward steps rank in the layout; the arc stays out so dagre is acyclic.
-    expect(m.layout.edges).toHaveLength(2);
-    expect(m.layout.edges.some((le) => le.from === arcs[0].from && le.to === arcs[0].to)).toBe(false);
+describe('buildHyperGraphModel — legacy Loop projection', () => {
+  const gate = (value: 'continue' | 'done') => ({
+    PredicateHolds: {
+      routing_var: 'loop_control',
+      op: 'Eq',
+      value: { String: value },
+      state: 'Idle',
+      transitions: [],
+    },
   });
-
-  it('orients the lane at the member the start sentinel enters, deterministically', () => {
-    // A Control edge from the start sentinel targets judge — the ring entry.
-    // The lane starts there and the arc is the closing step griller→judge,
-    // regardless of blob iteration order.
-    const def = chainDef(
-      { ...ringEdges, entry: { sources: ['start-node'], targets: ['judge'], kind: 'Control' } },
-      ['judge', 'grilly', 'griller'],
-    );
-    const m = buildHyperGraphModel(def);
-    expect(m.ringLanes).toEqual([
-      { members: ['judge', 'grilly', 'griller'], backEdgeId: 'l2' },
-    ]);
-    expect(m.render.edges.find((e) => e.id === 'l2')?.loopArc).toBe(true);
-    expect(m.render.edges.find((e) => e.id === 'l0')?.loopArc).toBe(false);
-  });
-
-  it('recognises the PascalCase `"Loop"` the wire carries, on a lone back-edge', () => {
-    // Plain forward spine with one kind:Loop back-edge E→A. The back-edge's
-    // target (A) already reaches its source (E) through the spine → arc.
-    const def = chainDef({ ...spine, back: { sources: ['E'], targets: ['A'], kind: 'Loop' } });
-    const m = buildHyperGraphModel(def);
-    const back = m.render.edges.find((e) => e.id === 'back');
-    expect(back?.isLoop).toBe(true);
-    expect(back?.loopArc).toBe(true);
-    expect(m.layout.edges).toHaveLength(4); // the spine only
-  });
-
-  it('always arcs a self-loop and keeps it out of the layout', () => {
-    const def = chainDef({ self: { sources: ['A'], targets: ['A'], kind: 'Loop' } }, ['A']);
-    const m = buildHyperGraphModel(def);
-    const self = m.render.edges.find((e) => e.id === 'self');
-    expect(self?.isLoop).toBe(true);
-    expect(self?.loopArc).toBe(true);
-    expect(m.layout.edges).toHaveLength(0);
-  });
-
-  it('a loop edge still carries its gate (the mkLoop loop_control predicate)', () => {
-    const def = chainDef(
-      {
-        l0: { sources: ['A'], targets: ['B'], kind: 'Loop' },
-        l1: {
-          sources: ['B'],
-          targets: ['A'],
-          kind: 'Loop',
-          gates: [
+  const cleanDefinition = (edgeOrder = ['l0', 'l1', 'l2']) => {
+    const byId = {
+      l0: {
+        id: 'l0',
+        sources: ['judge'],
+        targets: ['grilly'],
+        gates: [gate('continue')],
+        kind: 'Loop',
+      },
+      l1: {
+        id: 'l1',
+        sources: ['grilly'],
+        targets: ['griller'],
+        gates: [gate('continue')],
+        kind: 'Loop',
+      },
+      l2: {
+        id: 'l2',
+        sources: ['griller'],
+        targets: ['judge'],
+        gates: [gate('continue')],
+        kind: 'Loop',
+      },
+    };
+    return {
+      tasks: [
+        {
+          id: 'judge',
+          name: 'judge',
+          routing_vars: ['loop_control'],
+          nix_expression_path: 'p#judge',
+        },
+        { id: 'grilly', name: 'grilly', nix_expression_path: 'p#grilly' },
+        { id: 'griller', name: 'griller', nix_expression_path: 'p#griller' },
+      ],
+      task_graph: {
+        start: 'start-node',
+        end: 'end-node',
+        edges: Object.fromEntries([
+          ['entry', { id: 'entry', sources: ['start-node'], targets: ['judge'], gates: [] }],
+          ...edgeOrder.map((id) => [id, byId[id as keyof typeof byId]]),
+          [
+            'done',
             {
-              PredicateHolds: {
-                routing_var: 'loop_control',
-                op: 'Eq',
-                value: { String: 'continue' },
-                state: 'Idle',
-                transitions: [],
-              },
+              id: 'done',
+              sources: ['judge', 'grilly', 'griller'],
+              targets: ['end-node'],
+              gates: [gate('done')],
+              kind: 'Data',
             },
           ],
-        },
+        ]),
       },
-      ['A', 'B'],
-    );
-    const m = buildHyperGraphModel(def);
-    const back = m.render.edges.find((e) => e.id === 'l1');
-    expect(back?.gate?.kind).toBe('predicate');
+    };
+  };
+
+  it('proves the compiled ring independent of edge collection order', () => {
+    for (const order of [
+      ['l0', 'l1', 'l2'],
+      ['l2', 'l1', 'l0'],
+      ['l1', 'l2', 'l0'],
+    ]) {
+      const model = buildHyperGraphModel(cleanDefinition(order));
+      expect(model.ringLanes).toEqual([
+        expect.objectContaining({
+          id: 'l2',
+          members: ['judge', 'grilly', 'griller'],
+          edgeIds: ['l0', 'l1', 'l2'],
+          backEdgeId: 'l2',
+          producerId: 'judge',
+          alias: 'R1',
+          doneEdgeId: 'done',
+        }),
+      ]);
+      expect(model.render.edges.filter((edge) => edge.isLoop && edge.loopArc))
+        .toHaveLength(1);
+      expect(model.layout.edges).not.toContainEqual({ from: 'griller', to: 'judge' });
+      expect(model.diagnostics).toEqual([]);
+    }
+  });
+
+  it('preserves real continue Gates while projection makes their paint implicit', () => {
+    const model = buildHyperGraphModel(cleanDefinition());
+    const loopEdges = model.render.edges.filter((edge) => edge.isLoop);
+    expect(loopEdges).toHaveLength(3);
+    expect(loopEdges.every((edge) => edge.gates[0]?.kind === 'predicate')).toBe(true);
+  });
+
+  it('keeps an unproved kind=Loop candidate ordinary and diagnostic', () => {
+    const definition = cleanDefinition();
+    definition.task_graph.edges.l0 = {
+      ...definition.task_graph.edges.l0,
+      gates: [],
+    };
+    const model = buildHyperGraphModel(definition);
+
+    expect(model.ringLanes).toEqual([]);
+    expect(model.diagnostics).toContainEqual(expect.objectContaining({
+      code: 'legacy-loop-projection',
+      subjectId: 'l0',
+    }));
+    expect(model.render.edges.filter((edge) => edge.isLoop)).toHaveLength(3);
   });
 });

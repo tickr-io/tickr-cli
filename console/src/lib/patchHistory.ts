@@ -64,6 +64,10 @@ export interface VersionDelta {
 export function currentVersion(snapshot: InstanceSnapshot): number {
   return snapshot.version ?? 0;
 }
+/** Canonical neutral marker for an applied-Patch region. */
+export function appliedPatchMarker(version: number): string {
+  return `────[┊]──── v${version}`;
+}
 
 /** A short, double-quoted task name for an `insert`'s operation label, resolved
  * from the added node's definition; falls back to the raw id when the def is

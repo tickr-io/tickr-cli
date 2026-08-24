@@ -1,5 +1,10 @@
 import { Badge } from './ui/badge';
-import { badgeVariantForState, cancelledLabel, normalizeState, STATE_LABEL } from '@/api/normalize';
+import {
+  badgeVariantForState,
+  labelForTaskState,
+  normalizeState,
+  resolveTaskState,
+} from '@/api/normalize';
 
 /**
  * `reason` is the task's `cancel_reason` when the state is `Cancelled`.
@@ -14,7 +19,11 @@ export function StateBadge({
   state: string | null | undefined;
   reason?: string | null;
 }) {
-  const c = normalizeState(state);
-  const label = c === 'cancelled' ? cancelledLabel(reason) : STATE_LABEL[c];
-  return <Badge variant={badgeVariantForState(c, reason)}>{label}</Badge>;
+  const rawState = normalizeState(state);
+  const canonicalState = resolveTaskState(rawState, reason);
+  return (
+    <Badge variant={badgeVariantForState(canonicalState)}>
+      {labelForTaskState(rawState, reason)}
+    </Badge>
+  );
 }

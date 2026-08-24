@@ -73,12 +73,14 @@ pub fn archived_instance_from_projection(
         .collect();
     let pre_grounded: HashSet<&str> = union.pre_grounded.iter().map(String::as_str).collect();
 
-    let mut tasks: Vec<_> = runnable
+    // The runnable projection repeats the Workflow definition's authored Task
+    // sequence. Preserve it verbatim; name/UUID/runtime-derived sorting would
+    // make archived reads disagree with the live snapshot.
+    let tasks = runnable
         .tasks
         .iter()
         .map(snapshot_task_from_runnable)
         .collect::<Result<_>>()?;
-    tasks.sort_by(|a, b| a.name.cmp(&b.name));
 
     let task_count = graph
         .nodes

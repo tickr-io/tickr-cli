@@ -31,8 +31,8 @@ message WorkflowDefinition {
   // Conductor-assigned monotonic version. `0` is the unassigned sentinel;
   // real registered versions are `>= 1`.
   int64 version = 6;
-  // The task set. Each task carries its own `id`, so the list is lossless
-  // against the internal id-keyed map.
+  // Task definitions in the sequence declared by the author. The repeated
+  // field is the ordering authority as well as the complete task set.
   repeated TaskDefinition tasks = 7;
   TaskGraph task_graph = 8;
   Trigger trigger = 9;

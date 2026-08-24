@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
+  appliedPatchMarker,
   buildVersionHistory,
   currentVersion,
   graphForVersion,
@@ -130,6 +131,10 @@ describe('patchHistory — version list', () => {
     const h = buildVersionHistory(s);
     expect(h).toHaveLength(1);
     expect(h[0].pristine).toBe(true);
+  });
+
+  it('uses the one neutral stitched-HyperEdge marker identity', () => {
+    expect(appliedPatchMarker(7)).toBe('────[┊]──── v7');
   });
 });
 

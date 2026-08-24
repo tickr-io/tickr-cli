@@ -167,14 +167,30 @@ export const STATE_TOKEN: Record<CanonicalState, SemanticToken> = {
   unknown: 'neutral',
 };
 
-/** Resolve the sole reason-sensitive status rule shared by every surface. */
+/** Resolve reason before any label or semantic-token lookup. */
+export function resolveTaskState(
+  state: CanonicalState,
+  cancelReason?: string | null,
+): CanonicalState {
+  return state === 'cancelled' && cancelReason === 'Timeout' ? 'timed_out' : state;
+}
+
+/** Operator-facing label through the same reason-aware state projection. */
+export function labelForTaskState(
+  state: CanonicalState,
+  cancelReason?: string | null,
+): string {
+  const resolved = resolveTaskState(state, cancelReason);
+  if (resolved === 'cancelled') return cancelledLabel(cancelReason);
+  return STATE_LABEL[resolved];
+}
+
+/** Resolve semantic token after the sole reason-sensitive state projection. */
 export function semanticTokenForState(
   state: CanonicalState,
   cancelReason?: string | null,
 ): SemanticToken {
-  return state === 'cancelled' && cancelReason === 'Timeout'
-    ? STATE_TOKEN.timed_out
-    : STATE_TOKEN[state];
+  return STATE_TOKEN[resolveTaskState(state, cancelReason)];
 }
 
 /** Semantic token → its theme-aware CSS variable. */

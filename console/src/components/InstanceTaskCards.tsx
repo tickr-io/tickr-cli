@@ -135,8 +135,8 @@ function InstanceTaskCard({
 
 /**
  * The Tasks tab body: one rich card per task definition in the snapshot's
- * tasks definition map, overlaid with the latest attempt's instance state.
- * Reads only the polled snapshot — no extra fetches.
+ * authored list, overlaid with the latest attempt's instance state. Reads only
+ * the polled snapshot — no extra fetches.
  */
 export function InstanceTaskCards({
   snapshot,
