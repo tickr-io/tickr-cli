@@ -23,7 +23,7 @@ import type {
   ReplayRow,
   TenantInfo,
 } from './client';
-import { normalizeState } from './normalize';
+import { instanceSnapshotPollInterval } from '@/lib/instancePolling';
 import { normalizeWorkflowDetail } from './workflowDefinition';
 import { displayOrdered } from '@/lib/events';
 import {
@@ -130,11 +130,6 @@ export function useWorkflowCalendar(
   });
 }
 
-/** A workflow instance state with no further transitions — polling stops here. */
-function isTerminalInstanceState(state: string | undefined): boolean {
-  const s = normalizeState(state);
-  return s === 'completed' || s === 'failed' || s === 'cancelled';
-}
 
 /**
  * The instance snapshot — the one polled query behind the whole instance
@@ -149,8 +144,7 @@ export function useInstanceSnapshot(instanceId: string | undefined, opts?: Opts<
     queryFn: () =>
       unwrap(api.GET('/api/workflows/instances/{id}', { params: { path: { id: instanceId! } } })),
     enabled: !!instanceId,
-    refetchInterval: (query) =>
-      isTerminalInstanceState(query.state.data?.state) ? false : 5_000,
+    refetchInterval: (query) => instanceSnapshotPollInterval(query.state.data?.state),
     ...opts,
   });
 }

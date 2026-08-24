@@ -2,7 +2,11 @@ import { describe, it, expect } from 'vitest';
 import { buildInstanceGraphModel } from './instanceGraph';
 import type { InstanceSnapshot } from '@/api/client';
 
-function mkDef(id: string, name: string) {
+function mkDef(
+  id: string,
+  name: string,
+  routingVars: Array<{ name: string; var_type: string }> = [],
+) {
   return {
     id,
     name,
@@ -13,7 +17,7 @@ function mkDef(id: string, name: string) {
     inputs: [],
     outputs: [],
     secrets: [],
-    routing_vars: [],
+    routing_vars: routingVars,
     emits: [],
   };
 }
@@ -36,10 +40,26 @@ function mkTi(id: string, taskId: string, state: string) {
 function mkEdge(id: string, from: string, to: string, kind: string) {
   return { id, sources: [from], targets: [to], kind, gates: [] };
 }
+function mkLoopGate(value: 'continue' | 'done') {
+  return {
+    kind: 'predicate',
+    state: 'Idle',
+    signal_id: null,
+    signal_name: null,
+    predicate: `loop_control == ${JSON.stringify(value)}`,
+    captures: [],
+    routing_var: 'loop_control',
+    op: '==',
+    value: { kind: 'string', value },
+    timeout_secs: null,
+    duration_secs: null,
+    transitions: [],
+  };
+}
 
-/** A snapshot whose graph is a single 3-task ring A→B→C→A (every step a loop
- * edge), with the ring edges supplied in a caller-chosen order. */
-function ring(edgeOrder: { id: string; from: string; to: string }[]): InstanceSnapshot {
+
+/** A complete compiled 3-task legacy Loop, with caller-ordered ring edges. */
+function ring(edgeOrder: Array<{ id: string; from: string; to: string }>): InstanceSnapshot {
   const ids = ['A', 'B', 'C'];
   return {
     id: 'wi',
@@ -48,10 +68,34 @@ function ring(edgeOrder: { id: string; from: string; to: string }[]): InstanceSn
     graph: {
       start: 'n-start',
       end: 'n-end',
-      nodes: ids.map((id) => ({ id, kind: 'task', ground: 'pending', grounded_at: null })),
-      edges: edgeOrder.map((e) => mkEdge(e.id, e.from, e.to, 'loop')),
+      nodes: ids.map((id) => ({
+        id,
+        kind: 'task',
+        ground: 'pending',
+        grounded_at: null,
+      })),
+      edges: [
+        mkEdge('entry', 'n-start', 'A', 'data'),
+        ...edgeOrder.map((edge) => ({
+          ...mkEdge(edge.id, edge.from, edge.to, 'loop'),
+          gates: [mkLoopGate('continue')],
+        })),
+        {
+          id: 'done',
+          sources: ids,
+          targets: ['n-end'],
+          kind: 'data',
+          gates: [mkLoopGate('done')],
+        },
+      ],
     },
-    tasks: ids.map((id) => mkDef(id, id)),
+    tasks: ids.map((id, index) =>
+      mkDef(
+        id,
+        id,
+        index === 0 ? [{ name: 'loop_control', var_type: 'string' }] : [],
+      )
+    ),
     task_instances: [],
     routing_variables: {},
   } as unknown as InstanceSnapshot;
@@ -70,14 +114,61 @@ describe('buildInstanceGraphModel — single-ring loop layout', () => {
       const loops = model.edges.filter((e) => e.isLoop);
       const arcs = loops.filter((e) => e.loopArc);
       const forward = loops.filter((e) => !e.loopArc);
-      // No external entry in this fixture → the lane starts at the smallest
-      // member id (A), so the closing step C→A is ALWAYS the arc.
-      expect(arcs.map((a) => a.id)).toEqual(['ca']);
-      expect(forward).toHaveLength(2); // N − 1
-      expect(model.ringLanes).toEqual([{ members: ['A', 'B', 'C'], backEdgeId: 'ca' }]);
+      // Authored order and the real ingress fix A as the top-apex entry.
+      expect(arcs.map((arc) => arc.id)).toEqual(['ca']);
+      expect(forward).toHaveLength(2);
+      expect(model.ringLanes).toEqual([
+        expect.objectContaining({
+          id: 'ca',
+          members: ['A', 'B', 'C'],
+          edgeIds: ['ab', 'bc', 'ca'],
+          backEdgeId: 'ca',
+          producerId: 'A',
+          doneEdgeId: 'done',
+        }),
+      ]);
       // the forward steps are fed into the layout; the arc is kept out of it.
       expect(model.layout.edges.filter((le) => arcs.some((a) => a.from === le.from && a.to === le.to))).toHaveLength(0);
     }
+  });
+});
+
+describe('buildInstanceGraphModel — authored task order', () => {
+  it('uses the snapshot list for normalization even when graph and runtime orders differ', () => {
+    const snap = ring([]);
+    snap.tasks = [mkDef('C', 'zeta'), mkDef('A', 'alpha'), mkDef('B', 'middle')];
+    snap.graph.nodes = [
+      { id: 'B', code: 'B', kind: 'task', ground: 'pending', grounded_at: null },
+      { id: 'C', code: 'C', kind: 'task', ground: 'pending', grounded_at: null },
+      { id: 'A', code: 'A', kind: 'task', ground: 'pending', grounded_at: null },
+    ];
+    snap.task_instances = [
+      mkTi('runtime-a', 'A', 'Completed'),
+      mkTi('runtime-c', 'C', 'Completed'),
+      mkTi('runtime-b', 'B', 'Completed'),
+    ];
+
+    const model = buildInstanceGraphModel(snap);
+    expect(model.tasks.map((task) => task.id)).toEqual(['C', 'A', 'B']);
+    expect(model.layout.nodes).toEqual(['C', 'A', 'B']);
+  });
+
+  it('diagnoses a graph Task absent from authored order without minting it', () => {
+    const snap = ring([]);
+    snap.graph.nodes.push({
+      id: 'missing',
+      code: 'MISS',
+      kind: 'task',
+      ground: 'pending',
+      grounded_at: null,
+    });
+    const model = buildInstanceGraphModel(snap);
+    expect(model.diagnostics).toContainEqual(expect.objectContaining({
+      code: 'missing-reference',
+      subject: 'hypernode',
+      subjectId: 'missing',
+    }));
+    expect(model.tasks.some((task) => task.id === 'missing')).toBe(false);
   });
 });
 

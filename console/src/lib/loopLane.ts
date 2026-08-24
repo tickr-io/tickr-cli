@@ -1,13 +1,8 @@
 /**
- * The loop lane — the one shared visual language for `kind = Loop` edges,
- * consumed by BOTH graph surfaces (static TaskGraphTab and live
- * InstanceGraphTab): a ring's forward steps lie flat in the dagre layout like
- * the chain they are, and the cycle's back-edge stays out of the layout and
- * draws as an over-the-top arc. One module owns the sequencing and the arc
- * geometry so the two surfaces cannot drift — the ring-fold audit's failure
- * mode was exactly a bespoke loop layout living in one tab, verified nowhere.
+ * Fail-closed projection and deterministic geometry for shipped SCC-derived
+ * `kind = loop` topology. Runtime gates remain authoritative; this module only
+ * replaces a proven compiled Loop's repetitive paint with one semantic lane.
  */
-
 export interface Box {
   x: number;
   y: number;
@@ -15,223 +10,537 @@ export interface Box {
   height: number;
 }
 
-/** Extra vertical lift per arc lane, so overlapping loop arcs stagger. */
-export const ARC_STAGGER = 24;
+export interface Point {
+  x: number;
+  y: number;
+}
 
-/** A loop ring rendered as a lane: members on ONE horizontal row in execution
- * order (entry first), the closing step drawn as the over-the-top arc. */
+export interface LoopPredicate {
+  routingVariable: string;
+  op: string;
+  value: string;
+  expression?: string;
+}
+
+export interface LegacyLoopEdge {
+  id: string;
+  from: string;
+  to: string;
+  predicate?: LoopPredicate;
+}
+
+export interface LegacyLoopExit {
+  id: string;
+  sources: string[];
+  targets: string[];
+  predicate?: LoopPredicate;
+}
+
+export interface LoopTaskFact {
+  id: string;
+  routingVariables: readonly string[];
+}
+
 export interface RingLane {
-  /** Ring members in execution order, entry first. */
+  /** A real substrate edge identity used as the lane selection identity. */
+  id: string;
+  /** Participants in authored traversal order, with the ingress target first. */
   members: string[];
-  /** The loop edge closing the cycle (last member → entry) — the arc. */
+  /** Real `continue` edge identities in traversal order. */
+  edgeIds: string[];
+  /** Real edge closing the authored traversal. */
   backEdgeId: string;
+  producerId: string;
+  routingVariable: string;
+  alias: string;
+  canonicalExpression: string;
+  doneEdgeId: string;
+  doneExpression: string;
 }
 
+export interface LoopProjectionDiagnostic {
+  edgeIds: string[];
+  message: string;
+}
+
+export interface LegacyLoopProjection {
+  lanes: RingLane[];
+  diagnostics: LoopProjectionDiagnostic[];
+}
+
+export type LoopSilhouette =
+  | 'self-loop'
+  | 'italic-ellipse'
+  | 'triangle'
+  | 'circle'
+  | 'horizontal-ellipse'
+  | 'serpentine';
+
+export interface LoopSegmentGeometry {
+  edgeId: string;
+  path: string;
+  mid: Point;
+  rotDeg: number;
+}
+
+export interface LoopLaneGeometry {
+  silhouette: LoopSilhouette;
+  center: Point;
+  controlPoint: Point;
+  bounds: Box;
+  memberPositions: ReadonlyMap<string, Point>;
+  segments: LoopSegmentGeometry[];
+  path: string;
+  hitPath: string;
+  chevrons: Array<Point & { rotDeg: number }>;
+}
+
+export type LoopTerminalCause = 'done' | 'failed' | 'cancelled' | 'timed out';
+
+export interface LoopControlFacts {
+  turn?: number;
+  cap?: number;
+  terminalCause?: LoopTerminalCause;
+}
+
+const isEquality = (op: string): boolean => {
+  const normalized = op.toLowerCase();
+  return normalized === 'eq' || normalized === 'equals' || normalized === '==';
+};
+
+const sameMembers = (left: readonly string[], right: ReadonlySet<string>): boolean =>
+  left.length === right.size && left.every((id) => right.has(id));
+
+const stableByAuthoredOrder = (taskOrder: readonly string[]) => {
+  const index = new Map(taskOrder.map((id, authoredIndex) => [id, authoredIndex]));
+  return (left: string, right: string): number =>
+    (index.get(left) ?? Number.MAX_SAFE_INTEGER) - (index.get(right) ?? Number.MAX_SAFE_INTEGER)
+    || left.localeCompare(right);
+};
+
 /**
- * Detect loop rings and orient them as lanes. Works on the 1→1 loop edges of
- * the mkLoop shape (each member has exactly one loop successor); anything
- * messier — a member with two loop out-edges, a walk that never closes — is
- * left out for the caller's `sequenceLoopEdges` fallback.
- *
- * The entry (lane start) is chosen DETERMINISTICALLY, never by blob iteration
- * order: the first member in cycle order with an external non-loop in-edge
- * (`isEntry` — where control actually enters the ring), falling back to the
- * lexicographically smallest member id. The back-edge is then the loop edge
- * from the last member into the entry.
+ * Prove the exact legacy `mkLoop` shape. Participant count is deliberately not
+ * evidence: malformed or ambiguous candidates stay ordinary topology and emit
+ * one typed diagnostic outside the canvas.
  */
-export function detectRingLanes(
-  loops: readonly { id: string; from: string; to: string }[],
-  isEntry: (id: string) => boolean,
-): RingLane[] {
-  const next = new Map<string, { id: string; to: string }>();
-  for (const l of loops) {
-    if (next.has(l.from)) return []; // two loop successors — not the mkLoop shape
-    next.set(l.from, { id: l.id, to: l.to });
+export function detectLegacyLoopLanes(input: {
+  loopEdges: readonly LegacyLoopEdge[];
+  otherEdges: readonly LegacyLoopExit[];
+  tasks: readonly LoopTaskFact[];
+  taskOrder: readonly string[];
+  aliases: ReadonlyMap<string, string>;
+}): LegacyLoopProjection {
+  const { loopEdges, otherEdges, tasks, taskOrder, aliases } = input;
+  const compareMembers = stableByAuthoredOrder(taskOrder);
+  const incident = new Map<string, LegacyLoopEdge[]>();
+  for (const edge of loopEdges) {
+    incident.set(edge.from, [...(incident.get(edge.from) ?? []), edge]);
+    incident.set(edge.to, [...(incident.get(edge.to) ?? []), edge]);
   }
-  const lanes: RingLane[] = [];
-  const consumed = new Set<string>();
-  for (const l of loops) {
-    if (consumed.has(l.from)) continue;
-    const path = [l.from];
-    const seen = new Set([l.from]);
-    let cur = next.get(l.from);
-    let closed = false;
-    while (cur) {
-      if (cur.to === path[0]) {
-        closed = true;
-        break;
+
+  const components: LegacyLoopEdge[][] = [];
+  const visitedEdges = new Set<string>();
+  for (const seed of [...loopEdges].sort((a, b) => a.id.localeCompare(b.id))) {
+    if (visitedEdges.has(seed.id)) continue;
+    const component: LegacyLoopEdge[] = [];
+    const pending = [seed];
+    while (pending.length > 0) {
+      const edge = pending.pop()!;
+      if (visitedEdges.has(edge.id)) continue;
+      visitedEdges.add(edge.id);
+      component.push(edge);
+      for (const endpoint of [edge.from, edge.to]) {
+        for (const neighbour of incident.get(endpoint) ?? []) pending.push(neighbour);
       }
-      if (seen.has(cur.to)) break; // enters a cycle that excludes the start — not clean
-      path.push(cur.to);
-      seen.add(cur.to);
-      cur = next.get(cur.to);
     }
-    path.forEach((m) => consumed.add(m));
-    if (!closed) continue;
-    let k = path.findIndex(isEntry);
-    if (k < 0) k = path.indexOf([...path].sort()[0]);
-    const members = [...path.slice(k), ...path.slice(0, k)];
-    lanes.push({ members, backEdgeId: next.get(members[members.length - 1])!.id });
+    components.push(component);
   }
-  return lanes;
+
+  const lanes: RingLane[] = [];
+  const diagnostics: LoopProjectionDiagnostic[] = [];
+  const reject = (edges: readonly LegacyLoopEdge[], reason: string): void => {
+    const edgeIds = edges.map((edge) => edge.id).sort();
+    diagnostics.push({
+      edgeIds,
+      message: `Legacy Loop projection rejected for ${edgeIds.join(', ')}: ${reason}; rendering ordinary topology`,
+    });
+  };
+
+  for (const component of components) {
+    const members = new Set(component.flatMap((edge) => [edge.from, edge.to]));
+    const predicates = component.map((edge) => edge.predicate);
+    if (
+      predicates.some((predicate) =>
+        !predicate || !isEquality(predicate.op) || predicate.value !== 'continue'
+      )
+    ) {
+      reject(component, 'every loop edge must carry one equality `continue` Gate');
+      continue;
+    }
+
+    const routingVariables = new Set(predicates.map((predicate) => predicate!.routingVariable));
+    if (routingVariables.size !== 1) {
+      reject(component, 'loop edges do not read one consistent producer routing variable');
+      continue;
+    }
+    const routingVariable = [...routingVariables][0];
+    const producers = tasks.filter(
+      (task) => members.has(task.id) && task.routingVariables.includes(routingVariable),
+    );
+    if (producers.length !== 1) {
+      reject(component, 'the candidate does not have exactly one declared control producer');
+      continue;
+    }
+
+    const outgoing = new Map<string, LegacyLoopEdge[]>();
+    const incoming = new Map<string, LegacyLoopEdge[]>();
+    for (const member of members) {
+      outgoing.set(member, []);
+      incoming.set(member, []);
+    }
+    for (const edge of component) {
+      outgoing.get(edge.from)!.push(edge);
+      incoming.get(edge.to)!.push(edge);
+    }
+    if (
+      [...members].some(
+        (member) => outgoing.get(member)!.length !== 1 || incoming.get(member)!.length !== 1,
+      )
+    ) {
+      reject(component, 'the candidate is branchy or only partially overlaps a cycle');
+      continue;
+    }
+
+    const authoredMembers = taskOrder.filter((id) => members.has(id));
+    if (authoredMembers.length !== members.size) {
+      reject(component, 'participant order is missing or internally inconsistent');
+      continue;
+    }
+
+    const ingressTargets = new Set(
+      otherEdges.flatMap((edge) =>
+        edge.targets.filter(
+          (target) => members.has(target) && edge.sources.some((source) => !members.has(source)),
+        )
+      ),
+    );
+    if (members.size > 1 && ingressTargets.size !== 1) {
+      reject(component, 'the candidate does not have one unambiguous ingress');
+      continue;
+    }
+    const entry = ingressTargets.size === 1 ? [...ingressTargets][0] : authoredMembers[0];
+    if (entry !== authoredMembers[0]) {
+      reject(component, 'ingress disagrees with authored participant order');
+      continue;
+    }
+
+    const walkedMembers: string[] = [];
+    const walkedEdges: LegacyLoopEdge[] = [];
+    const seen = new Set<string>();
+    let cursor = entry;
+    while (!seen.has(cursor)) {
+      seen.add(cursor);
+      walkedMembers.push(cursor);
+      const edge = outgoing.get(cursor)![0];
+      walkedEdges.push(edge);
+      cursor = edge.to;
+    }
+    if (
+      cursor !== entry
+      || walkedMembers.length !== members.size
+      || walkedMembers.some((member, index) => member !== authoredMembers[index])
+    ) {
+      reject(component, 'cycle traversal disagrees with authored participant order');
+      continue;
+    }
+
+    const doneCandidates = otherEdges.filter((edge) => {
+      const predicate = edge.predicate;
+      return predicate != null
+        && predicate.routingVariable === routingVariable
+        && isEquality(predicate.op)
+        && predicate.value === 'done'
+        && sameMembers(edge.sources, members)
+        && edge.targets.length === 1
+        && !members.has(edge.targets[0]);
+    });
+    const controlEdges = otherEdges.filter(
+      (edge) =>
+        edge.predicate?.routingVariable === routingVariable
+        && edge.sources.some((source) => members.has(source)),
+    );
+    if (doneCandidates.length !== 1 || controlEdges.length !== 1) {
+      reject(component, 'the candidate does not have exactly one whole-body `done` exit');
+      continue;
+    }
+
+    const done = doneCandidates[0];
+    const backEdge = walkedEdges[walkedEdges.length - 1];
+    const continuePredicate = walkedEdges[0].predicate!;
+    lanes.push({
+      id: backEdge.id,
+      members: walkedMembers,
+      edgeIds: walkedEdges.map((edge) => edge.id),
+      backEdgeId: backEdge.id,
+      producerId: producers[0].id,
+      routingVariable,
+      alias: aliases.get(routingVariable) ?? routingVariable,
+      canonicalExpression:
+        continuePredicate.expression ?? `${routingVariable} == ${JSON.stringify('continue')}`,
+      doneEdgeId: done.id,
+      doneExpression:
+        done.predicate!.expression ?? `${routingVariable} == ${JSON.stringify('done')}`,
+    });
+  }
+
+  lanes.sort((left, right) => compareMembers(left.members[0], right.members[0]));
+  return { lanes, diagnostics };
 }
 
 /**
- * Sequence 1→1 loop edges against an acyclic base layout. A forward ring step
- * is APPENDED to `layoutEdges` (mutating it) so its endpoints rank
- * left-to-right like the chain they are; an edge whose target can already
- * reach its source closes the cycle — the back-edge — and stays out of the
- * layout. A self-edge is always a back-edge. Returns one arc flag per entry
- * of `loops`, aligned by index (`true` = draw as an over-the-top arc).
+ * Keep malformed Loop edges truthful without feeding their cycles to the base
+ * layout. Acyclic steps enter layout; only cycle-closing edges become arcs.
  */
 export function sequenceLoopEdges(
-  layoutEdges: { from: string; to: string }[],
+  layoutEdges: Array<{ from: string; to: string }>,
   loops: readonly { from: string; to: string }[],
 ): boolean[] {
   const canReach = (start: string, goal: string): boolean => {
     const stack = [start];
     const seen = new Set<string>();
-    while (stack.length) {
-      const cur = stack.pop() as string;
-      if (cur === goal) return true;
-      if (seen.has(cur)) continue;
-      seen.add(cur);
-      for (const ed of layoutEdges) if (ed.from === cur) stack.push(ed.to);
+    while (stack.length > 0) {
+      const current = stack.pop()!;
+      if (current === goal) return true;
+      if (seen.has(current)) continue;
+      seen.add(current);
+      for (const edge of layoutEdges) {
+        if (edge.from === current) stack.push(edge.to);
+      }
     }
     return false;
   };
-  return loops.map((le) => {
-    const arc = le.from === le.to || canReach(le.to, le.from);
-    if (!arc) layoutEdges.push({ from: le.from, to: le.to });
-    return arc;
+
+  return loops.map((edge) => {
+    const closesCycle = edge.from === edge.to || canReach(edge.to, edge.from);
+    if (!closesCycle) layoutEdges.push({ from: edge.from, to: edge.to });
+    return closesCycle;
   });
 }
 
-/**
- * The over-the-top arc for a loop back-edge: a self-loop lane when the boxes
- * coincide, or an arc bowing above both nodes when they differ. `lane` lifts
- * the peak so overlapping loops stagger. `top` is the highest (smallest-y)
- * point the drawing reaches — including room for a gate badge — so the caller
- * can grow the canvas to keep the arc unclipped.
- */
-export function loopArcPath(
-  a: Box,
-  b: Box,
-  lane = 0,
-): { path: string; mid: { x: number; y: number }; top: number } {
-  const lift = lane * ARC_STAGGER;
-  if (a.x === b.x && a.y === b.y) {
-    const topY = a.y - a.height / 2;
-    const peakY = topY - 30 - lift;
-    return {
-      path: `M ${a.x - 16} ${topY} C ${a.x - 44} ${peakY}, ${a.x + 44} ${peakY}, ${a.x + 16} ${topY}`,
-      mid: { x: a.x, y: peakY - 2 },
-      top: peakY - 2 - 26,
-    };
-  }
-  const ay = a.y - a.height / 2;
-  const by = b.y - b.height / 2;
-  // Rise scales with the horizontal span so an arc sweeping a whole ring lane
-  // bows visibly instead of hugging the node tops.
-  const rise = 40 + Math.min(64, Math.abs(b.x - a.x) * 0.07);
-  const peakY = Math.min(ay, by) - rise - lift;
+export function loopSilhouette(participantCount: number): LoopSilhouette {
+  if (participantCount <= 1) return 'self-loop';
+  if (participantCount === 2) return 'italic-ellipse';
+  if (participantCount === 3) return 'triangle';
+  if (participantCount === 4) return 'circle';
+  if (participantCount <= 8) return 'horizontal-ellipse';
+  return 'serpentine';
+}
+
+function pointOnCard(box: Box, toward: Point): Point {
+  const dx = toward.x - box.x;
+  const dy = toward.y - box.y;
+  const scale = 1 / Math.max(
+    Math.abs(dx) / Math.max(1, box.width / 2),
+    Math.abs(dy) / Math.max(1, box.height / 2),
+  );
+  return { x: box.x + dx * scale, y: box.y + dy * scale };
+}
+
+const pathMidpoint = (from: Point, to: Point): Point => ({
+  x: (from.x + to.x) / 2,
+  y: (from.y + to.y) / 2,
+});
+
+const rotation = (from: Point, to: Point): number =>
+  Math.atan2(to.y - from.y, to.x - from.x) * 180 / Math.PI;
+
+function ellipsePoint(center: Point, rx: number, ry: number, angle: number, tilt = 0): Point {
+  const x = rx * Math.cos(angle);
+  const y = ry * Math.sin(angle);
+  const cosine = Math.cos(tilt);
+  const sine = Math.sin(tilt);
   return {
-    path: `M ${a.x} ${ay} C ${a.x} ${peakY}, ${b.x} ${peakY}, ${b.x} ${by}`,
-    mid: { x: (a.x + b.x) / 2, y: peakY },
-    top: peakY - 26,
+    x: center.x + x * cosine - y * sine,
+    y: center.y + x * sine + y * cosine,
   };
 }
 
-// ─── Ring circle geometry ────────────────────────────────────────────────────
-// A multi-member ring renders as a literal circle: the full circle IS the loop
-// lane (drawn dashed under the cards — the old ring fold failed precisely
-// because the circle was never drawn, leaving 3 cards on an invisible circle
-// to read as a triangle), members sit on it clockwise in execution order with
-// the entry at 12 o'clock, chevrons on the rim give direction, and the center
-// carries the loop glyph / turn counter.
-
-/** Radius so adjacent member cards on the circle keep `gap` px between their
- *  centers' chord beyond one card width. */
-export function ringCircleRadius(n: number, cardW: number, gap = 90, minR = 120): number {
-  if (n <= 1) return 0;
-  return Math.max(minR, (cardW + gap) / (2 * Math.sin(Math.PI / n)));
-}
-
-/** Member centers on the circle: entry (index 0) at 12 o'clock, clockwise in
- *  execution order. */
-export function ringCirclePositions(
-  n: number,
-  center: { x: number; y: number },
-  radius: number,
-): { x: number; y: number }[] {
-  const out: { x: number; y: number }[] = [];
-  for (let i = 0; i < n; i++) {
-    const t = -Math.PI / 2 + (i * 2 * Math.PI) / n;
-    out.push({ x: center.x + radius * Math.cos(t), y: center.y + radius * Math.sin(t) });
-  }
-  return out;
-}
-
-/** Points on the rim between consecutive members (member i → i+1), at
- *  `fraction` of the angular step (0.5 = halfway). `rotDeg` is the clockwise
- *  tangent direction at that point — the rotation for a direction chevron. */
-export function ringCircleWaypoints(
-  n: number,
-  center: { x: number; y: number },
-  radius: number,
-  fraction = 0.5,
-): { x: number; y: number; rotDeg: number }[] {
-  const out: { x: number; y: number; rotDeg: number }[] = [];
-  for (let i = 0; i < n; i++) {
-    const t = -Math.PI / 2 + ((i + fraction) * 2 * Math.PI) / n;
-    out.push({
-      x: center.x + radius * Math.cos(t),
-      y: center.y + radius * Math.sin(t),
-      rotDeg: (t * 180) / Math.PI + 90,
-    });
-  }
-  return out;
-}
-
-/** Bounding box a ring circle needs in the layout: the circle plus card
- *  extents plus rim-chip overhang. */
-export function ringCircleBlock(
-  radius: number,
-  cardW: number,
-  cardH: number,
-): { width: number; height: number } {
-  return { width: 2 * radius + cardW + 48, height: 2 * radius + cardH + 48 };
-}
-
-/** A loop arc's horizontal span on the laid-out canvas. */
-export interface ArcSpan {
-  id: string;
-  lo: number;
-  hi: number;
+function geometryBounds(points: readonly Point[], boxes: readonly Box[]): Box {
+  const minX = Math.min(
+    ...points.map((point) => point.x),
+    ...boxes.map((box) => box.x - box.width / 2),
+  ) - 28;
+  const minY = Math.min(
+    ...points.map((point) => point.y),
+    ...boxes.map((box) => box.y - box.height / 2),
+  ) - 28;
+  const maxX = Math.max(
+    ...points.map((point) => point.x),
+    ...boxes.map((box) => box.x + box.width / 2),
+  ) + 28;
+  const maxY = Math.max(
+    ...points.map((point) => point.y),
+    ...boxes.map((box) => box.y + box.height / 2),
+  ) + 28;
+  return {
+    x: (minX + maxX) / 2,
+    y: (minY + maxY) / 2,
+    width: maxX - minX,
+    height: maxY - minY,
+  };
 }
 
 /**
- * Assign each loop arc a lane index so arcs whose horizontal spans overlap never
- * draw at the same height — the consumer raises an arc's peak by its lane so two
- * disjoint loops sharing a span read as distinct, staggered arcs. Greedy
- * interval colouring: a single ring (one span) is always lane 0, order-
- * independent; non-overlapping spans reuse lane 0; overlapping spans climb.
+ * Build count-selected geometry from fixed authored inputs. `measuredWidth`
+ * and runtime state are intentionally absent, so neither can rotate, stretch,
+ * reorder, or substitute a Loop silhouette.
  */
-export function assignArcLanes(arcs: ArcSpan[]): Map<string, number> {
-  const lanes = new Map<string, number>();
-  // Stable order: leftmost start first, then by id so equal starts are
-  // deterministic regardless of input edge order.
-  const sorted = [...arcs].sort((a, b) => a.lo - b.lo || (a.id < b.id ? -1 : 1));
-  const laneEnds: number[] = [];
-  for (const s of sorted) {
-    let lane = laneEnds.findIndex((end) => end <= s.lo);
-    if (lane === -1) {
-      lane = laneEnds.length;
-      laneEnds.push(s.hi);
-    } else {
-      laneEnds[lane] = s.hi;
-    }
-    lanes.set(s.id, lane);
+export function buildLoopLaneGeometry(
+  lane: RingLane,
+  memberBoxes: ReadonlyMap<string, Box>,
+  center: Point,
+): LoopLaneGeometry {
+  const boxes = lane.members.map((member) => memberBoxes.get(member)!);
+  const maxWidth = Math.max(...boxes.map((box) => box.width));
+  const maxHeight = Math.max(...boxes.map((box) => box.height));
+  const silhouette = loopSilhouette(lane.members.length);
+  const memberPositions = new Map<string, Point>();
+  const guidePoints: Point[] = [];
+  const segmentGuides: Point[][] = [];
+
+  if (silhouette === 'self-loop') {
+    memberPositions.set(lane.members[0], center);
+  } else if (silhouette === 'triangle') {
+    const rx = Math.max(230, maxWidth * 1.25);
+    const ry = Math.max(150, maxHeight * 2.2);
+    const points = [
+      { x: center.x, y: center.y - ry },
+      { x: center.x + rx, y: center.y + ry },
+      { x: center.x - rx, y: center.y + ry },
+    ];
+    lane.members.forEach((member, index) => memberPositions.set(member, points[index]));
+  } else if (silhouette === 'serpentine') {
+    const columns = 4;
+    const gapX = maxWidth + 76;
+    const gapY = maxHeight + 94;
+    const rows = Math.ceil(lane.members.length / columns);
+    lane.members.forEach((member, index) => {
+      const row = Math.floor(index / columns);
+      const offset = index % columns;
+      const count = Math.min(columns, lane.members.length - row * columns);
+      const column = row % 2 === 0 ? offset : count - 1 - offset;
+      memberPositions.set(member, {
+        x: center.x + (column - (columns - 1) / 2) * gapX,
+        y: center.y + (row - (rows - 1) / 2) * gapY,
+      });
+    });
+  } else {
+    const isCircle = silhouette === 'circle';
+    const isItalic = silhouette === 'italic-ellipse';
+    const rx = isCircle
+      ? Math.max(210, maxWidth * 1.25)
+      : isItalic
+        ? Math.max(230, maxWidth * 1.35)
+        : Math.max(330, maxWidth * 1.8);
+    const ry = isCircle ? rx : Math.max(130, maxHeight * 2);
+    const tilt = isItalic ? -Math.PI / 14 : 0;
+    const start = isItalic ? -5 * Math.PI / 6 : -Math.PI / 2;
+    lane.members.forEach((member, index) => {
+      const angle = start + index * 2 * Math.PI / lane.members.length;
+      memberPositions.set(member, ellipsePoint(center, rx, ry, angle, tilt));
+    });
+    lane.members.forEach((_, index) => {
+      const angle = start + (index + 0.5) * 2 * Math.PI / lane.members.length;
+      segmentGuides[index] = [ellipsePoint(center, rx, ry, angle, tilt)];
+    });
   }
-  return lanes;
+
+  const positionedBoxes = lane.members.map((member, index) => ({
+    ...boxes[index],
+    ...memberPositions.get(member)!,
+  }));
+
+  const segments: LoopSegmentGeometry[] = [];
+  if (silhouette === 'self-loop') {
+    const box = positionedBoxes[0];
+    const top = box.y - box.height / 2;
+    const rise = Math.max(72, box.height + 28);
+    const from = { x: box.x - Math.min(28, box.width / 4), y: top };
+    const to = { x: box.x + Math.min(28, box.width / 4), y: top };
+    const left = { x: box.x - box.width / 2 - 48, y: top - rise };
+    const right = { x: box.x + box.width / 2 + 48, y: top - rise };
+    const mid = { x: box.x, y: top - rise };
+    guidePoints.push(from, left, right, to, mid);
+    segments.push({
+      edgeId: lane.edgeIds[0],
+      path: `M ${from.x} ${from.y} C ${left.x} ${left.y}, ${right.x} ${right.y}, ${to.x} ${to.y}`,
+      mid,
+      rotDeg: 0,
+    });
+  } else {
+    lane.members.forEach((_member, index) => {
+      const nextIndex = (index + 1) % lane.members.length;
+      const fromBox = positionedBoxes[index];
+      const toBox = positionedBoxes[nextIndex];
+      let guides = segmentGuides[index] ?? [];
+      if (silhouette === 'serpentine' && nextIndex === 0) {
+        const left = Math.min(...positionedBoxes.map((box) => box.x - box.width / 2)) - 54;
+        const top = positionedBoxes[0].y - positionedBoxes[0].height / 2 - 54;
+        guides = [
+          { x: left, y: fromBox.y },
+          { x: left, y: top },
+          { x: positionedBoxes[0].x, y: top },
+        ];
+      }
+      const firstGuide = guides[0] ?? { x: toBox.x, y: toBox.y };
+      const lastGuide = guides[guides.length - 1] ?? { x: fromBox.x, y: fromBox.y };
+      const from = pointOnCard(fromBox, firstGuide);
+      const to = pointOnCard(toBox, lastGuide);
+      const points = [from, ...guides, to];
+      guidePoints.push(...points);
+      const path = guides.length === 1 && silhouette !== 'triangle' && silhouette !== 'serpentine'
+        ? `M ${from.x} ${from.y} Q ${guides[0].x} ${guides[0].y} ${to.x} ${to.y}`
+        : points.map((point, pointIndex) =>
+            `${pointIndex === 0 ? 'M' : 'L'} ${point.x} ${point.y}`
+          ).join(' ');
+      const middleIndex = Math.floor((points.length - 1) / 2);
+      const mid = pathMidpoint(points[middleIndex], points[middleIndex + 1]);
+      segments.push({
+        edgeId: lane.edgeIds[index],
+        path,
+        mid,
+        rotDeg: rotation(points[middleIndex], points[middleIndex + 1]),
+      });
+    });
+  }
+
+  const path = segments.map((segment) => segment.path).join(' ');
+  const chevronSegments = segments.filter((_, index) =>
+    lane.members.length <= 4
+    || index === 0
+    || index === segments.length - 1
+    || (silhouette === 'serpentine' && (index + 1) % 4 === 0)
+  );
+  const bounds = geometryBounds(guidePoints, positionedBoxes);
+  const controlPoint = silhouette === 'self-loop'
+    ? { x: center.x, y: bounds.y - bounds.height / 2 + 44 }
+    : center;
+
+  return {
+    silhouette,
+    center,
+    controlPoint,
+    bounds,
+    memberPositions,
+    segments,
+    path,
+    hitPath: path,
+    chevrons: chevronSegments.map((segment) => ({ ...segment.mid, rotDeg: segment.rotDeg })),
+  };
+}
+
+export function formatLoopControlFact(alias: string, facts: LoopControlFacts = {}): string {
+  const prefix = facts.terminalCause ? `${alias} · ${facts.terminalCause}` : `↻ ${alias}`;
+  if (facts.turn == null) return prefix;
+  return `${prefix} · turn ${facts.turn}${facts.cap == null ? '' : ` / ${facts.cap}`}`;
 }

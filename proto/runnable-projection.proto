@@ -26,9 +26,9 @@ import "workflow-definition.proto";
 // The runnable-fidelity projection of one workflow instance's graph plus the
 // task specs its resumed nodes re-execute against.
 message RunnableProjection {
-  // Task specs — each carries its own `id`, so the list is lossless against the
-  // internal id-keyed map. Reuses the one wire model of a task, so `nix_args`,
-  // `loop_participant`, and `input_sources` survive.
+  // Task specs in definition-authored order. This repeated field remains the
+  // ordering authority through archive persistence and replay rehydration.
+  // Reuses the one wire model so run-fidelity fields survive.
   repeated tickr.workflow.TaskDefinition tasks = 1;
   // The runnable graph with its runtime overlays.
   RunnableGraph graph = 2;

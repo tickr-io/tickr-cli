@@ -555,6 +555,20 @@ export function InstanceDetailPage() {
               snapshot={inst.data}
               selectedVersion={selectedVersion}
               onSelectVersion={setSelectedVersion}
+              freshness={{
+                updatedAt: inst.dataUpdatedAt || Date.now(),
+                errorLabel: inst.error
+                  ? inst.error instanceof ApiError
+                    ? `HTTP ${inst.error.status}`
+                    : inst.error instanceof Error
+                      ? inst.error.name
+                      : 'Refresh error'
+                  : null,
+                refreshing: inst.isFetching,
+                onRetry: () => {
+                  void inst.refetch();
+                },
+              }}
             />
           ) : (
             !inst.error && <TableLoading rows={4} cols={3} />

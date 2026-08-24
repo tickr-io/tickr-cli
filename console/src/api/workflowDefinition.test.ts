@@ -43,14 +43,14 @@ describe('normalizeWorkflowDefinition', () => {
 
     expect(normalized.status).toBe('Active');
     expect(normalized.trigger).toBe('FireNow');
-    expect(normalized.tasks).toEqual({
-      'task-a': expect.objectContaining({
+    expect(normalized.tasks).toEqual([
+      expect.objectContaining({
         id: 'task-a',
         task_type: 'SensorTask',
         emits: [{ signal: 'failed', kind: 'on-failure' }],
       }),
-      'task-b': expect.objectContaining({ id: 'task-b', task_type: 'ShadowTask' }),
-    });
+      expect.objectContaining({ id: 'task-b', task_type: 'ShadowTask' }),
+    ]);
     expect(normalized.task_graph).toEqual(
       expect.objectContaining({
         edges: {
@@ -74,11 +74,11 @@ describe('normalizeWorkflowDefinition', () => {
     ]);
   });
 
-  it('is idempotent for the retained map and named-enum representation', () => {
+  it('is idempotent for the ordered named-enum representation', () => {
     const definition = {
       status: 'Inactive',
       trigger: { Cron: '0 * * * *' },
-      tasks: { a: { id: 'a', name: 'task', task_type: 'RegularTask' } },
+      tasks: [{ id: 'a', name: 'task', task_type: 'RegularTask' }],
       task_graph: {
         edges: {
           e: { id: 'e', kind: 'Control', sources: ['a'], targets: ['a'], gates: [] },
@@ -87,5 +87,14 @@ describe('normalizeWorkflowDefinition', () => {
     };
 
     expect(normalizeWorkflowDefinition(definition)).toEqual(definition);
+  });
+
+  it('rejects an object-shaped task collection instead of inventing order', () => {
+    expect(() =>
+      normalizeWorkflowDefinition({
+        tasks: { a: { id: 'a', name: 'task' } },
+        task_graph: { edges: {} },
+      }),
+    ).toThrow('workflow definition tasks must be an ordered list');
   });
 });

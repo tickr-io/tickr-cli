@@ -89,25 +89,29 @@ function normalizeEmit(value: unknown): unknown {
 
 /**
  * Convert the canonical protobuf JSON representation returned by the API into
- * the id-keyed, named-enum view consumed by the Console's definition and graph
- * renderers. The function is deliberately idempotent so retained historical
- * definitions in the older map/string representation keep rendering.
+ * the named-enum view consumed by the Console's definition and graph renderers.
+ * The protobuf Task list remains an array because its sequence is authored
+ * data, not a map-canonicalization detail.
  */
 export function normalizeWorkflowDefinition(value: unknown): JsonObject {
   const definition = object(value) ?? {};
 
-  const tasks = Object.fromEntries(
-    Object.entries(keyedById(definition.tasks)).map(([id, task]) => [
-      id,
-      {
-        ...task,
-        ...(typeof task.task_type === 'number'
-          ? { task_type: TASK_TYPE[task.task_type] ?? task.task_type }
-          : {}),
-        ...(Array.isArray(task.emits) ? { emits: task.emits.map(normalizeEmit) } : {}),
-      },
-    ]),
-  );
+  if (!Array.isArray(definition.tasks)) {
+    throw new Error('workflow definition tasks must be an ordered list');
+  }
+  const tasks = definition.tasks.map((value, index) => {
+    const task = object(value);
+    if (!task || typeof task.id !== 'string') {
+      throw new Error(`workflow definition task at index ${index} has no identity`);
+    }
+    return {
+      ...task,
+      ...(typeof task.task_type === 'number'
+        ? { task_type: TASK_TYPE[task.task_type] ?? task.task_type }
+        : {}),
+      ...(Array.isArray(task.emits) ? { emits: task.emits.map(normalizeEmit) } : {}),
+    };
+  });
 
   const graph = object(definition.task_graph) ?? {};
   const edges = Object.fromEntries(

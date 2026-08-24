@@ -1,608 +1,1021 @@
-/**
- * The one graph layout engine, shared by BOTH the static definition graph
- * (`TaskGraphTab`) and the live instance graph (`InstanceGraphTab`). Given a
- * pure-topology input — layout nodes/edges, render edges, detected loop rings
- * and linear chains — it runs the collapse → dagre → expand pipeline once and
- * returns node positions, ring circles, serpentine connector paths, loop-arc
- * lanes and the canvas size. The two tabs differ only in how they PAINT the
- * result (static kind vs live state), never in how it is laid out — so a long
- * spine folds into the same serpentine, and a loop into the same circle, on
- * both surfaces. Before this module the two tabs hand-copied the pipeline and
- * had drifted: chain folding lived only in the definition tab.
- */
-
-import dagre from '@dagrejs/dagre';
 import {
-  chainColumns,
-  serpentineBlockSize,
-  serpentineConnectors,
-  serpentinePositions,
-  type Cell,
-  type ChainFold,
-  type SerpKind,
-} from './hyperGraph';
-import {
-  assignArcLanes,
-  loopArcPath,
-  ringCircleBlock,
-  ringCirclePositions,
-  ringCircleRadius,
-  ringCircleWaypoints,
-  type ArcSpan,
+  buildLoopLaneGeometry,
   type Box,
+  type LoopLaneGeometry,
   type RingLane,
 } from './loopLane';
-import type { PredicateDecision } from './predicateBranches';
+import type { FlowDiagnostic, FlowRoute, FlowTopology } from './flowModel';
+import type { SerpKind } from './hyperGraph';
 
 export const TASK_W = 178;
 export const TASK_H = 54;
 export const JUNCTION = 20;
-const DECISION_W = 58;
-const DECISION_H = 28;
-const SERP_GAP_X = 56;
-const SERP_GAP_Y = 48;
-const SERP_TURN = 42;
-const SERP_TURN_R = 15;
 export const CHAIN_MIN = 5;
-const CELL: Cell = { w: TASK_W, h: TASK_H, gapX: SERP_GAP_X, gapY: SERP_GAP_Y };
+const PREDICATE_DECISION_SIZE = 34;
+const GATE_BADGE_WIDTH = 168;
+const GATE_BADGE_HEIGHT = 28;
+const GATE_BADGE_GAP = 4;
+
+const MIN_CARD_W = 160;
+const MIN_CARD_H = 54;
+const GAP_X = 56;
+const GAP_Y = 76;
+const MARGIN = 24;
+const ROUTE_CLEARANCE = 10;
+const ROUTE_TRACK_GAP = 14;
+const LABEL_GAP = 18;
+const HIT_WIDTH = 12;
+const BRIDGE_RADIUS = 6;
 
 export type { Box } from './loopLane';
 
-/** SVG path + a label midpoint. Ring steps carry an empty path (the circle
- *  draws them) and only the chip-anchor midpoint. */
+export type PortSide = 'north' | 'east' | 'south' | 'west';
+
+export interface Point {
+  x: number;
+  y: number;
+}
+
 export interface Seg {
   path: string;
-  mid: { x: number; y: number };
+  mid: Point;
   serpKind?: SerpKind;
 }
 
-/** One loop ring, expanded to a circle. `backEdgeId` lets a live consumer look
- *  up the turn counter for the ring; the static consumer ignores it. */
-export interface RingLayout {
-  center: { x: number; y: number };
-  r: number;
-  members: string[];
-  edgeIds: string[];
-  chevrons: { x: number; y: number; rotDeg: number }[];
-  backEdgeId: string;
+export interface CardFootprint {
+  width: number;
+  height: number;
 }
 
-export interface DecisionRailArmLayout {
+export interface PerimeterPort extends Point {
+  id: string;
+  nodeId: string;
+  routeId: string;
+  role: 'source' | 'target';
+  side: PortSide;
+}
+
+export interface LabelCell extends Box {
+  routeId: string;
+  text: string;
+}
+
+export interface RouteBridge extends Point {
+  radius: number;
+}
+
+export interface RouteGeometry extends Seg {
+  id: string;
+  hyperEdgeId: string;
+  from: string;
+  to: string;
+  points: Point[];
+  sourcePort: PerimeterPort;
+  targetPort: PerimeterPort;
+  hitPath: string;
+  hitWidth: number;
+  bridges: RouteBridge[];
+  label?: LabelCell;
+}
+
+export interface JunctionGeometry extends Box {
+  id: string;
+  hyperEdgeId: string;
+  ports: PerimeterPort[];
+}
+
+export interface FitBounds {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+  width: number;
+  height: number;
+}
+
+export interface GraphLayoutDiagnostic {
+  code: 'cyclic-topology' | 'unroutable-edge';
+  message: string;
+  subjectId?: string;
+}
+
+export interface RingLayout extends RingLane, LoopLaneGeometry {}
+
+export interface PredicateDecisionArmLayout {
   edgeId: string;
   target: string;
-  path: string;
-  mid: { x: number; y: number };
   label: string;
   expression: string;
   state?: string;
 }
 
-export interface DecisionRailLayout {
+export interface PredicateDecisionLayout {
   id: string;
   source: string;
   routingVar: string;
   alias: string;
-  marker: { x: number; y: number };
-  sourcePath: string;
-  spinePath: string;
-  arms: DecisionRailArmLayout[];
-}
-
-/** Minimal render-edge shape the layout needs: the id keys ring steps and arc
- *  lanes; `loopArc` marks an over-the-top arc kept out of the dagre layout. */
-export interface LayoutEdgeInput {
-  id: string;
-  from: string;
-  to: string;
-  isLoop?: boolean;
-  loopArc?: boolean;
+  marker: Point;
+  sourceRouteId: string;
+  arms: PredicateDecisionArmLayout[];
 }
 
 export interface GraphLayoutInput {
-  /** All layout-graph node ids (tasks + synthetic junctions). */
-  nodes: string[];
-  /** The acyclic layout edges dagre ranks (loop back-edges excluded). */
-  layoutEdges: { from: string; to: string }[];
-  /** Render edges — for ring-step detection, serpentine keying, arc drawing. */
-  renderEdges: LayoutEdgeInput[];
-  /** Detected loop rings (multi-member ones fold into circles). */
-  ringLanes: RingLane[];
-  /** Detected linear chains (fold into serpentine blocks). */
-  chains: ChainFold[];
-  /** Simple predicate forks collapsed into display-only decision rails. */
-  decisions?: PredicateDecision[];
-  /** Which layout nodes are synthetic hyperedge junctions (sized small). */
-  junctionIds: Set<string>;
-  /** Real footprint per junction, keyed by junction id. A gated junction
-   * renders as a wide gate-chip pill, so it is sized to that pill (not the 20px
-   * dot) — dagre reserves the room AND edge touchdowns land on the pill's actual
-   * perimeter, spread across it, instead of piling onto the centre. Ungated
-   * junctions fall back to the dot. */
-  junctionBox?: Map<string, { width: number; height: number }>;
+  topology: FlowTopology;
+  measuredWidth: number;
+  cardFootprints?: ReadonlyMap<string, CardFootprint>;
+  junctionFootprints?: ReadonlyMap<string, CardFootprint>;
 }
 
 export interface GraphLayout {
   pos: Record<string, Box>;
+  cards: ReadonlyMap<string, Box>;
+  ports: readonly PerimeterPort[];
+  junctions: readonly JunctionGeometry[];
+  routes: ReadonlyMap<string, RouteGeometry>;
+  labels: ReadonlyMap<string, LabelCell>;
+  fitBounds: FitBounds;
+  diagnostics: ReadonlyArray<FlowDiagnostic | GraphLayoutDiagnostic>;
   width: number;
   height: number;
-  arcLanes: Map<string, number>;
   rings: RingLayout[];
-  /** Display-only decision rail geometry shared by both graph painters. */
-  decisionRails: DecisionRailLayout[];
-  /** Serpentine connector paths + ring-step chip anchors, keyed by edge id. */
+  predicateDecisions: PredicateDecisionLayout[];
   internalSeg: Map<string, Seg>;
-  /** Edge ids that are a ring step — drawn by the circle, never as a path. */
   ringStepIds: Set<string>;
-  /** Routed paths for plain (non-fold, non-arc) edges: fan-spread where several
-   * edges share an endpoint, bowed around a loop ring when one endpoint sits on
-   * it. Keyed by edge id; a consumer falls back to a plain bezier on a miss. */
   edgeRoutes: Map<string, Seg>;
+  arcLanes: Map<string, number>;
 }
 
-/** Estimate a gated junction's footprint from its gate-chip label(s), mirroring
- *  the `.hg-gate` CSS (mono ~11px, leading icon, 10px side padding, capped at the
- *  168px max-width) so the layout reserves the pill's real width — chips lay out
- *  side by side, so multiple gates sum. Height covers one chip row. */
-export function gateChipBox(labels: string[]): { width: number; height: number } {
-  const chip = (t: string) => Math.min(176, 52 + t.length * 6.4);
-  const width = labels.reduce((s, t) => s + chip(t), 0) + Math.max(0, labels.length - 1) * 6;
-  return { width: Math.max(width, JUNCTION), height: 30 };
-}
-
-/** SVG path + label midpoint for a serpentine connector between member centers
- *  `a`→`b`. Bypasses the plain bezier's left-to-right assumption so R→L rows and
- *  the vertical U-bend turns draw correctly. */
-export function serpSegment(
-  kind: SerpKind,
-  a: { x: number; y: number },
-  b: { x: number; y: number },
-): Seg {
-  const hw = TASK_W / 2;
-  if (kind === 'h-lr') {
-    const ax = a.x + hw;
-    const bx = b.x - hw;
-    const d = Math.max(18, (bx - ax) * 0.4);
-    return { path: `M ${ax} ${a.y} C ${ax + d} ${a.y}, ${bx - d} ${b.y}, ${bx} ${b.y}`, mid: { x: (ax + bx) / 2, y: (a.y + b.y) / 2 } };
-  }
-  if (kind === 'h-rl') {
-    const ax = a.x - hw;
-    const bx = b.x + hw;
-    const d = Math.max(18, (ax - bx) * 0.4);
-    return { path: `M ${ax} ${a.y} C ${ax - d} ${a.y}, ${bx + d} ${b.y}, ${bx} ${b.y}`, mid: { x: (ax + bx) / 2, y: (a.y + b.y) / 2 } };
-  }
-  // A serpentine row-turn: the two members are stacked (same x), so the
-  // connector is a rounded U bulging out past the row end — exit the near member
-  // horizontally, round down the outside, round back into the far member
-  // horizontally with the arrow landing head-on. The straight verticals with
-  // arc corners read unmistakably as "the row folds here" (a shallow bezier hook
-  // did not). `r` clamps to the vertical half-span so short folds stay smooth.
-  const r = Math.min(SERP_TURN_R, Math.abs(b.y - a.y) / 2);
-  if (kind === 'turn-r') {
-    const ax = a.x + hw;
-    const px = Math.max(ax, b.x + hw) + SERP_TURN;
-    return {
-      path: `M ${ax} ${a.y} L ${px - r} ${a.y} Q ${px} ${a.y} ${px} ${a.y + r} L ${px} ${b.y - r} Q ${px} ${b.y} ${px - r} ${b.y} L ${b.x + hw} ${b.y}`,
-      mid: { x: px, y: (a.y + b.y) / 2 },
-    };
-  }
-  // turn-l
-  const ax = a.x - hw;
-  const px = Math.min(ax, b.x - hw) - SERP_TURN;
+export function gateChipBox(labels: string[]): CardFootprint {
   return {
-    path: `M ${ax} ${a.y} L ${px + r} ${a.y} Q ${px} ${a.y} ${px} ${a.y + r} L ${px} ${b.y - r} Q ${px} ${b.y} ${px + r} ${b.y} L ${b.x - hw} ${b.y}`,
-    mid: { x: px, y: (a.y + b.y) / 2 },
+    width: Math.max(
+      JUNCTION,
+      labels.length * GATE_BADGE_WIDTH + Math.max(0, labels.length - 1) * GATE_BADGE_GAP,
+    ),
+    height: GATE_BADGE_HEIGHT,
   };
 }
 
-/** Boundary point of a node's box toward (tx,ty) plus the unit exit direction —
- *  lets an edge leave a node toward its actual neighbour instead of always the
- *  right edge, so loop fan-in legs and off-axis edges stay tidy. */
-function boundary(c: Box, tx: number, ty: number) {
-  let dx = tx - c.x;
-  let dy = ty - c.y;
-  const L = Math.hypot(dx, dy) || 1;
-  dx /= L;
-  dy /= L;
-  const sx = dx !== 0 ? c.width / 2 / Math.abs(dx) : Infinity;
-  const sy = dy !== 0 ? c.height / 2 / Math.abs(dy) : Infinity;
-  const s = Math.min(sx, sy);
-  return { x: c.x + dx * s, y: c.y + dy * s, dx, dy };
-}
-
-/** A boundary-aware bezier between two positioned nodes. */
-export function bezier(pos: Record<string, Box>, from: string, to: string): Seg | null {
-  const a = pos[from];
-  const b = pos[to];
-  if (!a || !b) return null;
-  const s = boundary(a, b.x, b.y);
-  const e = boundary(b, a.x, a.y);
-  const k = Math.max(22, Math.hypot(e.x - s.x, e.y - s.y) * 0.4);
+function taskFootprint(id: string, footprints?: ReadonlyMap<string, CardFootprint>): CardFootprint {
+  const footprint = footprints?.get(id);
   return {
-    path: `M ${s.x} ${s.y} C ${s.x + s.dx * k} ${s.y + s.dy * k}, ${e.x + e.dx * k} ${e.y + e.dy * k}, ${e.x} ${e.y}`,
-    mid: { x: (s.x + e.x) / 2, y: (s.y + e.y) / 2 },
+    width: Math.max(MIN_CARD_W, footprint?.width ?? TASK_W),
+    height: Math.max(MIN_CARD_H, footprint?.height ?? TASK_H),
   };
 }
 
-/** A self-loop / non-ring loop edge as the shared over-the-top arc, lifted by
- *  its stagger lane. */
-export function loopArc(
-  pos: Record<string, Box>,
-  arcLanes: Map<string, number>,
-  id: string,
-  from: string,
-  to: string,
-) {
-  const a = pos[from];
-  const b = pos[to];
-  if (!a || !b) return null;
-  return loopArcPath(a, b, arcLanes.get(id) ?? 0);
+function stableTopologicalOrder(topology: FlowTopology): {
+  order: string[];
+  cyclic: string[];
+} {
+  const authored = topology.flow.tasks
+    .filter((task) => topology.flow.hyperNodes.some((node) => node.id === task.id))
+    .map((task) => task.id);
+  const authoredIndex = new Map(authored.map((id, index) => [id, index]));
+  const outgoing = new Map(authored.map((id) => [id, new Set<string>()]));
+  const indegree = new Map(authored.map((id) => [id, 0]));
+
+  const projectedLoopEdgeIds = new Set(topology.ringLanes.flatMap((lane) => lane.edgeIds));
+  for (const edge of topology.flow.hyperEdges) {
+    if (projectedLoopEdgeIds.has(edge.id)) continue;
+    if (edge.kind === 'loop') continue;
+    const sources = edge.sources.filter((id) => indegree.has(id));
+    const targets = edge.targets.filter((id) => indegree.has(id));
+    for (const source of sources) {
+      for (const target of targets) {
+        if (source === target || outgoing.get(source)!.has(target)) continue;
+        outgoing.get(source)!.add(target);
+        indegree.set(target, indegree.get(target)! + 1);
+      }
+    }
+  }
+
+  const ready = authored.filter((id) => indegree.get(id) === 0);
+  const order: string[] = [];
+  while (ready.length > 0) {
+    ready.sort((a, b) => authoredIndex.get(a)! - authoredIndex.get(b)!);
+    const next = ready.shift()!;
+    order.push(next);
+    for (const target of outgoing.get(next)!) {
+      const remaining = indegree.get(target)! - 1;
+      indegree.set(target, remaining);
+      if (remaining === 0) ready.push(target);
+    }
+  }
+  const placed = new Set(order);
+  const cyclic = authored.filter((id) => !placed.has(id));
+  return { order: [...order, ...cyclic], cyclic };
 }
 
-/**
- * Route the plain (non-fold, non-arc) edges with global awareness the per-edge
- * bezier lacks: (1) fan-spread — when several edges share a target (or source),
- * their attach points spread along that node's boundary, sorted by the opposite
- * endpoint's angle, so arrowheads fan out instead of stacking on one point; and
- * (2) loop bow — when exactly one endpoint sits on a loop ring, both control
- * points are pushed radially outward from that ring's centre, so the edge arcs
- * around the circle instead of slicing straight through it. Simple 1→1 edges
- * with no shared endpoint and no ring get the plain boundary bezier unchanged.
- */
-export function computeEdgeRoutes(
-  renderEdges: LayoutEdgeInput[],
-  pos: Record<string, Box>,
-  rings: RingLayout[],
-  ringStepIds: Set<string>,
-  internalSeg: Map<string, Seg>,
-): { routes: Map<string, Seg>; maxX: number; maxY: number } {
-  const memberCenter = new Map<string, { x: number; y: number }>();
-  for (const rg of rings) for (const m of rg.members) memberCenter.set(m, rg.center);
-
-  const plain = renderEdges.filter(
-    (e) => !e.loopArc && !ringStepIds.has(e.id) && !internalSeg.has(e.id) && pos[e.from] && pos[e.to],
+function placeTasks(
+  topology: FlowTopology,
+  measuredWidth: number,
+  footprints?: ReadonlyMap<string, CardFootprint>,
+): { pos: Record<string, Box>; columns: number; diagnostics: GraphLayoutDiagnostic[] } {
+  const availableWidth = Math.max(MIN_CARD_W + MARGIN * 2, Math.floor(measuredWidth || 900));
+  const topological = stableTopologicalOrder(topology);
+  const decisionsBySource = new Map<string, string[]>();
+  for (const decision of topology.decisions) {
+    const ids = decisionsBySource.get(decision.source) ?? [];
+    ids.push(decision.id);
+    decisionsBySource.set(decision.source, ids);
+  }
+  const order = topological.order.flatMap((id) => [
+    id,
+    ...(decisionsBySource.get(id) ?? []).sort((left, right) => left.localeCompare(right)),
+  ]);
+  const decisionIds = new Set(topology.decisions.map((decision) => decision.id));
+  const footprintFor = (id: string): CardFootprint =>
+    decisionIds.has(id)
+      ? { width: PREDICATE_DECISION_SIZE, height: PREDICATE_DECISION_SIZE }
+      : taskFootprint(id, footprints);
+  const widest = Math.max(MIN_CARD_W, ...order.map((id) => footprintFor(id).width));
+  const columns = Math.max(
+    1,
+    Math.floor((availableWidth - MARGIN * 2 + GAP_X) / (widest + GAP_X)),
   );
-  const angleFrom = (hub: string, other: string) =>
-    Math.atan2(pos[other].y - pos[hub].y, pos[other].x - pos[hub].x);
-  const inByTarget = new Map<string, LayoutEdgeInput[]>();
-  const outBySource = new Map<string, LayoutEdgeInput[]>();
-  for (const e of plain) {
-    if (!inByTarget.has(e.to)) inByTarget.set(e.to, []);
-    inByTarget.get(e.to)!.push(e);
-    if (!outBySource.has(e.from)) outBySource.set(e.from, []);
-    outBySource.get(e.from)!.push(e);
+  const rowHeights: number[] = [];
+  for (let index = 0; index < order.length; index += 1) {
+    const row = Math.floor(index / columns);
+    rowHeights[row] = Math.max(rowHeights[row] ?? 0, footprintFor(order[index]).height);
   }
-  for (const [hub, list] of inByTarget) list.sort((a, b) => angleFrom(hub, a.from) - angleFrom(hub, b.from));
-  for (const [hub, list] of outBySource) list.sort((a, b) => angleFrom(hub, a.to) - angleFrom(hub, b.to));
-
-  const SPREAD = 13;
-  const BOW = 44;
-  const routes = new Map<string, Seg>();
-  let maxX = 0;
-  let maxY = 0;
-  for (const e of plain) {
-    const A = pos[e.from];
-    const B = pos[e.to];
-    let s = boundary(A, B.x, B.y);
-    let t = boundary(B, A.x, A.y);
-    // Spread the entry among edges sharing this target (perpendicular to entry).
-    const inSibs = inByTarget.get(e.to)!;
-    if (inSibs.length > 1) {
-      const frac = inSibs.indexOf(e) - (inSibs.length - 1) / 2;
-      t = { x: t.x - t.dy * frac * SPREAD, y: t.y + t.dx * frac * SPREAD, dx: t.dx, dy: t.dy };
-    }
-    // Spread the exit among edges sharing this source.
-    const outSibs = outBySource.get(e.from)!;
-    if (outSibs.length > 1) {
-      const frac = outSibs.indexOf(e) - (outSibs.length - 1) / 2;
-      s = { x: s.x - s.dy * frac * SPREAD, y: s.y + s.dx * frac * SPREAD, dx: s.dx, dy: s.dy };
-    }
-    const k = Math.max(22, Math.hypot(t.x - s.x, t.y - s.y) * 0.4);
-    let c1x = s.x + s.dx * k;
-    let c1y = s.y + s.dy * k;
-    let c2x = t.x + t.dx * k;
-    let c2y = t.y + t.dy * k;
-    // Loop bow: exactly one endpoint on a ring → push controls radially outward.
-    const fromRing = memberCenter.get(e.from);
-    const toRing = memberCenter.get(e.to);
-    const cen = fromRing && !toRing ? fromRing : toRing && !fromRing ? toRing : undefined;
-    if (cen) {
-      let ox = (s.x + t.x) / 2 - cen.x;
-      let oy = (s.y + t.y) / 2 - cen.y;
-      const L = Math.hypot(ox, oy) || 1;
-      ox /= L;
-      oy /= L;
-      c1x += ox * BOW;
-      c1y += oy * BOW;
-      c2x += ox * BOW;
-      c2y += oy * BOW;
-    }
-    routes.set(e.id, {
-      path: `M ${s.x} ${s.y} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${t.x} ${t.y}`,
-      mid: { x: (s.x + t.x) / 2, y: (s.y + t.y) / 2 },
-    });
-    maxX = Math.max(maxX, s.x, t.x, c1x, c2x);
-    maxY = Math.max(maxY, s.y, t.y, c1y, c2y);
-  }
-  return { routes, maxX, maxY };
-}
-
-/**
- * Run the collapse → dagre → expand pipeline. Groups (linear chains and
- * multi-member loop rings) each collapse to one placeholder dagre lays out;
- * every placeholder then expands back — a chain into its serpentine grid, a
- * ring into its circle. Self-loop and non-ring loop arcs stay out of dagre and
- * are staggered into lanes with the whole layout pushed down so the highest arc
- * is not clipped.
- */
-export function computeGraphLayout(input: GraphLayoutInput): GraphLayout {
-  const {
-    nodes,
-    layoutEdges,
-    renderEdges,
-    ringLanes,
-    chains,
-    junctionIds,
-    junctionBox,
-    decisions = [],
-  } = input;
-  const decisionIds = new Set(decisions.map((decision) => decision.id));
-  const allNodes = [...nodes, ...decisionIds];
-
-  // Stage 1 — the groups to fold: chains (serpentine) and multi-member rings
-  // (circles). Ring members never chain-fold (chain detection excludes them).
-  type Group = { members: string[]; ring: boolean };
-  const groups: Group[] = [
-    ...chains.map((c) => ({ members: c.members, ring: false })),
-    ...ringLanes.filter((r) => r.members.length > 1).map((r) => ({ members: r.members, ring: true })),
-  ];
-  const memberToGroup = new Map<string, number>();
-  groups.forEach((grp, gi) => grp.members.forEach((m) => memberToGroup.set(m, gi)));
-  const placeholderId = (gi: number) => `grp:${groups[gi].members[0]}`;
-  const groupBox = (gi: number) => {
-    const { members, ring } = groups[gi];
-    const n = members.length;
-    return ring
-      ? ringCircleBlock(ringCircleRadius(n, TASK_W), TASK_W, TASK_H)
-      : serpentineBlockSize(n, chainColumns(n, CELL), CELL, SERP_TURN);
-  };
-
-  const renderEdgeByPair = new Map<string, string>();
-  for (const e of renderEdges) renderEdgeByPair.set(`${e.from} ${e.to}`, e.id);
-  // Ring-step edge ids — these draw as the circle, never as separate paths.
-  const ringStepIds = new Set<string>();
-  for (const r of ringLanes) {
-    if (r.members.length <= 1) continue;
-    r.members.forEach((m, i) => {
-      const id = renderEdgeByPair.get(`${m} ${r.members[(i + 1) % r.members.length]}`);
-      if (id) ringStepIds.add(id);
-    });
-  }
-
-  const g = new dagre.graphlib.Graph();
-  g.setGraph({ rankdir: 'LR', nodesep: 36, ranksep: 80, marginx: 24, marginy: 24 });
-  g.setDefaultEdgeLabel(() => ({}));
-
-  // Stage 2 — collapse: non-member nodes as-is; each group one placeholder. A
-  // gated junction is sized to its gate-chip pill (via junctionBox) so dagre
-  // reserves the room and edge touchdowns land on the pill's real perimeter.
-  // A predicate decision is a smaller display-only rank between its producer
-  // and mutually exclusive targets; it never becomes a runtime HyperNode.
-  for (const n of allNodes) {
-    if (memberToGroup.has(n)) continue;
-    const box = junctionIds.has(n)
-      ? junctionBox?.get(n) ?? { width: JUNCTION, height: JUNCTION }
-      : decisionIds.has(n)
-        ? { width: DECISION_W, height: DECISION_H }
-        : { width: TASK_W, height: TASK_H };
-    g.setNode(n, box);
-  }
-  groups.forEach((_, gi) => {
-    const box = groupBox(gi);
-    g.setNode(placeholderId(gi), { width: box.width, height: box.height });
+  const rowTop: number[] = [];
+  rowHeights.forEach((_, row) => {
+    rowTop[row] = row === 0 ? MARGIN : rowTop[row - 1] + rowHeights[row - 1] + GAP_Y;
   });
 
+  const pos: Record<string, Box> = {};
+  order.forEach((id, index) => {
+    const row = Math.floor(index / columns);
+    const offset = index % columns;
+    const countInRow = Math.min(columns, order.length - row * columns);
+    const column = row % 2 === 0 ? offset : countInRow - 1 - offset;
+    const footprint = footprintFor(id);
+    pos[id] = {
+      x: MARGIN + widest / 2 + column * (widest + GAP_X),
+      y: rowTop[row] + footprint.height / 2,
+      width: footprint.width,
+      height: footprint.height,
+    };
+  });
 
-  const decisionArmPairs = new Set(
-    decisions.flatMap((decision) =>
-      decision.arms.map((arm) => `${decision.source} ${arm.target}`),
-    ),
-  );
-  const skeletonEdges = layoutEdges.filter(
-    (edge) => !decisionArmPairs.has(`${edge.from} ${edge.to}`),
-  );
-  for (const decision of decisions) {
-    skeletonEdges.push({ from: decision.source, to: decision.id });
-    for (const arm of decision.arms) skeletonEdges.push({ from: decision.id, to: arm.target });
-  }
-  // Drop intra-group edges; reroute a member endpoint to its placeholder; dedupe.
-  const mapNode = (id: string) => (memberToGroup.has(id) ? placeholderId(memberToGroup.get(id)!) : id);
-  const seen = new Set<string>();
-  for (const e of skeletonEdges) {
-    const ca = memberToGroup.get(e.from);
-    const cb = memberToGroup.get(e.to);
-    if (ca !== undefined && ca === cb) continue; // internal — drawn inside the block
-    const from = mapNode(e.from);
-    const to = mapNode(e.to);
-    if (from === to) continue;
-    const key = `${from} ${to}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    g.setEdge(from, to);
-  }
+  return {
+    pos,
+    columns,
+    diagnostics: topological.cyclic.length > 0
+      ? [{
+          code: 'cyclic-topology',
+          message: `Ordinary topology contains a cycle through ${topological.cyclic.join(', ')}; authored order retained for truthful rendering`,
+        }]
+      : [],
+  };
+}
 
-  dagre.layout(g);
-
-  const p: Record<string, Box> = {};
-  for (const n of allNodes) {
-    if (memberToGroup.has(n)) continue;
-    const node = g.node(n);
-    if (node) p[n] = { x: node.x, y: node.y, width: node.width, height: node.height };
-  }
-
-  // Self-loop / non-ring arcs draw above dagre-placed nodes and outside its
-  // bounds; assign stagger lanes and push the layout down so the highest arc
-  // stays inside the canvas. Ring steps are excluded (their block reserves the
-  // room). Computed BEFORE expansion so member and circle coordinates are minted
-  // post-shift and never desync.
-  const arcSpans: ArcSpan[] = [];
-  for (const e of renderEdges) {
-    if (!e.loopArc || ringStepIds.has(e.id)) continue;
-    const a = p[e.from];
-    const b = p[e.to];
-    if (!a || !b) continue;
-    arcSpans.push({ id: e.id, lo: Math.min(a.x, b.x), hi: Math.max(a.x, b.x) });
-  }
-  const arcLanes = assignArcLanes(arcSpans);
-  let minTop = 0;
-  for (const e of renderEdges) {
-    if (!e.loopArc || ringStepIds.has(e.id)) continue;
-    const a = p[e.from];
-    const b = p[e.to];
-    if (!a || !b) continue;
-    minTop = Math.min(minTop, loopArcPath(a, b, arcLanes.get(e.id) ?? 0).top);
-  }
-  const offsetY = minTop < 8 ? 8 - minTop : 0;
-  if (offsetY) for (const id of Object.keys(p)) p[id] = { ...p[id], y: p[id].y + offsetY };
-
-  // Stage 3 — expand each placeholder into member positions: a ring into a
-  // circle (cards on the rim, gate-chip anchors + chevrons along it), a chain
-  // into the serpentine grid with its connector segments (keyed by the real
-  // render-edge id). A lookup miss is LOUD — silent degradation is how the old
-  // ring fold shipped broken unnoticed.
-  const internalSeg = new Map<string, Seg>();
+function placeRings(topology: FlowTopology, pos: Record<string, Box>): RingLayout[] {
   const rings: RingLayout[] = [];
-  groups.forEach((grp, gi) => {
-    const ph = g.node(placeholderId(gi));
-    if (!ph) return;
-    const phy = ph.y + offsetY;
-    const n = grp.members.length;
-    if (grp.ring) {
-      const lane = ringLanes.find((r) => r.members[0] === grp.members[0]);
-      const r = ringCircleRadius(n, TASK_W);
-      const center = { x: ph.x, y: phy };
-      const centers = ringCirclePositions(n, center, r);
-      grp.members.forEach((m, i) => {
-        p[m] = { x: centers[i].x, y: centers[i].y, width: TASK_W, height: TASK_H };
+  for (const lane of topology.ringLanes) {
+    const memberBoxes = new Map(
+      lane.members
+        .map((member) => [member, pos[member]] as const)
+        .filter((entry): entry is readonly [string, Box] => entry[1] != null),
+    );
+    if (memberBoxes.size !== lane.members.length) continue;
+
+    const desiredY = lane.members.reduce((sum, member) => sum + pos[member].y, 0)
+      / lane.members.length;
+    let center = { x: 0, y: desiredY };
+    let geometry = buildLoopLaneGeometry(lane, memberBoxes, center);
+    const top = geometry.bounds.y - geometry.bounds.height / 2;
+    center = {
+      x: MARGIN - (geometry.bounds.x - geometry.bounds.width / 2),
+      y: desiredY + Math.max(0, MARGIN - top),
+    };
+    geometry = buildLoopLaneGeometry(lane, memberBoxes, center);
+
+    const unrelated = Object.entries(pos)
+      .filter(([id]) => !lane.members.includes(id))
+      .map(([, box]) => box);
+    while (
+      [...geometry.memberPositions].some(([member, point]) =>
+        unrelated.some((box) => boxesIntersect({ ...pos[member], ...point }, box))
+      )
+    ) {
+      center = { ...center, y: center.y + geometry.bounds.height + GAP_Y };
+      geometry = buildLoopLaneGeometry(lane, memberBoxes, center);
+    }
+
+    for (const [member, point] of geometry.memberPositions) {
+      pos[member] = { ...pos[member], ...point };
+    }
+    rings.push({ ...lane, ...geometry });
+  }
+  return rings;
+}
+
+function placeJunctions(
+  topology: FlowTopology,
+  pos: Record<string, Box>,
+  footprints?: ReadonlyMap<string, CardFootprint>,
+): void {
+  for (const junction of topology.junctions) {
+    const owner = topology.flow.hyperEdges.find((edge) => edge.id === junction.hyperEdgeId);
+    if (!owner) continue;
+    const sourceBoxes = owner.sources.map((id) => pos[id]).filter((box): box is Box => box != null);
+    const targetBoxes = owner.targets.map((id) => pos[id]).filter((box): box is Box => box != null);
+    if (sourceBoxes.length === 0 || targetBoxes.length === 0) continue;
+    const footprint = footprints?.get(junction.id) ?? (junction.gates.length > 0
+      ? gateChipBox(junction.gates.map((gate) => gate.label))
+      : { width: JUNCTION, height: JUNCTION });
+    const sourceRight = Math.max(...sourceBoxes.map((box) => box.x + box.width / 2));
+    const sourceBottom = Math.max(...sourceBoxes.map((box) => box.y + box.height / 2));
+    const targetLeft = Math.min(...targetBoxes.map((box) => box.x - box.width / 2));
+    const targetTop = Math.min(...targetBoxes.map((box) => box.y - box.height / 2));
+    let x = (sourceRight + targetLeft) / 2;
+    let y = [...sourceBoxes, ...targetBoxes].reduce((sum, box) => sum + box.y, 0)
+      / (sourceBoxes.length + targetBoxes.length);
+    const candidate = { x, y, width: footprint.width, height: footprint.height };
+    const noHorizontalCorridor =
+      targetLeft - sourceRight < footprint.width + 4 * (ROUTE_CLEARANCE + 1);
+    if (
+      noHorizontalCorridor
+      || [...sourceBoxes, ...targetBoxes].some((box) =>
+        boxesIntersect(candidate, inflate(box, ROUTE_CLEARANCE))
+      )
+    ) {
+      x = sourceBoxes.reduce((sum, box) => sum + box.x, 0) / sourceBoxes.length;
+      const verticalCorridor = targetTop - sourceBottom;
+      y = verticalCorridor >= footprint.height + 4 * (ROUTE_CLEARANCE + 1)
+        ? (sourceBottom + targetTop) / 2
+        : sourceBottom
+          + footprint.height / 2
+          + 2 * (ROUTE_CLEARANCE + 1)
+          + ROUTE_TRACK_GAP;
+    }
+    pos[junction.id] = { x, y, width: footprint.width, height: footprint.height };
+  }
+}
+
+function inflate(box: Box, amount: number): Box {
+  return { ...box, width: box.width + amount * 2, height: box.height + amount * 2 };
+}
+
+function boxesIntersect(a: Box, b: Box): boolean {
+  return Math.abs(a.x - b.x) * 2 < a.width + b.width
+    && Math.abs(a.y - b.y) * 2 < a.height + b.height;
+}
+
+function sideToward(from: Box, to: Box): PortSide {
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
+  if (Math.abs(dx) >= Math.abs(dy)) return dx >= 0 ? 'east' : 'west';
+  return dy >= 0 ? 'south' : 'north';
+}
+
+function pointOnSide(box: Box, side: PortSide, offset: number): Point {
+  if (side === 'east') return { x: box.x + box.width / 2, y: box.y + offset };
+  if (side === 'west') return { x: box.x - box.width / 2, y: box.y + offset };
+  if (side === 'south') return { x: box.x + offset, y: box.y + box.height / 2 };
+  return { x: box.x + offset, y: box.y - box.height / 2 };
+}
+
+function routePorts(routes: FlowRoute[], pos: Record<string, Box>): PerimeterPort[] {
+  const declarations: Array<Omit<PerimeterPort, 'x' | 'y'> & { box: Box }> = [];
+  for (const route of routes) {
+    const source = pos[route.from];
+    const target = pos[route.to];
+    if (!source || !target) continue;
+    declarations.push({
+      id: `${route.from}:${route.id}:source`,
+      nodeId: route.from,
+      routeId: route.id,
+      role: 'source',
+      side: sideToward(source, target),
+      box: source,
+    });
+    declarations.push({
+      id: `${route.to}:${route.id}:target`,
+      nodeId: route.to,
+      routeId: route.id,
+      role: 'target',
+      side: sideToward(target, source),
+      box: target,
+    });
+  }
+
+  const groups = new Map<string, typeof declarations>();
+  for (const declaration of declarations) {
+    const key = `${declaration.nodeId}:${declaration.side}`;
+    const group = groups.get(key) ?? [];
+    group.push(declaration);
+    groups.set(key, group);
+  }
+
+  const ports: PerimeterPort[] = [];
+  for (const group of groups.values()) {
+    group.sort((a, b) => a.routeId.localeCompare(b.routeId) || a.role.localeCompare(b.role));
+    group.forEach((declaration, index) => {
+      const span = declaration.side === 'east' || declaration.side === 'west'
+        ? Math.max(0, declaration.box.height - 18)
+        : Math.max(0, declaration.box.width - 24);
+      const offset = group.length === 1 ? 0 : -span / 2 + span * index / (group.length - 1);
+      ports.push({ ...declaration, ...pointOnSide(declaration.box, declaration.side, offset), box: undefined } as PerimeterPort);
+    });
+  }
+  return ports;
+}
+
+function segmentIntersectsBox(a: Point, b: Point, box: Box): boolean {
+  const left = box.x - box.width / 2;
+  const right = box.x + box.width / 2;
+  const top = box.y - box.height / 2;
+  const bottom = box.y + box.height / 2;
+  if (a.y === b.y) {
+    return a.y > top && a.y < bottom && Math.max(a.x, b.x) > left && Math.min(a.x, b.x) < right;
+  }
+  if (a.x === b.x) {
+    return a.x > left && a.x < right && Math.max(a.y, b.y) > top && Math.min(a.y, b.y) < bottom;
+  }
+  return true;
+}
+
+function routeIsClear(points: Point[], obstacles: Box[]): boolean {
+  for (let index = 0; index < points.length - 1; index += 1) {
+    if (obstacles.some((box) => segmentIntersectsBox(points[index], points[index + 1], box))) return false;
+  }
+  return true;
+}
+
+function compactPoints(points: Point[]): Point[] {
+  const compacted: Point[] = [];
+  for (const point of points) {
+    const previous = compacted.at(-1);
+    if (previous && previous.x === point.x && previous.y === point.y) continue;
+    compacted.push(point);
+    while (compacted.length >= 3) {
+      const a = compacted.at(-3)!;
+      const b = compacted.at(-2)!;
+      const c = compacted.at(-1)!;
+      if ((a.x === b.x && b.x === c.x) || (a.y === b.y && b.y === c.y)) compacted.splice(-2, 1);
+      else break;
+    }
+  }
+  return compacted;
+}
+
+function polylinePath(points: Point[]): string {
+  return points.map((point, index) => `${index === 0 ? 'M' : 'L'} ${point.x} ${point.y}`).join(' ');
+}
+
+function midpoint(points: Point[]): Point {
+  const lengths = points.slice(0, -1).map((point, index) => Math.abs(points[index + 1].x - point.x) + Math.abs(points[index + 1].y - point.y));
+  const half = lengths.reduce((sum, length) => sum + length, 0) / 2;
+  let walked = 0;
+  for (let index = 0; index < lengths.length; index += 1) {
+    if (walked + lengths[index] >= half) {
+      const a = points[index];
+      const b = points[index + 1];
+      const fraction = lengths[index] === 0 ? 0 : (half - walked) / lengths[index];
+      return { x: a.x + (b.x - a.x) * fraction, y: a.y + (b.y - a.y) * fraction };
+    }
+    walked += lengths[index];
+  }
+  return points.at(-1) ?? { x: 0, y: 0 };
+}
+
+function visibilityPath(source: Point, target: Point, obstacles: Box[]): Point[] | null {
+  const xs = [...new Set([
+    source.x,
+    target.x,
+    ...obstacles.flatMap((box) => [
+      box.x - box.width / 2 - 1,
+      box.x + box.width / 2 + 1,
+    ]),
+  ])].sort((a, b) => a - b);
+  const ys = [...new Set([
+    source.y,
+    target.y,
+    ...obstacles.flatMap((box) => [
+      box.y - box.height / 2 - 1,
+      box.y + box.height / 2 + 1,
+    ]),
+  ])].sort((a, b) => a - b);
+  const key = (point: Point) => `${point.x}:${point.y}`;
+  const points = new Map<string, Point>();
+  for (const x of xs) {
+    for (const y of ys) {
+      const point = { x, y };
+      const insideObstacle = obstacles.some((box) => {
+        const left = box.x - box.width / 2;
+        const right = box.x + box.width / 2;
+        const top = box.y - box.height / 2;
+        const bottom = box.y + box.height / 2;
+        return x > left && x < right && y > top && y < bottom;
       });
-      const chipAt = ringCircleWaypoints(n, center, r, 0.5);
-      const edgeIds: string[] = [];
-      for (let i = 0; i < n; i++) {
-        const id = renderEdgeByPair.get(`${grp.members[i]} ${grp.members[(i + 1) % n]}`);
-        if (!id) {
-          console.warn(
-            `ring circle: no render edge for ${grp.members[i]} → ${grp.members[(i + 1) % n]}; its gate chip is dropped`,
-          );
+      if (!insideObstacle) points.set(key(point), point);
+    }
+  }
+
+  const adjacency = new Map<string, string[]>();
+  const connectVisible = (line: Point[]) => {
+    for (let index = 0; index < line.length - 1; index += 1) {
+      const a = line[index];
+      const b = line[index + 1];
+      if (!routeIsClear([a, b], obstacles)) continue;
+      const aKey = key(a);
+      const bKey = key(b);
+      adjacency.set(aKey, [...(adjacency.get(aKey) ?? []), bKey]);
+      adjacency.set(bKey, [...(adjacency.get(bKey) ?? []), aKey]);
+    }
+  };
+  for (const y of ys) {
+    connectVisible([...points.values()].filter((point) => point.y === y).sort((a, b) => a.x - b.x));
+  }
+  for (const x of xs) {
+    connectVisible([...points.values()].filter((point) => point.x === x).sort((a, b) => a.y - b.y));
+  }
+
+  const start = key(source);
+  const finish = key(target);
+  const queue = [start];
+  const previous = new Map<string, string | null>([[start, null]]);
+  while (queue.length > 0 && !previous.has(finish)) {
+    const current = queue.shift()!;
+    for (const next of adjacency.get(current) ?? []) {
+      if (previous.has(next)) continue;
+      previous.set(next, current);
+      queue.push(next);
+    }
+  }
+  if (!previous.has(finish)) return null;
+  const path: Point[] = [];
+  for (let cursor: string | null = finish; cursor != null; cursor = previous.get(cursor) ?? null) {
+    path.push(points.get(cursor) ?? (cursor === start ? source : target));
+  }
+  return compactPoints(path.reverse());
+}
+
+function routeConflictScore(points: Point[], existingRoutes: Point[][]): number {
+  let score = 0;
+  for (let index = 0; index < points.length - 1; index += 1) {
+    const a = points[index];
+    const b = points[index + 1];
+    for (const existing of existingRoutes) {
+      for (let existingIndex = 0; existingIndex < existing.length - 1; existingIndex += 1) {
+        const c = existing[existingIndex];
+        const d = existing[existingIndex + 1];
+        if (a.y === b.y && c.y === d.y && a.y === c.y) {
+          const overlap = Math.min(Math.max(a.x, b.x), Math.max(c.x, d.x))
+            - Math.max(Math.min(a.x, b.x), Math.min(c.x, d.x));
+          if (overlap > 0) score += 10;
           continue;
         }
-        edgeIds.push(id);
-        // Empty path: the circle draws the step; only the chip anchor is needed.
-        // The +26 cancels the badge renderer's fixed -26 offset so the chip
-        // centers on the rim.
-        internalSeg.set(id, { path: '', mid: { x: chipAt[i].x, y: chipAt[i].y + 26 } });
+        if (a.x === b.x && c.x === d.x && a.x === c.x) {
+          const overlap = Math.min(Math.max(a.y, b.y), Math.max(c.y, d.y))
+            - Math.max(Math.min(a.y, b.y), Math.min(c.y, d.y));
+          if (overlap > 0) score += 10;
+          continue;
+        }
+        const horizontalA = a.y === b.y;
+        const horizontalC = c.y === d.y;
+        if (horizontalA === horizontalC) continue;
+        const horizontalStart = horizontalA ? a : c;
+        const horizontalEnd = horizontalA ? b : d;
+        const verticalStart = horizontalA ? c : a;
+        const verticalEnd = horizontalA ? d : b;
+        const crosses =
+          verticalStart.x > Math.min(horizontalStart.x, horizontalEnd.x)
+          && verticalStart.x < Math.max(horizontalStart.x, horizontalEnd.x)
+          && horizontalStart.y > Math.min(verticalStart.y, verticalEnd.y)
+          && horizontalStart.y < Math.max(verticalStart.y, verticalEnd.y);
+        if (crosses) score += 1;
       }
-      rings.push({
-        center,
-        r,
-        members: grp.members,
-        edgeIds,
-        chevrons: ringCircleWaypoints(n, center, r, 0.25),
-        backEdgeId: lane?.backEdgeId ?? '',
-      });
-      return;
     }
-    const k = chainColumns(n, CELL);
-    const box = serpentineBlockSize(n, k, CELL, SERP_TURN);
-    const origin = { x: ph.x - box.width / 2 + SERP_TURN, y: phy - box.height / 2 };
-    const centers = serpentinePositions(n, k, origin, CELL);
-    grp.members.forEach((m, i) => {
-      p[m] = { x: centers[i].x, y: centers[i].y, width: TASK_W, height: TASK_H };
-    });
-    const kinds = serpentineConnectors(n, k);
-    for (let i = 0; i < n - 1; i++) {
-      const id = renderEdgeByPair.get(`${grp.members[i]} ${grp.members[i + 1]}`);
-      if (!id) {
-        console.warn(
-          `serpentine fold: no render edge for ${grp.members[i]} → ${grp.members[i + 1]}; falling back to a generic bezier`,
-        );
-        continue;
-      }
-      internalSeg.set(id, { ...serpSegment(kinds[i], centers[i], centers[i + 1]), serpKind: kinds[i] });
-    }
-  });
+  }
+  return score;
+}
 
-  // Canvas: dagre already sized for the placeholder boxes; grow defensively to
-  // cover expanded members and the arc offset.
-  const gr = g.graph();
-  let width = gr.width ?? 400;
-  let height = (gr.height ?? 200) + offsetY;
-  for (const id of Object.keys(p)) {
-    width = Math.max(width, p[id].x + p[id].width / 2 + 24);
-    height = Math.max(height, p[id].y + p[id].height / 2 + 24);
+function routePoints(
+  source: PerimeterPort,
+  target: PerimeterPort,
+  obstacles: Box[],
+  routeIndex: number,
+  existingRoutes: Point[][],
+): Point[] | null {
+  const outside = (port: PerimeterPort): Point => {
+    const distance = ROUTE_CLEARANCE + 1;
+    if (port.side === 'east') return { x: port.x + distance, y: port.y };
+    if (port.side === 'west') return { x: port.x - distance, y: port.y };
+    if (port.side === 'south') return { x: port.x, y: port.y + distance };
+    return { x: port.x, y: port.y - distance };
+  };
+  const sourceOutside = outside(source);
+  const targetOutside = outside(target);
+  const candidates: Point[][] = [];
+
+  if (
+    (sourceOutside.x === targetOutside.x || sourceOutside.y === targetOutside.y)
+    && routeIsClear([sourceOutside, targetOutside], obstacles)
+  ) {
+    candidates.push([sourceOutside, targetOutside]);
   }
 
-  // Route plain edges with fan-spread + loop-bow, then grow the canvas so a
-  // curve bowed outside the node extents is not clipped. Decision arms are
-  // omitted: their shared rail geometry below is their only rendered route.
-  const decisionEdgeIds = new Set(decisions.flatMap((decision) => decision.arms.map((arm) => arm.edgeId)));
-  const { routes: edgeRoutes, maxX, maxY } = computeEdgeRoutes(
-    renderEdges.filter((edge) => !decisionEdgeIds.has(edge.id)),
-    p,
-    rings,
-    ringStepIds,
-    internalSeg,
+  const lane = (routeIndex % 7 - 3) * ROUTE_TRACK_GAP;
+  const horizontalMid = Math.max(MARGIN, (sourceOutside.x + targetOutside.x) / 2 + lane);
+  const verticalMid = Math.max(MARGIN, (sourceOutside.y + targetOutside.y) / 2 + lane);
+  for (const candidate of [
+    [
+      sourceOutside,
+      { x: horizontalMid, y: sourceOutside.y },
+      { x: horizontalMid, y: targetOutside.y },
+      targetOutside,
+    ],
+    [
+      sourceOutside,
+      { x: sourceOutside.x, y: verticalMid },
+      { x: targetOutside.x, y: verticalMid },
+      targetOutside,
+    ],
+  ]) {
+    const compacted = compactPoints(candidate);
+    if (routeIsClear(compacted, obstacles)) candidates.push(compacted);
+  }
+
+  const bottom = Math.max(
+    sourceOutside.y,
+    targetOutside.y,
+    ...obstacles.map((box) => box.y + box.height / 2),
+  ) + GAP_Y / 2 + routeIndex * ROUTE_TRACK_GAP;
+  const fallback = compactPoints([
+    sourceOutside,
+    { x: sourceOutside.x, y: bottom },
+    { x: targetOutside.x, y: bottom },
+    targetOutside,
+  ]);
+  if (routeIsClear(fallback, obstacles)) candidates.push(fallback);
+  const visible = visibilityPath(sourceOutside, targetOutside, obstacles);
+  if (visible) candidates.push(visible);
+  if (candidates.length === 0) return null;
+
+  const routeLength = (points: Point[]) => points.slice(0, -1).reduce(
+    (sum, point, index) =>
+      sum + Math.abs(points[index + 1].x - point.x) + Math.abs(points[index + 1].y - point.y),
+    0,
   );
-  width = Math.max(width, maxX + 24);
-  height = Math.max(height, maxY + 24);
+  candidates.sort((a, b) =>
+    routeConflictScore(a, existingRoutes) - routeConflictScore(b, existingRoutes)
+    || routeLength(a) - routeLength(b)
+  );
+  return compactPoints([source, ...candidates[0], target]);
+}
 
-  const decisionRails: DecisionRailLayout[] = [];
-  for (const decision of decisions) {
-    const source = p[decision.source];
-    const decisionNode = p[decision.id];
-    const targets = decision.arms.map((arm) => p[arm.target]);
-    if (!source || !decisionNode || targets.some((target) => !target)) continue;
+function crossingBridges(routes: Array<{ id: string; points: Point[] }>): Map<string, RouteBridge[]> {
+  const bridges = new Map<string, RouteBridge[]>();
+  for (const horizontalRoute of routes) {
+    for (let horizontalIndex = 0; horizontalIndex < horizontalRoute.points.length - 1; horizontalIndex += 1) {
+      const a = horizontalRoute.points[horizontalIndex];
+      const b = horizontalRoute.points[horizontalIndex + 1];
+      if (a.y !== b.y) continue;
+      for (const verticalRoute of routes) {
+        if (verticalRoute.id === horizontalRoute.id) continue;
+        for (let verticalIndex = 0; verticalIndex < verticalRoute.points.length - 1; verticalIndex += 1) {
+          const c = verticalRoute.points[verticalIndex];
+          const d = verticalRoute.points[verticalIndex + 1];
+          if (c.x !== d.x) continue;
+          const withinHorizontal = c.x > Math.min(a.x, b.x) + BRIDGE_RADIUS && c.x < Math.max(a.x, b.x) - BRIDGE_RADIUS;
+          const withinVertical = a.y > Math.min(c.y, d.y) + BRIDGE_RADIUS && a.y < Math.max(c.y, d.y) - BRIDGE_RADIUS;
+          if (!withinHorizontal || !withinVertical) continue;
+          const list = bridges.get(horizontalRoute.id) ?? [];
+          if (!list.some((bridge) => bridge.x === c.x && bridge.y === a.y)) {
+            list.push({ x: c.x, y: a.y, radius: BRIDGE_RADIUS });
+            bridges.set(horizontalRoute.id, list);
+          }
+        }
+      }
+    }
+  }
+  return bridges;
+}
 
-    const railX = decisionNode.x;
-    const marker = { x: railX, y: source.y };
-    const sourceDirection = Math.sign(railX - source.x) || 1;
-    const sourceX = source.x + sourceDirection * source.width / 2;
-    const sourceBend = Math.max(18, Math.abs(railX - sourceX) * 0.45);
-    const sourcePath = `M ${sourceX} ${source.y} C ${sourceX + sourceDirection * sourceBend} ${source.y}, ${railX - sourceDirection * sourceBend} ${source.y}, ${railX} ${source.y}`;
-    const targetYs = targets.map((target) => target!.y);
-    const minY = Math.min(source.y, ...targetYs);
-    const maxY = Math.max(source.y, ...targetYs);
-    const spinePath = minY === maxY ? '' : `M ${railX} ${minY} L ${railX} ${maxY}`;
-    const arms = decision.arms.map((arm, index) => {
-      const target = targets[index]!;
-      const direction = Math.sign(target.x - railX) || 1;
-      const targetX = target.x - direction * target.width / 2;
-      const bend = Math.max(18, Math.abs(targetX - railX) * 0.42);
-      return {
-        ...arm,
-        path: `M ${railX} ${target.y} C ${railX + direction * bend} ${target.y}, ${targetX - direction * bend} ${target.y}, ${targetX} ${target.y}`,
-        mid: { x: (railX + targetX) / 2, y: target.y },
-      };
+function bridgedPath(points: Point[], bridges: RouteBridge[]): string {
+  let path = `M ${points[0].x} ${points[0].y}`;
+  for (let index = 0; index < points.length - 1; index += 1) {
+    const a = points[index];
+    const b = points[index + 1];
+    if (a.y !== b.y) {
+      path += ` L ${b.x} ${b.y}`;
+      continue;
+    }
+    const direction = Math.sign(b.x - a.x) || 1;
+    const crossings = bridges
+      .filter((bridge) => bridge.y === a.y && bridge.x > Math.min(a.x, b.x) && bridge.x < Math.max(a.x, b.x))
+      .sort((left, right) => direction * (left.x - right.x));
+    for (const bridge of crossings) {
+      path += ` L ${bridge.x - direction * bridge.radius} ${a.y}`;
+      path += ` Q ${bridge.x} ${a.y - bridge.radius} ${bridge.x + direction * bridge.radius} ${a.y}`;
+    }
+    path += ` L ${b.x} ${b.y}`;
+  }
+  return path;
+}
+
+function labelCell(routeId: string, text: string, points: Point[], obstacles: Box[]): LabelCell {
+  let longestIndex = 0;
+  let longest = -1;
+  for (let index = 0; index < points.length - 1; index += 1) {
+    const length = Math.abs(points[index + 1].x - points[index].x) + Math.abs(points[index + 1].y - points[index].y);
+    if (length > longest) {
+      longest = length;
+      longestIndex = index;
+    }
+  }
+  const a = points[longestIndex];
+  const b = points[longestIndex + 1];
+  const width = Math.min(176, Math.max(48, text.length * 6.4 + 28));
+  const height = 28;
+  const horizontal = a.y === b.y;
+  let cell: LabelCell = {
+    routeId,
+    text,
+    x: (a.x + b.x) / 2 + (horizontal ? 0 : LABEL_GAP + width / 2),
+    y: (a.y + b.y) / 2 + (horizontal ? -LABEL_GAP - height / 2 : 0),
+    width,
+    height,
+  };
+  if (obstacles.some((obstacle) => boxesIntersect(cell, obstacle))) {
+    cell = {
+      ...cell,
+      x: (a.x + b.x) / 2 + (horizontal ? 0 : -LABEL_GAP - width / 2),
+      y: (a.y + b.y) / 2 + (horizontal ? LABEL_GAP + height / 2 : 0),
+    };
+  }
+  return cell;
+}
+
+export function computeEdgeRoutes(
+  routes: FlowRoute[],
+  pos: Record<string, Box>,
+): {
+  routes: Map<string, RouteGeometry>;
+  ports: PerimeterPort[];
+  labels: Map<string, LabelCell>;
+  diagnostics: GraphLayoutDiagnostic[];
+} {
+  const ports = routePorts(routes, pos);
+  const portByRouteRole = new Map(ports.map((port) => [`${port.routeId}:${port.role}`, port]));
+  const obstacles = Object.values(pos).map((box) => inflate(box, ROUTE_CLEARANCE));
+  const drafts: Array<{
+    route: FlowRoute;
+    sourcePort: PerimeterPort;
+    targetPort: PerimeterPort;
+    points: Point[];
+    label?: LabelCell;
+  }> = [];
+  const routedPoints: Point[][] = [];
+  const labels = new Map<string, LabelCell>();
+  const diagnostics: GraphLayoutDiagnostic[] = [];
+
+  routes.forEach((route, routeIndex) => {
+    const sourcePort = portByRouteRole.get(`${route.id}:source`);
+    const targetPort = portByRouteRole.get(`${route.id}:target`);
+    if (!sourcePort || !targetPort) return;
+    const points = routePoints(
+      sourcePort,
+      targetPort,
+      obstacles,
+      routeIndex,
+      routedPoints,
+    );
+    if (!points) {
+      diagnostics.push({ code: 'unroutable-edge', message: `No obstacle-safe route exists for ${route.id}`, subjectId: route.id });
+      return;
+    }
+    const labelText = route.gates.map((gate) => gate.label).join(' · ');
+    const label = labelText.length > 0 ? labelCell(route.id, labelText, points, [...obstacles, ...labels.values()]) : undefined;
+    if (label) labels.set(route.id, label);
+    drafts.push({ route, sourcePort, targetPort, points, label });
+    routedPoints.push(points);
+  });
+
+  const bridgesByRoute = crossingBridges(drafts.map((draft) => ({ id: draft.route.id, points: draft.points })));
+  const geometry = new Map<string, RouteGeometry>();
+  for (const draft of drafts) {
+    const bridges = bridgesByRoute.get(draft.route.id) ?? [];
+    const path = bridgedPath(draft.points, bridges);
+    geometry.set(draft.route.id, {
+      id: draft.route.id,
+      hyperEdgeId: draft.route.hyperEdgeId,
+      from: draft.route.from,
+      to: draft.route.to,
+      points: draft.points,
+      sourcePort: draft.sourcePort,
+      targetPort: draft.targetPort,
+      path,
+      hitPath: polylinePath(draft.points),
+      hitWidth: HIT_WIDTH,
+      bridges,
+      label: draft.label,
+      mid: midpoint(draft.points),
     });
-    decisionRails.push({
+  }
+  return { routes: geometry, ports, labels, diagnostics };
+}
+
+function placePredicateDecisions(
+  topology: FlowTopology,
+  pos: Record<string, Box>,
+): { layouts: PredicateDecisionLayout[]; routes: FlowRoute[] } {
+  const layouts: PredicateDecisionLayout[] = [];
+  const routes: FlowRoute[] = [];
+  const routeById = new Map(topology.routes.map((route) => [route.id, route]));
+
+  for (const decision of topology.decisions) {
+    const source = pos[decision.source];
+    const markerBox = pos[decision.id];
+    const targets = decision.arms.map((arm) => pos[arm.target]);
+    if (!source || !markerBox || targets.some((target) => target == null)) continue;
+    const marker = { x: markerBox.x, y: markerBox.y };
+
+    const sourceRouteId = `${decision.id}:source`;
+    routes.push({
+      id: sourceRouteId,
+      hyperEdgeId: decision.id,
+      from: decision.source,
+      to: decision.id,
+      gates: [],
+      isLoop: false,
+      loopArc: false,
+    });
+
+    for (const arm of decision.arms) {
+      const original = routeById.get(arm.edgeId);
+      if (!original) continue;
+      routes.push({
+        ...original,
+        from: decision.id,
+        gates: original.gates.map((gate, index) => (
+          index === 0 ? { ...gate, label: arm.label } : gate
+        )),
+      });
+    }
+
+    layouts.push({
       id: decision.id,
       source: decision.source,
       routingVar: decision.routingVar,
       alias: decision.alias,
       marker,
-      sourcePath,
-      spinePath,
-      arms,
+      sourceRouteId,
+      arms: decision.arms,
     });
   }
 
+  return { layouts, routes };
+}
+
+function fitBounds(
+  pos: Record<string, Box>,
+  routes: ReadonlyMap<string, RouteGeometry>,
+  labels: ReadonlyMap<string, LabelCell>,
+  rings: RingLayout[],
+): FitBounds {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  const includeBox = (box: Box) => {
+    minX = Math.min(minX, box.x - box.width / 2);
+    minY = Math.min(minY, box.y - box.height / 2);
+    maxX = Math.max(maxX, box.x + box.width / 2);
+    maxY = Math.max(maxY, box.y + box.height / 2);
+  };
+  Object.values(pos).forEach(includeBox);
+  labels.forEach(includeBox);
+  routes.forEach((route) => {
+    route.points.forEach((point) => {
+      minX = Math.min(minX, point.x - route.hitWidth / 2);
+      minY = Math.min(minY, point.y - route.hitWidth / 2 - BRIDGE_RADIUS);
+      maxX = Math.max(maxX, point.x + route.hitWidth / 2);
+      maxY = Math.max(maxY, point.y + route.hitWidth / 2);
+    });
+  });
+  rings.forEach((ring) => includeBox(ring.bounds));
+  if (!Number.isFinite(minX)) return { minX: 0, minY: 0, maxX: 0, maxY: 0, width: 0, height: 0 };
+  return { minX, minY, maxX, maxY, width: maxX - minX, height: maxY - minY };
+}
+
+export function computeGraphLayout(input: GraphLayoutInput): GraphLayout {
+  const measuredWidth = Math.max(MIN_CARD_W + MARGIN * 2, Math.floor(input.measuredWidth || 900));
+  const placed = placeTasks(input.topology, measuredWidth, input.cardFootprints);
+  const pos = placed.pos;
+  const rings = placeRings(input.topology, pos);
+  for (const ring of rings) {
+    const doneEdge = input.topology.flow.hyperEdges.find((edge) => edge.id === ring.doneEdgeId);
+    const target = doneEdge?.targets[0];
+    if (!target || pos[target]) continue;
+    pos[target] = {
+      x: ring.bounds.x
+        + ring.bounds.width / 2
+        + GAP_X * 2
+        + PREDICATE_DECISION_SIZE
+        + ROUTE_CLEARANCE,
+      y: ring.center.y,
+      width: 1,
+      height: 1,
+    };
+  }
+  placeJunctions(input.topology, pos, input.junctionFootprints);
+  for (const ring of rings) {
+    const doneJunction = pos[`junction:${ring.doneEdgeId}`];
+    if (!doneJunction) continue;
+    pos[`junction:${ring.doneEdgeId}`] = {
+      x: ring.bounds.x + ring.bounds.width / 2 + GAP_X + PREDICATE_DECISION_SIZE / 2,
+      y: ring.center.y,
+      width: PREDICATE_DECISION_SIZE,
+      height: PREDICATE_DECISION_SIZE,
+    };
+  }
+
+  const predicate = placePredicateDecisions(input.topology, pos);
+  const predicateArmIds = new Set(
+    predicate.layouts.flatMap((decision) => decision.arms.map((arm) => arm.edgeId)),
+  );
+  const ringStepIds = new Set(rings.flatMap((ring) => ring.edgeIds));
+  const routable = input.topology.routes.filter(
+    (route) => !ringStepIds.has(route.id) && !predicateArmIds.has(route.id),
+  );
+  const routed = computeEdgeRoutes([...routable, ...predicate.routes], pos);
+
+  const internalSeg = new Map<string, Seg>();
+  for (const chain of input.topology.chains) {
+    const straightWidth = chain.members.reduce(
+      (sum, id) => sum + (pos[id]?.width ?? TASK_W),
+      0,
+    ) + Math.max(0, chain.members.length - 1) * GAP_X + MARGIN * 2;
+    if (straightWidth <= measuredWidth) continue;
+    for (let index = 0; index < chain.members.length - 1; index += 1) {
+      const route = input.topology.routes.find(
+        (candidate) =>
+          candidate.from === chain.members[index] &&
+          candidate.to === chain.members[index + 1],
+      );
+      const geometry = route ? routed.routes.get(route.id) : undefined;
+      if (!route || !geometry) continue;
+      const a = pos[chain.members[index]];
+      const b = pos[chain.members[index + 1]];
+      const kind: SerpKind = a.y === b.y
+        ? b.x >= a.x ? 'h-lr' : 'h-rl'
+        : b.x >= a.x ? 'turn-r' : 'turn-l';
+      geometry.serpKind = kind;
+      internalSeg.set(route.id, geometry);
+    }
+  }
+  rings.forEach((ring) =>
+    ring.edgeIds.forEach((id) => internalSeg.set(id, { path: '', mid: ring.center })),
+  );
+
+  const bounds = fitBounds(pos, routed.routes, routed.labels, rings);
+  const width = Math.max(MIN_CARD_W + MARGIN * 2, measuredWidth);
+  const height = Math.max(120, Math.ceil(bounds.maxY + MARGIN));
+  const cards = new Map(
+    input.topology.flow.hyperNodes
+      .map((node) => [node.id, pos[node.id]] as const)
+      .filter((entry): entry is readonly [string, Box] => entry[1] != null),
+  );
+  const junctions: JunctionGeometry[] = input.topology.junctions
+    .map((junction) => {
+      const box = pos[junction.id];
+      if (!box) return null;
+      return {
+        ...box,
+        id: junction.id,
+        hyperEdgeId: junction.hyperEdgeId,
+        ports: routed.ports.filter((port) => port.nodeId === junction.id),
+      };
+    })
+    .filter((junction): junction is JunctionGeometry => junction != null);
+  const edgeRoutes = new Map<string, Seg>();
+  routed.routes.forEach((route, id) => edgeRoutes.set(id, route));
+
   return {
-    pos: p,
+    pos,
+    cards,
+    ports: routed.ports,
+    junctions,
+    routes: routed.routes,
+    labels: routed.labels,
+    fitBounds: bounds,
+    diagnostics: [
+      ...input.topology.flow.diagnostics,
+      ...input.topology.projectionDiagnostics,
+      ...placed.diagnostics,
+      ...routed.diagnostics,
+    ],
     width,
     height,
-    arcLanes,
     rings,
+    predicateDecisions: predicate.layouts,
     internalSeg,
     ringStepIds,
     edgeRoutes,
-    decisionRails,
+    arcLanes: new Map(),
   };
 }

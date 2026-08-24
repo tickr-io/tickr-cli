@@ -81,8 +81,20 @@ describe('predicate decision normalization', () => {
     ['an ungated outgoing edge', [edge('a', 'A', 1), edge('b', 'B', 2, { gates: [] })]],
     ['a non-equality predicate', [edge('a', 'A', 1), edge('b', 'B', 2, { gates: [{ routingVar: 'region', op: 'Gt', value: 2 }] })]],
     ['duplicate values', [edge('a', 'A', 1), edge('b', 'B', 1)]],
-    ['a hyperedge arm', [edge('a', 'A', 1), edge('b', 'B', 2, { targets: ['B', 'C'] })]],
+    ['an additional gate', [edge('a', 'A', 1), edge('b', 'B', 2, { gates: [{ routingVar: 'region', op: 'Eq', value: 2 }, null] })]],
+    ['a multi-target HyperEdge arm', [edge('a', 'A', 1), edge('b', 'B', 2, { targets: ['B', 'C'] })]],
+    ['a multi-source HyperEdge arm', [edge('a', 'A', 1), edge('b', 'B', 2, { sources: ['route', 'other'] })]],
+    ['a legacy Loop HyperEdge', [edge('a', 'A', 1), edge('b', 'B', 2, { isLoop: true })]],
   ])('falls back to canonical edges for %s', (_name, edges) => {
     expect(decisions(edges as PredicateBranchEdgeInput[])).toEqual([]);
+  });
+
+  it('rejects a variable the producer did not declare', () => {
+    const result = detectPredicateDecisions(
+      [edge('a', 'A', 1), edge('b', 'B', 2)],
+      new Map([['route', new Set(['zone'])]]),
+      buildRoutingVariableAliases(['region', 'zone']),
+    );
+    expect(result).toEqual([]);
   });
 });

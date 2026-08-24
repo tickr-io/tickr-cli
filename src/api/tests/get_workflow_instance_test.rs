@@ -20,6 +20,55 @@ use uuid::Uuid;
 
 mod common;
 
+fn adversarial_tasks() -> Vec<ip::SnapshotTaskDef> {
+    ["zeta", "alpha", "middle"]
+        .into_iter()
+        .enumerate()
+        .map(|(index, name)| ip::SnapshotTaskDef {
+            id: format!("task-{index}"),
+            name: name.to_string(),
+            ..Default::default()
+        })
+        .collect()
+}
+
+#[test]
+fn api_detail_live_and_archive_shapes_keep_the_same_authored_task_sequence() {
+    let tasks = adversarial_tasks();
+    let live = ip::InstanceSnapshot {
+        storage: "live".to_string(),
+        tasks: tasks.clone(),
+        ..Default::default()
+    };
+    let archived = tickr_proto::codec::archive::snapshot_from_archived(
+        ip::ArchivedInstance {
+            tasks,
+            ..Default::default()
+        },
+        "archived",
+    );
+
+    let names = |snapshot: &ip::InstanceSnapshot| {
+        snapshot
+            .tasks
+            .iter()
+            .map(|task| task.name.clone())
+            .collect::<Vec<_>>()
+    };
+    let expected = ["zeta", "alpha", "middle"].map(str::to_string).to_vec();
+    assert_eq!(names(&live), expected);
+    assert_eq!(names(&archived), names(&live));
+
+    let mut live_json = serde_json::to_value(live).expect("live snapshot serializes");
+    let mut archived_json = serde_json::to_value(archived).expect("archive snapshot serializes");
+    live_json.as_object_mut().unwrap().remove("storage");
+    archived_json.as_object_mut().unwrap().remove("storage");
+    assert_eq!(
+        archived_json, live_json,
+        "the API detail shape differs only by its storage discriminator",
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn archive_query_returns_some_when_row_exists() -> Result<(), Box<dyn std::error::Error>> {
     let container = match Postgres::default().start().await {
@@ -190,7 +239,8 @@ async fn control_plane_client_decodes_live_response() -> Result<(), Box<dyn std:
         state: "InProgress".to_string(),
         workflow_version: 12,
         storage: "live".to_string(),
-        task_count: 1,
+        task_count: 3,
+        tasks: adversarial_tasks(),
         ..Default::default()
     };
     let body = serde_json::to_value(&snapshot)?;
@@ -207,7 +257,15 @@ async fn control_plane_client_decodes_live_response() -> Result<(), Box<dyn std:
     assert_eq!(response.state, "InProgress");
     assert_eq!(response.workflow_version, 12);
     assert_eq!(response.storage, "live");
-    assert_eq!(response.task_count, 1);
+    assert_eq!(response.task_count, 3);
+    assert_eq!(
+        response
+            .tasks
+            .iter()
+            .map(|task| task.name.as_str())
+            .collect::<Vec<_>>(),
+        ["zeta", "alpha", "middle"],
+    );
     Ok(())
 }
 

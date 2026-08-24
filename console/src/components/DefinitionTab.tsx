@@ -91,7 +91,7 @@ export function DefinitionTab({ detail }: { detail: WorkflowDetail }) {
   const status = (def.status as string | undefined) ?? '';
   const timeoutSecs = (def.timeout_secs as number | null) ?? null;
   const tags = (def.tags as Record<string, string> | undefined) ?? {};
-  const tasks = Object.values((def.tasks as Record<string, TaskView> | undefined) ?? {});
+  const tasks = (def.tasks as TaskView[] | undefined) ?? [];
   const build = detail.available_versions.find((v) => v.version === detail.version)?.status;
   const buildReady = build === 'Ready' || build === 'Submitted';
 

@@ -120,6 +120,7 @@
 .tt-regular { background: hsl(var(--info) / .12); color: hsl(var(--info)); }
 .tt-sensor { background: hsl(var(--warning) / .14); color: hsl(var(--warning)); }
 .tt-shadow { background: hsl(var(--muted)); color: hsl(var(--muted-foreground)); }
+.tt-corrupt { background: hsl(var(--destructive) / .12); color: hsl(var(--destructive)); }
 .taskdef-name { font-size: 14px; font-weight: 600; }
 .taskdef-meta { font-size: 12px; color: hsl(var(--muted-foreground)); margin-left: auto; }
 .taskdef-nix { font-size: 12px; color: hsl(var(--muted-foreground)); margin-top: 7px; word-break: break-all; }
@@ -142,49 +143,161 @@
 .ncl-src .hljs-meta, .ncl-src .hljs-symbol { color: hsl(var(--warning)); }
 
 /* hypergraph (static task graph) */
-.hg-scroll { overflow-x: auto; padding-bottom: 4px; }
-.hg-canvas { position: relative; }
+.hg-viewport {
+  position: relative;
+  width: 100%;
+  overflow: clip;
+  padding-bottom: 4px;
+  touch-action: none;
+  cursor: grab;
+}
+.hg-viewport:active { cursor: grabbing; }
+.hg-canvas {
+  position: absolute;
+  inset: 0 auto auto 0;
+  transform-origin: 0 0;
+  transition: transform .12s ease-out;
+  will-change: transform;
+}
+.hg-chrome {
+  position: sticky;
+  top: 0;
+  z-index: 8;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin: 0 0 12px;
+  padding: 8px;
+  border: 1px solid hsl(var(--border));
+  border-radius: 8px;
+  background: hsl(var(--card) / .96);
+  color: hsl(var(--foreground));
+}
+.hg-camera-controls { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.hg-camera-controls button,
+.hg-freshness button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 30px;
+  padding: 4px 8px;
+  border: 1px solid hsl(var(--border));
+  border-radius: 6px;
+  background: hsl(var(--card));
+  color: hsl(var(--foreground));
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.hg-camera-controls button:hover,
+.hg-freshness button:hover { border-color: hsl(var(--primary) / .7); }
+.hg-camera-controls button:focus-visible,
+.hg-freshness button:focus-visible,
+.hg-legend summary:focus-visible {
+  outline: 2px dashed hsl(var(--foreground));
+  outline-offset: 2px;
+}
+.hg-camera-controls button:disabled { opacity: .45; cursor: not-allowed; }
+.hg-chrome-facts { display: inline-flex; flex: 1 1 auto; flex-wrap: wrap; gap: 6px 10px; min-width: 0; }
+.hg-freshness,
+.hg-selection-notice {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: hsl(var(--muted-foreground));
+  font-size: 12px;
+}
+.hg-freshness.is-stale { color: hsl(var(--warning)); }
+.hg-freshness.is-settled { color: hsl(var(--success)); }
+.hg-selection-notice { color: hsl(var(--warning)); }
+.hg-legend { position: relative; margin-left: auto; }
+.hg-legend summary {
+  min-height: 30px;
+  padding: 5px 9px;
+  border: 1px solid hsl(var(--border));
+  border-radius: 6px;
+  color: hsl(var(--foreground));
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  list-style: none;
+}
+.hg-legend summary::-webkit-details-marker { display: none; }
+.hg-legend[open] summary { border-color: hsl(var(--primary)); color: hsl(var(--primary)); }
+.hg-legend-sheet {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 12;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px 18px;
+  width: min(380px, calc(100vw - 48px));
+  max-height: min(70vh, 560px);
+  overflow-y: auto;
+  padding: 14px;
+  border: 1px solid hsl(var(--border));
+  border-radius: 8px;
+  background: hsl(var(--card));
+  box-shadow: 0 12px 28px hsl(var(--foreground) / .12);
+}
+.hg-legend-sheet section { min-width: 0; }
+.hg-legend-sheet h3 { margin: 0 0 7px; font-size: 11px; text-transform: uppercase; letter-spacing: .05em; }
+.hg-legend-sheet ul { display: grid; gap: 5px; margin: 0; padding: 0; list-style: none; }
+.hg-legend-sheet li { display: flex; align-items: center; gap: 7px; min-width: 0; font-size: 11px; }
+.hg-legend-state {
+  width: 18px;
+  height: 12px;
+  flex: 0 0 auto;
+  border: 1px solid hsl(var(--tok) / .65);
+  border-radius: 3px;
+  background: hsl(var(--tok) / .17);
+}
+.hg-legend-sheet dl { display: grid; gap: 5px; margin: 0; font-size: 11px; }
+.hg-legend-sheet dl > div { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 8px; }
+.hg-legend-sheet dt { color: hsl(var(--primary)); font-family: var(--font-mono); font-weight: 700; }
+.hg-legend-sheet dd { min-width: 0; margin: 0; overflow-wrap: anywhere; color: hsl(var(--muted-foreground)); }
+.hg-legend-sheet p { margin: 0; color: hsl(var(--muted-foreground)); font-size: 11px; }
+.hg-legend-routing { grid-column: 1 / -1; }
+.hg-diagnostics { margin-top: 12px; border-left: 2px solid hsl(var(--warning)); padding: 8px 12px; color: hsl(var(--muted-foreground)); font-size: 12px; }
+.hg-diagnostics p { margin: 0; }
+.hg-diagnostics p + p { margin-top: 4px; }
 .hg-edges { position: absolute; inset: 0; pointer-events: none; }
+.hg-edges [data-hit-path]:focus { stroke: hsl(var(--primary) / .28); outline: none; }
 .hg-node { position: absolute; transform: translate(-50%, -50%); background: none; border: 0; padding: 0; cursor: pointer; font-family: inherit; transition: opacity .12s; }
 .hg-node.dim { opacity: .32; }
-.hg-task { display: flex; align-items: center; gap: 9px; width: 178px; height: 54px; padding: 0 12px; border: 1px solid hsl(var(--border)); border-radius: 8px; background: hsl(var(--card)); text-align: left; box-shadow: 0 1px 2px 0 rgb(0 0 0 / .05); transition: box-shadow .12s, border-color .12s, opacity .12s; }
+.hg-task { display: flex; align-items: center; width: 178px; height: 54px; padding: 0 12px; overflow: hidden; border: 1px solid hsl(var(--border)); border-radius: 8px; background: hsl(var(--card)); text-align: left; transition: border-color .12s, opacity .12s; }
 .hg-task:hover { border-color: hsl(var(--primary) / .5); }
-.hg-task.sel { border-color: hsl(var(--primary)); box-shadow: 0 0 0 2px hsl(var(--primary) / .25); }
-/* Live-instance node fill: hue = the state's own shared token via `--tok` (set
-   inline from STATE_TOKEN, so CSS never re-maps state→colour). A **full-node
-   wash** makes the state glanceable at canvas scale — never a partial extent, a
-   fractional fill reads as a fake progress bar for a categorical state (DC-0004).
-   Running-ness is carried by motion (below), not fill amount. Static definition
-   nodes set no `--tok`/`.hg-fill` and are unaffected. */
-.hg-task { overflow: hidden; }
-.hg-fill { position: absolute; inset: 0; background: hsl(var(--tok) / .17); pointer-events: none; z-index: 0; }
+.hg-task.sel { box-shadow: 0 0 0 2px hsl(var(--primary) / .8); }
+/* Live state is one full-card semantic wash. The canonical lifecycle resolver
+   supplies `--tok`; CSS never maps a state, reason, Ghost outcome, or theme. */
+.hg-fill { position: absolute; inset: 0; z-index: 0; pointer-events: none; background: hsl(var(--tok) / .17); }
 .hg-task.touched { border-color: hsl(var(--tok) / .5); }
-/* Ghost node — grounded without a run (a loop reap / cancel cascade grounded a
-   never-minted sibling). Keeps its ground-kind hue via `--tok` (DC-0001) but a
-   dashed outline and a hatched (not solid) fill mark it as reaped, so it never
-   reads as a task that actually ran nor as a neutral never-reached node. */
-.hg-task.ghost { border-style: dashed; border-color: hsl(var(--tok) / .6); }
-.hg-task.ghost .hg-fill { background: repeating-linear-gradient(45deg, hsl(var(--tok) / .18) 0 5px, transparent 5px 10px); }
-/* Carried-forward node (replay) — inherited grounded from the source run, never
-   re-run in this replay. It is ALSO a ghost (grounded, never minted here); these
-   rules land after `.ghost` to override its reaped hatch. A solid ring in the
-   ground-kind hue, a plain wash, and a corner ↺ mark it as "inherited, done"
-   rather than "reaped", so an operator tells carried-forward from genuine ghost. */
-.hg-task.carried { border-style: solid; border-color: hsl(var(--tok) / .7); }
+/* Ghost is always neutral slate with a dashed structural contour, regardless
+   of GroundKind. Carried is neutral and solid. */
+.hg-task.ghost { border-style: dashed; border-color: hsl(var(--tok) / .65); }
+.hg-task.ghost .hg-fill { background: hsl(var(--tok) / .14); }
+.hg-task.carried { border-style: solid; border-color: hsl(var(--tok) / .65); }
 .hg-task.carried .hg-fill { background: hsl(var(--tok) / .14); }
-.hg-task.carried::after { content: "↺"; position: absolute; top: -6px; right: -6px; z-index: 2; font-size: 11px; line-height: 1; color: hsl(var(--tok)); background: hsl(var(--background)); border-radius: 9999px; padding: 0 2px; }
-.hg-task > .hg-dot, .hg-task > .hg-meta { position: relative; z-index: 1; }
-.hg-dot { flex: 0 0 auto; width: 9px; height: 9px; border-radius: 9999px; background: hsl(var(--muted-foreground)); }
-.hg-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.hg-name { font-size: 13.5px; font-weight: 600; color: hsl(var(--foreground)); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.hg-subline { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.hg-nix { font-size: 12px; color: hsl(var(--muted-foreground)); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 110px; }
-.hg-var { display: inline-flex; align-items: center; gap: 3px; font-family: var(--font-mono); font-size: 10px; color: hsl(var(--primary)); background: hsl(var(--primary) / .1); border-radius: 4px; padding: 0 5px; white-space: nowrap; }
+/* Cancellation remains a wash plus a precise independent stripe channel.
+   Timeout keeps the same stripes over its destructive token. */
+.hg-task.cancelled::before { content: ""; position: absolute; inset: 0; z-index: 1; pointer-events: none; background: repeating-linear-gradient(135deg, transparent 0 5px, hsl(var(--tok) / .3) 5px 6px); }
+.hg-task > .hg-meta { position: relative; z-index: 2; }
+.hg-meta { display: flex; flex: 1 1 auto; flex-direction: column; gap: 3px; min-width: 0; }
+.hg-title-row { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.hg-name { flex: 1 1 auto; min-width: 0; overflow: hidden; color: hsl(var(--foreground)); font-size: 13.5px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.hg-kind-marker { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 3px; padding: 0 4px; border: 1px solid currentColor; border-radius: 4px; background: transparent; font-size: 9px; font-weight: 600; line-height: 14px; letter-spacing: .02em; }
+.hg-kind-marker.tt-sensor, .hg-kind-marker.tt-shadow { background: transparent; }
+.hg-var-rail { display: inline-flex; flex: 0 1 auto; align-items: center; gap: 3px; min-width: 0; overflow: hidden; }
+.hg-subline { display: flex; min-width: 0; min-height: 12px; align-items: center; overflow: hidden; color: hsl(var(--muted-foreground)); font-size: 10px; line-height: 12px; white-space: nowrap; }
+.hg-var { display: inline-flex; align-items: center; gap: 3px; padding: 0 4px; border-radius: 4px; background: hsl(var(--primary) / .1); color: hsl(var(--primary)); font-family: var(--font-mono); font-size: 9px; white-space: nowrap; }
 .hg-var svg { flex: 0 0 auto; }
 .hg-jwrap.sel .hg-gate, .hg-jwrap.sel .hg-jdot, .hg-badgewrap.sel .hg-gate { border-color: hsl(var(--primary)); box-shadow: 0 0 0 3px hsl(var(--primary) / .22); }
-.hg-jdot { display: block; width: 20px; height: 20px; border-radius: 9999px; background: hsl(var(--card)); border: 2px solid hsl(var(--muted-foreground) / .85); box-shadow: 0 1px 2px 0 rgb(0 0 0 / .08); position: relative; }
+.hg-badgewrap, .hg-jwrap { display: flex; align-items: center; gap: 4px; }
+.hg-jdot { display: block; width: 20px; height: 20px; border-radius: 9999px; background: hsl(var(--card)); border: 2px solid hsl(var(--muted-foreground) / .85); position: relative; }
 .hg-jdot::after { content: ""; position: absolute; inset: 0; margin: auto; width: 9px; height: 9px; border-radius: 9999px; background: hsl(var(--muted-foreground)); }
-.hg-gate { display: inline-flex; align-items: center; gap: 6px; height: 28px; max-width: 168px; padding: 0 10px; border-radius: 9999px; background: hsl(var(--card)); border: 1.5px solid hsl(var(--border)); box-shadow: 0 1px 3px 0 rgb(0 0 0 / .12); white-space: nowrap; }
+.hg-gate { box-sizing: border-box; display: inline-flex; align-items: center; gap: 6px; width: 168px; height: 28px; padding: 0 10px; border-radius: 9999px; background: hsl(var(--card)); border: 1.5px solid hsl(var(--border)); white-space: nowrap; }
 .hg-gate-label { font-family: var(--font-mono); font-size: 11px; overflow: hidden; text-overflow: ellipsis; }
 /* Gate KIND hues (a separate axis from gate state, kept as a CSS map). The live
    gate STATE hue is derived inline from the shared gate-state→token table, so
@@ -198,26 +311,49 @@
    edge-flow (cut). */
 .hg-gate-dispatched { animation: hggatepulse 1.4s ease-in-out infinite; }
 .hg-gate svg { flex: 0 0 auto; }
-/* Turn counter riding a loop back-edge arc: same amber as the loop lane it
-   annotates, mono digits — the loop's temporal answer (which turn). */
-.hg-turns { display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 8px; border-radius: 9999px; background: hsl(var(--card)); border: 1.5px solid hsl(var(--warning) / .7); color: hsl(var(--warning)); font-family: var(--font-mono); font-size: 11px; box-shadow: 0 1px 3px 0 rgb(0 0 0 / .12); white-space: nowrap; }
-.hg-turns svg { flex: 0 0 auto; }
-/* DC-0018: the ring-center loop-control node — names loop_control, and (live) a
-   turn counter divided off to the right. Reuses the .hg-turns pill grammar. */
-.hg-loopctl .hg-loopctl-var { font-weight: 500; letter-spacing: .01em; }
-.hg-loopctl .hg-loopctl-turns { padding-left: 5px; margin-left: 1px; border-left: 1px solid hsl(var(--warning) / .4); }
+.hg-loop-fact { pointer-events: none; }
+.hg-loopctl {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: hsl(var(--warning));
+  font-family: var(--font-mono);
+  font-size: 10px;
+  white-space: nowrap;
+}
+.hg-loop-done { display: inline-flex; align-items: center; gap: 10px; }
+.hg-loop-done-rhombus {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border: 1.5px solid hsl(var(--primary));
+  background: hsl(var(--card));
+  color: hsl(var(--primary));
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  transform: rotate(45deg);
+}
+.hg-loop-done-rhombus > span { transform: rotate(-45deg); }
+.hg-loop-done-value {
+  color: hsl(var(--primary));
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+}
 .hg-elapsed { font-family: var(--font-mono); font-size: 10px; color: hsl(var(--info)); }
 /* A finished node's settled time-to-complete: same mono slot as the live elapsed
    tick, but muted — a historical fact, not the live `info`-hued running timer. */
 .hg-duration { font-family: var(--font-mono); font-size: 10px; color: hsl(var(--muted-foreground)); }
-/* Only a minted node opens a task instance on click; a never-minted node just
-   previews on hover, so it doesn't claim the clickable pointer. */
-.hg-task:not(.hg-navigable) { cursor: default; }
+/* Every Task is selectable. Only a minted live Task exposes the separate
+   activation destination; static and never-minted Tasks never imply one. */
 /* Identity-code overlay chip (graph toggle): a small mono tag carrying the
    Crockford code an operator reads off to author a patch. A distinct info hue
    keeps it legible against both task nodes and the muted edges, and it never
    intercepts pointer events (the node/edge underneath stays clickable). */
-.hg-code { position: absolute; z-index: 3; display: inline-flex; align-items: center; height: 16px; padding: 0 5px; border-radius: 4px; background: hsl(var(--info) / .14); border: 1px solid hsl(var(--info) / .55); color: hsl(var(--info)); font-family: var(--font-mono); font-size: 10px; font-weight: 600; letter-spacing: .04em; line-height: 1; white-space: nowrap; pointer-events: none; box-shadow: 0 1px 2px 0 rgb(0 0 0 / .14); transition: opacity .12s; }
+.hg-code { z-index: 3; display: inline-flex; align-items: center; gap: 4px; height: 18px; padding: 0 5px; border-radius: 4px; background: hsl(var(--card)); border: 1px solid hsl(var(--muted-foreground) / .55); color: hsl(var(--muted-foreground)); font-family: var(--font-mono); font-size: 10px; font-weight: 600; letter-spacing: .04em; line-height: 1; white-space: nowrap; pointer-events: none; transition: opacity .12s; }
 .hg-code.dim { opacity: .32; }
 /* A node's code tags its top-left corner; an edge's code centres on its drawn
    midpoint. */
@@ -229,34 +365,12 @@
 .hg-codetoggle:hover { background: hsl(var(--muted) / .4); }
 .hg-codetoggle.is-on { border-color: hsl(var(--info) / .6); background: hsl(var(--info) / .12); color: hsl(var(--info)); }
 .hg-codetoggle svg { flex: 0 0 auto; }
-.hg-legend { display: flex; flex-wrap: wrap; gap: 16px; margin-bottom: 16px; font-size: 12px; color: hsl(var(--muted-foreground)); }
-.hg-leg-item { display: inline-flex; align-items: center; gap: 7px; }
-.hg-leg-mark { flex: 0 0 auto; }
-.hg-leg-task { width: 18px; height: 12px; border-radius: 3px; border: 1px solid hsl(var(--border)); background: hsl(var(--card)); }
-.hg-leg-ctrl { width: 14px; height: 14px; border-radius: 9999px; border: 2px solid hsl(var(--muted-foreground) / .8); }
-.hg-leg-loop { width: 18px; height: 0; border-top: 2px dashed hsl(var(--warning) / .8); }
-.hg-leg-signal { width: 12px; height: 12px; border-radius: 9999px; border: 1.5px solid hsl(var(--warning)); }
-.hg-leg-timer, .hg-leg-predicate { width: 12px; height: 12px; border-radius: 9999px; border: 1.5px solid hsl(var(--primary)); }
-/* Predicate decision rail: a display-only compact fork marker plus one short
-   value label per arm. The real edge ids remain on the SVG arms; this pill is
-   deliberately not styled like a runtime junction HyperNode. */
-.hg-decision { display: inline-flex; align-items: center; gap: 4px; height: 28px; min-width: 44px; padding: 0 8px; border-radius: 7px; border: 1.5px solid hsl(var(--primary) / .7); background: hsl(var(--card)); color: hsl(var(--primary)); font-family: var(--font-mono); font-size: 10px; font-weight: 700; cursor: default; pointer-events: none; box-shadow: 0 1px 3px 0 rgb(0 0 0 / .12); }
-.hg-decision-arm { display: inline-flex; align-items: center; height: 20px; padding: 0 7px; border-radius: 9999px; border: 1px solid hsl(var(--gate-tok, var(--primary)) / .6); background: hsl(var(--card)); color: hsl(var(--gate-tok, var(--primary))); font-family: var(--font-mono); font-size: 10px; font-weight: 600; cursor: default; pointer-events: none; white-space: nowrap; box-shadow: 0 1px 2px 0 rgb(0 0 0 / .08); }
-.hg-routing-legend { display: flex; flex-wrap: wrap; gap: 8px 14px; margin-top: 12px; padding-top: 10px; border-top: 1px solid hsl(var(--border)); color: hsl(var(--muted-foreground)); font-family: var(--font-mono); font-size: 10px; }
-.hg-routing-entry { display: inline-flex; align-items: center; gap: 5px; }
-.hg-routing-alias { color: hsl(var(--primary)); font-weight: 700; }
-.hg-routing-value { color: hsl(var(--foreground)); }
-/* Live-graph legend swatches — colour comes inline from the shared tables. */
-.hg-leg-dot { width: 11px; height: 11px; border-radius: 9999px; }
-.hg-leg-gate { width: 12px; height: 12px; border-radius: 9999px; border: 2px solid hsl(var(--muted-foreground)); }
-/* Ghost legend swatch: a hollow dashed ring in the completed-success hue, the
-   most common ground-kind for a reaped node — echoing the node's own dashed,
-   hollow-dotted treatment. */
-.hg-leg-ghost { width: 12px; height: 12px; border-radius: 9999px; border: 2px dashed hsl(var(--success)); }
-/* Carried-forward legend swatch: a solid ring + wash in the success hue (the
-   common carried ground-kind), echoing the carried node's solid, filled ring —
-   distinct from the ghost's dashed hollow ring. */
-.hg-leg-carried { width: 12px; height: 12px; border-radius: 9999px; border: 2px solid hsl(var(--success)); background: hsl(var(--success) / .2); }
+.hg-decision { width: 34px; height: 34px; border: 1.5px solid hsl(var(--primary)); background: hsl(var(--card)); color: hsl(var(--primary)); font-family: var(--font-mono); font-size: 10px; font-weight: 700; transform: translate(-50%, -50%) rotate(45deg); }
+.hg-decision > span { display: inline-block; transform: rotate(-45deg); }
+.hg-decision.sel { outline: 2px solid hsl(var(--primary)); outline-offset: 2px; }
+.hg-decision-arm { display: inline-flex; align-items: center; height: 20px; padding: 0 7px; border-radius: 9999px; border: 1px solid hsl(var(--primary) / .6); background: hsl(var(--card)); color: hsl(var(--primary)); font-family: var(--font-mono); font-size: 10px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+.hg-decision-arm.sel { outline: 2px solid hsl(var(--primary)); outline-offset: 2px; }
+.hg-patch-marker { color: hsl(var(--muted-foreground)); background: hsl(var(--card)); font-family: var(--font-mono); font-size: 11px; line-height: 16px; white-space: nowrap; pointer-events: none; }
 /* Running task: the full-node fill is in motion — an advancing band sweeps the
    wash. This is the only "running" cue (the honest liveness tell, no fake %);
    parked/scheduled share the amber hue but stay static — the subline names which. */
@@ -266,6 +380,26 @@
 @keyframes hggatepulse { 0%, 100% { box-shadow: 0 0 0 0 hsl(var(--warning) / .55); } 50% { box-shadow: 0 0 0 6px hsl(var(--warning) / 0); } }
 @keyframes hgshimmer { to { transform: translateX(100%); } }
 
+/* Semantic graph interaction. Keyboard focus lives in one authored-order
+   proxy list; the corresponding painted subject receives the visible cue. */
+.hg-focus-order { position: absolute; width: 1px; height: 1px; overflow: hidden; }
+.hg-focus-proxy { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.hg-node.kbd, .hg-gate-target.kbd { outline: 2px dashed hsl(var(--foreground)); outline-offset: 4px; }
+.hg-gate-target { appearance: none; display: inline-flex; margin: 0; padding: 0; border: 0; border-radius: 9999px; background: transparent; color: inherit; cursor: pointer; font: inherit; }
+.hg-gate-target > .hg-gate { pointer-events: none; }
+.hg-gate-target.sel > .hg-gate { box-shadow: 0 0 0 3px hsl(var(--primary) / .28); }
+.hg-inspector { box-sizing: border-box; width: 100%; max-height: 22rem; margin-top: 16px; overflow: auto; border: 1px solid hsl(var(--border)); border-radius: 10px; background: hsl(var(--card)); padding: 14px 16px; color: hsl(var(--foreground)); }
+.hg-inspector-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+.hg-inspector-heading h3 { margin: 2px 0 0; font-size: 14px; font-weight: 650; }
+.hg-inspector-kind { margin: 0; color: hsl(var(--muted-foreground)); font-family: var(--font-mono); font-size: 10px; letter-spacing: .06em; text-transform: uppercase; }
+.hg-inspector-heading button, .hg-inspector-activate { border: 1px solid hsl(var(--border)); border-radius: 6px; background: transparent; padding: 4px 9px; color: hsl(var(--foreground)); font: inherit; font-size: 12px; cursor: pointer; }
+.hg-inspector-heading button:focus-visible, .hg-inspector-activate:focus-visible { outline: 2px dashed hsl(var(--foreground)); outline-offset: 2px; }
+.hg-inspector dl { display: grid; grid-template-columns: minmax(7rem, max-content) minmax(0, 1fr); gap: 6px 16px; margin: 12px 0 0; font-size: 12px; }
+.hg-inspector dl > div { display: contents; }
+.hg-inspector dt { color: hsl(var(--muted-foreground)); }
+.hg-inspector dd { min-width: 0; margin: 0; overflow-wrap: anywhere; font-family: var(--font-mono); }
+.hg-inspector-activate { margin-top: 14px; border-color: hsl(var(--primary) / .6); color: hsl(var(--primary)); font-weight: 600; }
+
 /* Health page: a healthy row's dot pulses a green ring (DC-0013). The pulse
    colour is --success so it never reads as the primary/info pulse the graph
    uses; only the healthy hue gets the "alive" cue — amber/red stay static. */
@@ -273,14 +407,14 @@
 .health-dot-pulse { animation: healthpulse 1.6s ease-in-out infinite; }
 
 @media (prefers-reduced-motion: reduce) {
+  .hg-canvas { transition: none; }
   .hg-task.running .hg-fill::after { animation: none; opacity: .45; }
   .hg-gate-dispatched { animation: none; box-shadow: 0 0 0 3px hsl(var(--warning) / .3); }
   .health-dot-pulse { animation: none; }
 }
 
-/* Patch-history timeline (evolution navigator): a discrete row of version pills
-   — the pristine baseline, then one per applied patch. Selecting one drives the
-   graph's stored-snapshot render + delta wash and the code tab's focus. */
+/* Patch-history timeline: pristine baseline followed by applied versions.
+   Selected versions paint their stored graph plus the neutral Patch marker. */
 .hg-timeline { display: flex; flex-wrap: wrap; align-items: stretch; gap: 4px; margin-bottom: 16px; }
 .hg-tl-seg { display: inline-flex; align-items: center; gap: 4px; }
 .hg-tl-arrow { color: hsl(var(--muted-foreground) / .6); font-size: 13px; user-select: none; }
@@ -289,7 +423,6 @@
 .hg-tl-pill.is-active { border-color: hsl(var(--primary)); box-shadow: 0 0 0 2px hsl(var(--primary) / .22); }
 .hg-tl-pill.is-pristine { border-style: dashed; }
 .hg-tl-ver { display: inline-flex; align-items: center; gap: 4px; font-family: var(--font-mono); font-size: 12px; font-weight: 600; }
-.hg-tl-ver svg { color: hsl(var(--muted-foreground)); }
 .hg-tl-tip { margin-left: 4px; padding: 0 5px; border-radius: 9999px; background: hsl(var(--success) / .16); color: hsl(var(--success)); font-size: 9px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; }
 .hg-tl-op { font-size: 11px; color: hsl(var(--muted-foreground)); max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hg-tl-meta { display: inline-flex; align-items: center; gap: 6px; font-size: 10px; }
@@ -298,23 +431,8 @@
 .hg-tl-prov.is-external { background: hsl(var(--muted) / .5); color: hsl(var(--muted-foreground)); }
 .hg-tl-time { color: hsl(var(--muted-foreground)); font-family: var(--font-mono); }
 
-/* Delta key + wash. A selected version renders its stored snapshot; the change
-   that produced it is painted on top — added structures glow (success hue),
-   removed ones ghost (faint dashed), unchanged stay neutral. */
-.hg-delta-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; margin-bottom: 12px; font-size: 12px; color: hsl(var(--muted-foreground)); }
-.hg-delta-title { font-family: var(--font-mono); font-weight: 600; color: hsl(var(--foreground)); }
-.hg-delta-mark { display: inline-block; width: 14px; height: 0; margin-right: 6px; border-top-width: 2px; vertical-align: middle; }
-.hg-delta-mark.is-added { border-top: 2px solid hsl(var(--success)); }
-.hg-delta-mark.is-ghost { border-top: 2px dashed hsl(var(--muted-foreground) / .6); }
-.hg-delta-mark.is-neutral { border-top: 2px solid hsl(var(--muted-foreground) / .45); }
-/* Added node/junction: a success-hue ring so it reads as "this patch added it"
-   without recolouring the state fill underneath. */
-.hg-task.hg-added { border-color: hsl(var(--success)); box-shadow: 0 0 0 2px hsl(var(--success) / .3); }
-.hg-jwrap.hg-added .hg-jdot { border-color: hsl(var(--success)); box-shadow: 0 0 0 3px hsl(var(--success) / .28); }
-.hg-jwrap.hg-added .hg-gate { border-color: hsl(var(--success)); }
-.hg-edge-added { filter: drop-shadow(0 0 3px hsl(var(--success) / .5)); }
-.hg-edge-ghost { pointer-events: none; }
 
 /* Legacy patched instances can lack a pristine v0 snapshot. Preserve an honest
    unavailable state for those rows rather than reconstructing by Patch replay. */
 .hg-pristine-note { padding: 24px 16px; border: 1px dashed hsl(var(--border)); border-radius: 8px; background: hsl(var(--muted) / .2); color: hsl(var(--muted-foreground)); font-size: 13px; line-height: 1.5; }
+.hg-badgewrap.preview .hg-gate { box-shadow: 0 0 0 2px hsl(var(--foreground) / .28); }

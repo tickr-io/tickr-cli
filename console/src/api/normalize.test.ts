@@ -5,6 +5,8 @@ import {
   cancelledLabel,
   killConfirmationLabel,
   semanticTokenForState,
+  resolveTaskState,
+  labelForTaskState,
   STATE_LABEL,
 } from './normalize';
 
@@ -41,6 +43,20 @@ describe('cancelledLabel maps a CancelReason to a reason-driven label', () => {
     expect(cancelledLabel(null)).toBe(STATE_LABEL.cancelled);
     expect(cancelledLabel(undefined)).toBe(STATE_LABEL.cancelled);
     expect(cancelledLabel('bogus')).toBe(STATE_LABEL.cancelled);
+  });
+});
+
+describe('reason-aware Task state projection', () => {
+  it('resolves timeout before both label and token lookup', () => {
+    expect(resolveTaskState('cancelled', 'Timeout')).toBe('timed_out');
+    expect(labelForTaskState('cancelled', 'Timeout')).toBe('Timed out');
+    expect(semanticTokenForState('cancelled', 'Timeout')).toBe('destructive');
+  });
+
+  it('retains ordinary cancellation as precise neutral cancellation', () => {
+    expect(resolveTaskState('cancelled', 'External')).toBe('cancelled');
+    expect(labelForTaskState('cancelled', 'External')).toBe('Cancelled (signal)');
+    expect(semanticTokenForState('cancelled', 'External')).toBe('neutral');
   });
 });
 

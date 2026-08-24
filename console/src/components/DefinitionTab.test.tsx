@@ -16,8 +16,9 @@ function detail(over: Partial<WorkflowDetail> = {}): WorkflowDetail {
       timeout_secs: 120,
       tags: { team: 'core' },
       trigger: { Cron: '0 9 * * *' },
-      tasks: {
-        t1: {
+      tasks: [
+        {
+          id: 'task-build',
           name: 'build',
           nix_expression_path: 'github:org/repo#build',
           task_type: 'RegularTask',
@@ -28,13 +29,27 @@ function detail(over: Partial<WorkflowDetail> = {}): WorkflowDetail {
           secrets: ['token'],
           emits: ['done'],
         },
-      },
+      ],
     },
     available_versions: [{ version: 0, status: 'Submitted', inserted_at: '2026-01-01T00:00:00Z' }],
     latest_run_state: null,
     completed_runs: 0,
     ...over,
   };
+}
+
+function taskRows(value: WorkflowDetail): Array<Record<string, unknown>> {
+  const definition = value.workflow_definition;
+  if (
+    !definition
+    || typeof definition !== 'object'
+    || Array.isArray(definition)
+    || !('tasks' in definition)
+    || !Array.isArray(definition.tasks)
+  ) {
+    throw new Error('test fixture has no ordered task list');
+  }
+  return definition.tasks;
 }
 
 describe('DefinitionTab', () => {
@@ -60,11 +75,26 @@ describe('DefinitionTab', () => {
 
   it('renders a ShadowTask visibly as its own kind, not the default Regular label', () => {
     const d = detail();
-    const tasks = (d.workflow_definition as { tasks: Record<string, { task_type: string }> }).tasks;
-    tasks.t1.task_type = 'ShadowTask';
+    const tasks = taskRows(d);
+    tasks[0].task_type = 'ShadowTask';
     render(<DefinitionTab detail={d} />);
     expect(screen.getByText('Shadow')).toBeInTheDocument();
     expect(screen.queryByText('Regular')).toBeNull();
+  });
+
+  it('renders tasks in authored list order rather than name or identity order', () => {
+    const d = detail();
+    taskRows(d).splice(
+      0,
+      Number.POSITIVE_INFINITY,
+      { id: 'task-z', name: 'zeta', task_type: 'RegularTask', nix_expression_path: 'z', max_attempts: 1 },
+      { id: 'task-a', name: 'alpha', task_type: 'RegularTask', nix_expression_path: 'a', max_attempts: 1 },
+      { id: 'task-m', name: 'middle', task_type: 'RegularTask', nix_expression_path: 'm', max_attempts: 1 },
+    );
+    render(<DefinitionTab detail={d} />);
+    expect(
+      [...document.querySelectorAll('.taskdef-name')].map((node) => node.textContent),
+    ).toEqual(['zeta', 'alpha', 'middle']);
   });
 
   it('View Nickel source toggle reveals the highlighted persisted source', () => {
