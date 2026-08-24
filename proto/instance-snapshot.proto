@@ -58,6 +58,12 @@ message InstanceSnapshot {
   // Version → graph-snapshot history: the full graph at each past Instance
   // version, keyed by version.
   map<uint32, SnapshotGraph> version_snapshots = 23;
+  // Exact closing boundary for every retained historical Instance version.
+  // The current version has no entry until a Patch closes it.
+  map<uint32, InstanceVersionClosure> version_closures = 24;
+  // `available` for instances materialized with lifetime retention;
+  // `not_retained` for legacy instances whose boundaries cannot be proven.
+  string lifetime_evidence_availability = 25;
 }
 
 // One recorded transition, flattened for the wire: state names verbatim (Rust
@@ -66,6 +72,19 @@ message StateTransitionView {
   string from = 1;
   string to = 2;
   string at = 3;
+}
+
+// Immutable evidence captured immediately before the Patch producing
+// `resulting_version` mutates the live graph. `graph` preserves HyperNode
+// grounding and gate state at that serialized boundary. Each task-instance
+// value is the exclusive transition-history upper bound; counts, rather than
+// timestamps, disambiguate equal-clock transitions deterministically.
+message InstanceVersionClosure {
+  SnapshotGraph graph = 1;
+  string patch_key = 2;
+  uint32 resulting_version = 3;
+  string applied_at = 4;
+  map<string, uint32> task_transition_boundaries = 5;
 }
 
 // Trigger provenance, flattened for the wire: `kind` is the variant name
@@ -307,6 +326,8 @@ message ArchivedInstance {
   uint32 version = 20;
   repeated AppliedPatchView applied_patches = 21;
   map<uint32, SnapshotGraph> version_snapshots = 22;
+  map<uint32, InstanceVersionClosure> version_closures = 23;
+  string lifetime_evidence_availability = 24;
 }
 
 // The slim archive read row for the instances list — the fields the list view

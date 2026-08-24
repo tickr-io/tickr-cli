@@ -142,6 +142,17 @@ fn sample_archived_instance() -> ip::ArchivedInstance {
             minted_map: std::collections::HashMap::from([("root/fanout".to_string(), uuid())]),
         }],
         version_snapshots: std::collections::HashMap::from([(1, sample_graph())]),
+        version_closures: std::collections::HashMap::from([(
+            0,
+            ip::InstanceVersionClosure {
+                graph: Some(sample_graph()),
+                patch_key: uuid(),
+                resulting_version: 1,
+                applied_at: "2026-07-16T00:00:10Z".to_string(),
+                task_transition_boundaries: std::collections::HashMap::from([(uuid(), 2)]),
+            },
+        )]),
+        lifetime_evidence_availability: "available".to_string(),
     }
 }
 

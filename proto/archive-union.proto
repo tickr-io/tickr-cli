@@ -78,6 +78,12 @@ message ArchiveProjection {
   // both never-minted-here). Empty for a non-replay instance. Sorted for a
   // deterministic serialized shape.
   repeated string pre_grounded = 17;
+  // Exact per-version closing boundaries. These are render evidence, not
+  // replay input, so the published Instance-version closure shape is retained
+  // directly beside the runnable topology snapshots.
+  map<uint32, tickr.instance.InstanceVersionClosure> version_closures = 18;
+  // `available` for complete evidence; `not_retained` for legacy projections.
+  string lifetime_evidence_availability = 19;
 }
 
 // The compaction egress wire payload sent over the relay for one terminal

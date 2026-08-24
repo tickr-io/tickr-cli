@@ -37,6 +37,22 @@ fn compile() -> Result<(), Box<dyn std::error::Error>> {
             "tickr.instance.AppliedPatchView.minted_map",
             "#[serde(default, skip_serializing_if = \"std::collections::HashMap::is_empty\")]",
         )
+        .field_attribute(
+            "tickr.instance.InstanceSnapshot.version_closures",
+            "#[serde(default)]",
+        )
+        .field_attribute(
+            "tickr.instance.InstanceSnapshot.lifetime_evidence_availability",
+            "#[serde(default)]",
+        )
+        .field_attribute(
+            "tickr.instance.ArchivedInstance.version_closures",
+            "#[serde(default)]",
+        )
+        .field_attribute(
+            "tickr.instance.ArchivedInstance.lifetime_evidence_availability",
+            "#[serde(default)]",
+        )
         .compile_protos(&proto_files, &["../../proto"])?;
 
     // The patch (`tickr.patch`) and runnable-projection (`tickr.runnable`)
@@ -71,6 +87,14 @@ fn compile() -> Result<(), Box<dyn std::error::Error>> {
         .extern_path(".tickr.workflow", "crate::workflow")
         .extern_path(".tickr.runnable", "crate::runnable")
         .extern_path(".tickr.instance", "crate::instance")
+        .field_attribute(
+            "tickr.archive.ArchiveProjection.version_closures",
+            "#[serde(default)]",
+        )
+        .field_attribute(
+            "tickr.archive.ArchiveProjection.lifetime_evidence_availability",
+            "#[serde(default)]",
+        )
         .compile_protos(&["../../proto/archive-union.proto"], &["../../proto"])?;
 
     // The Signal family (`tickr.signal`) — the conductor-authored live-run
