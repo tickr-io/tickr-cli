@@ -1863,6 +1863,7 @@ It is platform-independent and includes development and optional dependencies.
 | parseurl | 1.3.3 | MIT | https://registry.npmjs.org/parseurl/-/parseurl-1.3.3.tgz | [11d017c3b9f1ee3f](#11d017c3b9f1ee3f) |
 | pascal-case | 3.1.2 | MIT | https://registry.npmjs.org/pascal-case/-/pascal-case-3.1.2.tgz | [4eeb3271453a891d](#4eeb3271453a891d) |
 | paste | 1.0.15 | MIT OR Apache-2.0 | https://github.com/dtolnay/paste | [62c7a1e35f564068](#62c7a1e35f564068), [23f18e03dc49df91](#23f18e03dc49df91) |
+| pastey | 0.2.3 | MIT OR Apache-2.0 | https://github.com/as1100k/pastey | [62c7a1e35f564068](#62c7a1e35f564068), [23f18e03dc49df91](#23f18e03dc49df91) |
 | path-browserify | 1.0.1 | MIT | https://registry.npmjs.org/path-browserify/-/path-browserify-1.0.1.tgz | [a22b9d5763f574e5](#a22b9d5763f574e5) |
 | path-data-parser | 0.1.0 | MIT | https://registry.npmjs.org/path-data-parser/-/path-data-parser-0.1.0.tgz | [e9754a00aebde654](#e9754a00aebde654) |
 | path-exists | 4.0.0 | MIT | https://registry.npmjs.org/path-exists/-/path-exists-4.0.0.tgz | [48da2f39e100d408](#48da2f39e100d408) |
@@ -2159,6 +2160,7 @@ It is platform-independent and includes development and optional dependencies.
 | reusify | 1.1.0 | MIT | https://registry.npmjs.org/reusify/-/reusify-1.1.0.tgz | [3d9a51d9e44e54c6](#3d9a51d9e44e54c6) |
 | reusify | 1.1.0 | MIT | https://registry.npmjs.org/reusify/-/reusify-1.1.0.tgz | [3d9a51d9e44e54c6](#3d9a51d9e44e54c6) |
 | ring | 0.17.14 | Apache-2.0 AND ISC | https://github.com/briansmith/ring | [b3d734001a94efff](#b3d734001a94efff), [005fc765ddc5115d](#005fc765ddc5115d), [f025ccfb7dfb6bdf](#f025ccfb7dfb6bdf) |
+| rmcp | 3.1.4 | Apache-2.0 | https://github.com/modelcontextprotocol/rust-sdk/ | [cfc7749b96f63bd3](#cfc7749b96f63bd3), [4d39d8edb01f6207](#4d39d8edb01f6207) |
 | robust-predicates | 3.0.3 | Unlicense | https://registry.npmjs.org/robust-predicates/-/robust-predicates-3.0.3.tgz | [88d9b4eb60579c19](#88d9b4eb60579c19) |
 | rollup | 4.60.2 | MIT | https://registry.npmjs.org/rollup/-/rollup-4.60.2.tgz | [ad457a6619017a7f](#ad457a6619017a7f) |
 | roughjs | 4.6.6 | MIT | https://registry.npmjs.org/roughjs/-/roughjs-4.6.6.tgz | [dca9a392272606ac](#dca9a392272606ac) |
@@ -2204,6 +2206,7 @@ It is platform-independent and includes development and optional dependencies.
 | schema-utils | 4.3.3 | MIT | https://registry.npmjs.org/schema-utils/-/schema-utils-4.3.3.tgz | [9068a8782d2fb4c6](#9068a8782d2fb4c6) |
 | schemars | 0.9.0 | MIT | https://github.com/GREsau/schemars | [1954992a2b32e8a2](#1954992a2b32e8a2) |
 | schemars | 1.2.1 | MIT | https://github.com/GREsau/schemars | [1954992a2b32e8a2](#1954992a2b32e8a2) |
+| schemars_derive | 1.2.1 | MIT | https://github.com/GREsau/schemars | [1954992a2b32e8a2](#1954992a2b32e8a2) |
 | scopeguard | 1.2.0 | MIT OR Apache-2.0 | https://github.com/bluss/scopeguard | [a60eea8175145316](#a60eea8175145316), [fb77f0a9c53e473a](#fb77f0a9c53e473a) |
 | search-insights | 2.17.3 | MIT | https://registry.npmjs.org/search-insights/-/search-insights-2.17.3.tgz | [1e605499213e0611](#1e605499213e0611) |
 | section-matter | 1.0.0 | MIT | https://registry.npmjs.org/section-matter/-/section-matter-1.0.0.tgz | [6d99b653e1464192](#6d99b653e1464192) |
@@ -2228,6 +2231,7 @@ It is platform-independent and includes development and optional dependencies.
 | serde | 1.0.229 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde | [62c7a1e35f564068](#62c7a1e35f564068), [23f18e03dc49df91](#23f18e03dc49df91) |
 | serde_core | 1.0.229 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde | [62c7a1e35f564068](#62c7a1e35f564068), [23f18e03dc49df91](#23f18e03dc49df91) |
 | serde_derive | 1.0.229 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde | [62c7a1e35f564068](#62c7a1e35f564068), [23f18e03dc49df91](#23f18e03dc49df91) |
+| serde_derive_internals | 0.29.1 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde | [62c7a1e35f564068](#62c7a1e35f564068), [23f18e03dc49df91](#23f18e03dc49df91) |
 | serde_json | 1.0.151 | MIT OR Apache-2.0 | https://github.com/serde-rs/json | [62c7a1e35f564068](#62c7a1e35f564068), [23f18e03dc49df91](#23f18e03dc49df91) |
 | serde_json_path | 0.7.2 | MIT | https://github.com/hiltontj/serde_json_path | [e04dd12dbcda4fd5](#e04dd12dbcda4fd5) |
 | serde_json_path_core | 0.2.2 | MIT | https://github.com/hiltontj/serde_json_path | [e04dd12dbcda4fd5](#e04dd12dbcda4fd5) |
@@ -18147,6 +18151,19 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
+```
+
+<a id="4d39d8edb01f6207"></a>
+### 4d39d8edb01f6207
+
+```text
+Installed-package attribution record
+Component: rmcp
+Version: 3.1.4
+Declared license: Apache-2.0
+Upstream source: https://github.com/modelcontextprotocol/rust-sdk/
+Declared author/owner metadata: not declared
+The locked registry metadata contains no standalone license/notice text. Canonical SPDX terms named by its license declaration are included with this record; the source and owner metadata are retained here for per-component review.
 ```
 
 <a id="4d534fabbbe1c5b5"></a>

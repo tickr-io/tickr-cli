@@ -116,6 +116,7 @@ redis = { workspace = true }
 rustls = { workspace = true }
 sha2 = { workspace = true }
 chrono = { workspace = true }
+chrono-tz = { workspace = true }
 uuid = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }
@@ -123,6 +124,7 @@ prost = { workspace = true }
 futures-util = { workspace = true }
 rustyline = { version = "18.0.1", default-features = false, features = ["custom-bindings"] }
 libc = "0.2"
+rmcp = { version = "=3.1.4", default-features = false, features = ["server", "transport-io"] }
 
 [dev-dependencies]
 testcontainers-modules = { workspace = true }

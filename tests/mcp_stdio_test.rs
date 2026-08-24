@@ -1,0 +1,4978 @@
+#![cfg(not(madsim))]
+
+use std::{
+    collections::VecDeque,
+    convert::Infallible,
+    os::unix::fs::PermissionsExt,
+    process::Stdio,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
+
+use axum::{
+    body::{Body, Bytes},
+    extract::{Request, State},
+    http::{
+        header::{AUTHORIZATION, CONTENT_TYPE, LOCATION},
+        HeaderMap, HeaderValue, Method, StatusCode, Uri,
+    },
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use futures_util::StreamExt;
+use prost::Message;
+use serde_json::{json, Value};
+use testcontainers_modules::{
+    minio::MinIO,
+    nats::{Nats, NatsServerCmd},
+    postgres::Postgres,
+    testcontainers::{core::ExecCommand, runners::AsyncRunner, ContainerAsync, ImageExt},
+};
+use tickr_proto::{signal as sp, task as tc, workflow as wf, ConductorRelayMessage, EntityType};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::TcpListener,
+    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
+    task::JoinHandle,
+    time::timeout,
+};
+
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const OPENAPI_ROUTE: &str = "/api-docs/openapi.json";
+const REGISTER_ROUTE: &str = "/api/workflows/register";
+const WORKFLOW_LIST_ROUTE: &str = "/api/workflows";
+const TRIGGER_ROUTE: &str = "/api/workflows/{workflow_id}/trigger";
+const WORKFLOW_INSTANCE_LIST_ROUTE: &str = "/api/workflows/{workflow_id}/instances";
+const WORKFLOW_INSTANCE_ROUTE: &str = "/api/workflows/instances/{workflow_instance_id}";
+const TASK_INSTANCE_LIST_ROUTE: &str = "/api/workflows/instances/{workflow_instance_id}/tasks";
+const TASK_LOGS_ROUTE: &str =
+    "/api/workflows/{workflow_id}/instances/{workflow_instance_id}/tasks/{task_instance_id}/logs";
+const CANCEL_WORKFLOW_INSTANCE_ROUTE: &str =
+    "/api/workflows/instances/{workflow_instance_id}/cancel";
+const RESULT_TRUNCATED_HEADER: &str = "x-tickr-result-truncated";
+const LIVE_DATA_AVAILABLE_HEADER: &str = "x-live-data-available";
+const API_ENDPOINT_ENV: &str = "TICKR_MCP_API_ENDPOINT";
+const API_BEARER_TOKEN_ENV: &str = "TICKR_MCP_API_BEARER_TOKEN";
+
+async fn write_frame(stdin: &mut ChildStdin, frame: Value) {
+    let mut encoded = serde_json::to_vec(&frame).expect("encode MCP request");
+    encoded.push(b'\n');
+    timeout(IO_TIMEOUT, stdin.write_all(&encoded))
+        .await
+        .expect("MCP request write timed out")
+        .expect("write MCP request");
+}
+
+async fn read_frame(stdout: &mut BufReader<ChildStdout>) -> Value {
+    let mut line = String::new();
+    let bytes = timeout(IO_TIMEOUT, stdout.read_line(&mut line))
+        .await
+        .expect("MCP response read timed out")
+        .expect("read MCP response");
+    assert_ne!(bytes, 0, "MCP process closed stdout before responding");
+    let frame: Value = serde_json::from_str(&line).expect("stdout must contain JSON frames only");
+    assert_eq!(frame["jsonrpc"], "2.0");
+    frame
+}
+
+#[derive(Clone, Debug)]
+struct CapturedRequest {
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Value,
+}
+
+enum FakeBody {
+    Json(Value),
+    Raw(Vec<u8>),
+    Abort,
+}
+
+struct FakeResponse {
+    status: StatusCode,
+    body: FakeBody,
+    location: Option<String>,
+    truncated_header: Option<&'static str>,
+    live_data_available_header: Option<&'static str>,
+}
+
+impl FakeResponse {
+    fn json(status: StatusCode, body: Value) -> Self {
+        Self {
+            status,
+            body: FakeBody::Json(body),
+            location: None,
+            truncated_header: None,
+            live_data_available_header: None,
+        }
+    }
+
+    fn raw(status: StatusCode, body: impl Into<Vec<u8>>) -> Self {
+        Self {
+            status,
+            body: FakeBody::Raw(body.into()),
+            location: None,
+            truncated_header: None,
+            live_data_available_header: None,
+        }
+    }
+
+    fn abort(status: StatusCode) -> Self {
+        Self {
+            status,
+            body: FakeBody::Abort,
+            location: None,
+            truncated_header: None,
+            live_data_available_header: None,
+        }
+    }
+
+    fn redirect(location: String, body: Value) -> Self {
+        Self {
+            status: StatusCode::TEMPORARY_REDIRECT,
+            body: FakeBody::Json(body),
+            location: Some(location),
+            truncated_header: None,
+            live_data_available_header: None,
+        }
+    }
+
+    fn with_truncated_header(mut self, value: &'static str) -> Self {
+        self.truncated_header = Some(value);
+        self
+    }
+
+    fn with_live_data_available_header(mut self, value: &'static str) -> Self {
+        self.live_data_available_header = Some(value);
+        self
+    }
+}
+
+fn compatible_openapi() -> Value {
+    json!({
+        "info": {"version": "0.2.0"},
+        "paths": {
+            "/api/workflows": {
+                "get": {"parameters": [{"in": "query", "name": "limit"}]}
+            },
+            "/api/workflows/register": {"post": {}},
+            "/api/workflows/{workflow_id}/trigger": {"post": {}},
+            "/api/workflows/{id}/instances": {
+                "get": {"parameters": [{"in": "query", "name": "limit"}]}
+            },
+            "/api/workflows/instances/{id}": {"get": {}},
+            "/api/workflows/instances/{id}/tasks": {
+                "get": {"parameters": [{"in": "query", "name": "limit"}]}
+            },
+            "/api/workflows/{workflow_id}/instances/{workflow_instance_id}/tasks/{task_instance_id}/logs": {
+                "get": {}
+            },
+            "/api/workflows/instances/{id}/cancel": {"post": {}}
+        }
+    })
+}
+
+#[derive(Default)]
+struct FakeApiState {
+    openapi_responses: VecDeque<FakeResponse>,
+    register_responses: VecDeque<FakeResponse>,
+    workflow_list_responses: VecDeque<FakeResponse>,
+    workflow_instance_list_responses: VecDeque<FakeResponse>,
+    workflow_instance_responses: VecDeque<FakeResponse>,
+    task_instance_list_responses: VecDeque<FakeResponse>,
+    task_log_responses: VecDeque<FakeResponse>,
+    trigger_responses: VecDeque<FakeResponse>,
+    cancel_responses: VecDeque<FakeResponse>,
+    requests: Vec<CapturedRequest>,
+}
+
+struct FakeApi {
+    endpoint: String,
+    state: Arc<Mutex<FakeApiState>>,
+    server: JoinHandle<()>,
+}
+
+impl FakeApi {
+    async fn spawn(register_responses: Vec<FakeResponse>) -> Self {
+        Self::spawn_with_routes(
+            vec![FakeResponse::json(StatusCode::OK, compatible_openapi())],
+            register_responses,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .await
+    }
+
+    async fn spawn_with_workflow_lists(workflow_list_responses: Vec<FakeResponse>) -> Self {
+        Self::spawn_with_routes(
+            vec![FakeResponse::json(StatusCode::OK, compatible_openapi())],
+            Vec::new(),
+            workflow_list_responses,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .await
+    }
+
+    async fn spawn_with_workflow_instance_lists(
+        workflow_instance_list_responses: Vec<FakeResponse>,
+    ) -> Self {
+        Self::spawn_with_routes(
+            vec![FakeResponse::json(StatusCode::OK, compatible_openapi())],
+            Vec::new(),
+            Vec::new(),
+            workflow_instance_list_responses,
+            Vec::new(),
+            Vec::new(),
+        )
+        .await
+    }
+
+    async fn spawn_with_task_instance_lists(
+        task_instance_list_responses: Vec<FakeResponse>,
+    ) -> Self {
+        let api = Self::spawn_with_routes(
+            vec![FakeResponse::json(StatusCode::OK, compatible_openapi())],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .await;
+        api.state
+            .lock()
+            .expect("fake API state lock")
+            .task_instance_list_responses = task_instance_list_responses.into();
+        api
+    }
+
+    async fn spawn_with_task_logs(task_log_responses: Vec<FakeResponse>) -> Self {
+        let api = Self::spawn_with_routes(
+            vec![FakeResponse::json(StatusCode::OK, compatible_openapi())],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .await;
+        api.state
+            .lock()
+            .expect("fake API state lock")
+            .task_log_responses = task_log_responses.into();
+        api
+    }
+
+    async fn spawn_with_triggers(trigger_responses: Vec<FakeResponse>) -> Self {
+        Self::spawn_with_routes(
+            vec![FakeResponse::json(StatusCode::OK, compatible_openapi())],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            trigger_responses,
+            Vec::new(),
+        )
+        .await
+    }
+
+    async fn spawn_with_cancels(cancel_responses: Vec<FakeResponse>) -> Self {
+        let api = Self::spawn_with_routes(
+            vec![FakeResponse::json(StatusCode::OK, compatible_openapi())],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .await;
+        api.state
+            .lock()
+            .expect("fake API state lock")
+            .cancel_responses = cancel_responses.into();
+        api
+    }
+
+    async fn spawn_with_openapi(
+        openapi_responses: Vec<FakeResponse>,
+        register_responses: Vec<FakeResponse>,
+    ) -> Self {
+        Self::spawn_with_routes(
+            openapi_responses,
+            register_responses,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .await
+    }
+
+    async fn spawn_with_workflow_instances(workflow_instance_responses: Vec<FakeResponse>) -> Self {
+        Self::spawn_with_routes(
+            vec![FakeResponse::json(StatusCode::OK, compatible_openapi())],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            workflow_instance_responses,
+        )
+        .await
+    }
+
+    async fn spawn_with_routes(
+        openapi_responses: Vec<FakeResponse>,
+        register_responses: Vec<FakeResponse>,
+        workflow_list_responses: Vec<FakeResponse>,
+        workflow_instance_list_responses: Vec<FakeResponse>,
+        trigger_responses: Vec<FakeResponse>,
+        workflow_instance_responses: Vec<FakeResponse>,
+    ) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind fake API");
+        let endpoint = format!(
+            "http://{}",
+            listener.local_addr().expect("fake API local address")
+        );
+        let state = Arc::new(Mutex::new(FakeApiState {
+            openapi_responses: openapi_responses.into(),
+            register_responses: register_responses.into(),
+            workflow_list_responses: workflow_list_responses.into(),
+            workflow_instance_list_responses: workflow_instance_list_responses.into(),
+            trigger_responses: trigger_responses.into(),
+            workflow_instance_responses: workflow_instance_responses.into(),
+            task_instance_list_responses: VecDeque::new(),
+            task_log_responses: VecDeque::new(),
+            cancel_responses: VecDeque::new(),
+            requests: Vec::new(),
+        }));
+        let app = Router::new()
+            .route(OPENAPI_ROUTE, get(fake_openapi))
+            .route(REGISTER_ROUTE, post(fake_register))
+            .route(WORKFLOW_LIST_ROUTE, get(fake_list_workflows))
+            .route(
+                WORKFLOW_INSTANCE_LIST_ROUTE,
+                get(fake_list_workflow_instances),
+            )
+            .route(TASK_INSTANCE_LIST_ROUTE, get(fake_list_task_instances))
+            .route(TASK_LOGS_ROUTE, get(fake_get_task_logs))
+            .route(TRIGGER_ROUTE, post(fake_trigger))
+            .route(WORKFLOW_INSTANCE_ROUTE, get(fake_get_workflow_instance))
+            .route(CANCEL_WORKFLOW_INSTANCE_ROUTE, post(fake_cancel))
+            .with_state(state.clone());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve fake API");
+        });
+        Self {
+            endpoint,
+            state,
+            server,
+        }
+    }
+
+    fn requests(&self) -> Vec<CapturedRequest> {
+        self.state
+            .lock()
+            .expect("fake API state lock")
+            .requests
+            .clone()
+    }
+}
+
+impl Drop for FakeApi {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+async fn fake_openapi(
+    State(state): State<Arc<Mutex<FakeApiState>>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    let response = {
+        let mut state = state.lock().expect("fake API state lock");
+        state.requests.push(CapturedRequest {
+            method,
+            uri,
+            headers,
+            body: Value::Null,
+        });
+        state.openapi_responses.pop_front().unwrap_or_else(|| {
+            FakeResponse::json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"message": "unexpected extra OpenAPI request"}),
+            )
+        })
+    };
+    render_fake_response(response)
+}
+
+async fn fake_register(
+    State(state): State<Arc<Mutex<FakeApiState>>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let body = serde_json::from_slice(&body).expect("Register request JSON");
+    let response = {
+        let mut state = state.lock().expect("fake API state lock");
+        state.requests.push(CapturedRequest {
+            method,
+            uri,
+            headers,
+            body,
+        });
+        state.register_responses.pop_front().unwrap_or_else(|| {
+            FakeResponse::json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"message": "unexpected extra Register request"}),
+            )
+        })
+    };
+    render_fake_response(response)
+}
+
+async fn fake_trigger(
+    State(state): State<Arc<Mutex<FakeApiState>>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let body = serde_json::from_slice(&body).expect("Trigger request JSON");
+    let response = {
+        let mut state = state.lock().expect("fake API state lock");
+        state.requests.push(CapturedRequest {
+            method,
+            uri,
+            headers,
+            body,
+        });
+        state.trigger_responses.pop_front().unwrap_or_else(|| {
+            FakeResponse::json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"message": "unexpected extra Trigger request"}),
+            )
+        })
+    };
+    render_fake_response(response)
+}
+
+async fn fake_cancel(
+    State(state): State<Arc<Mutex<FakeApiState>>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let body = serde_json::from_slice(&body).expect("Cancel request JSON");
+    let response = {
+        let mut state = state.lock().expect("fake API state lock");
+        state.requests.push(CapturedRequest {
+            method,
+            uri,
+            headers,
+            body,
+        });
+        state.cancel_responses.pop_front().unwrap_or_else(|| {
+            FakeResponse::json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"message": "unexpected extra Cancel request"}),
+            )
+        })
+    };
+    render_fake_response(response)
+}
+
+async fn fake_list_workflows(
+    State(state): State<Arc<Mutex<FakeApiState>>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    let mut state = state.lock().expect("fake API state lock");
+    state.requests.push(CapturedRequest {
+        method,
+        uri,
+        headers,
+        body: Value::Null,
+    });
+    let response = state
+        .workflow_list_responses
+        .pop_front()
+        .unwrap_or_else(|| {
+            FakeResponse::json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"message": "unexpected extra Workflow list request"}),
+            )
+        });
+    render_fake_response(response)
+}
+
+async fn fake_list_workflow_instances(
+    State(state): State<Arc<Mutex<FakeApiState>>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    let response = {
+        let mut state = state.lock().expect("fake API state lock");
+        state.requests.push(CapturedRequest {
+            method,
+            uri,
+            headers,
+            body: Value::Null,
+        });
+        state
+            .workflow_instance_list_responses
+            .pop_front()
+            .unwrap_or_else(|| {
+                FakeResponse::json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({"message": "unexpected extra Workflow-instance list request"}),
+                )
+            })
+    };
+    render_fake_response(response)
+}
+
+async fn fake_list_task_instances(
+    State(state): State<Arc<Mutex<FakeApiState>>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    let response = {
+        let mut state = state.lock().expect("fake API state lock");
+        state.requests.push(CapturedRequest {
+            method,
+            uri,
+            headers,
+            body: Value::Null,
+        });
+        state
+            .task_instance_list_responses
+            .pop_front()
+            .unwrap_or_else(|| {
+                FakeResponse::json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({"message": "unexpected extra Task-instance list request"}),
+                )
+            })
+    };
+    render_fake_response(response)
+}
+
+async fn fake_get_task_logs(
+    State(state): State<Arc<Mutex<FakeApiState>>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    let response = {
+        let mut state = state.lock().expect("fake API state lock");
+        state.requests.push(CapturedRequest {
+            method,
+            uri,
+            headers,
+            body: Value::Null,
+        });
+        state.task_log_responses.pop_front().unwrap_or_else(|| {
+            FakeResponse::json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"message": "unexpected extra Task-instance Log request"}),
+            )
+        })
+    };
+    render_fake_response(response)
+}
+
+async fn fake_get_workflow_instance(
+    State(state): State<Arc<Mutex<FakeApiState>>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    let response = {
+        let mut state = state.lock().expect("fake API state lock");
+        state.requests.push(CapturedRequest {
+            method,
+            uri,
+            headers,
+            body: Value::Null,
+        });
+        state
+            .workflow_instance_responses
+            .pop_front()
+            .unwrap_or_else(|| {
+                FakeResponse::json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({"message": "unexpected extra Workflow-instance detail request"}),
+                )
+            })
+    };
+    render_fake_response(response)
+}
+
+fn render_fake_response(response: FakeResponse) -> Response {
+    let FakeResponse {
+        status,
+        body,
+        location,
+        truncated_header,
+        live_data_available_header,
+    } = response;
+    let mut rendered = match body {
+        FakeBody::Json(body) => (status, Json(body)).into_response(),
+        FakeBody::Raw(body) => (status, body).into_response(),
+        FakeBody::Abort => {
+            let stream = futures_util::stream::once(async {
+                Err::<Bytes, std::io::Error>(std::io::Error::other(
+                    "fake API aborted response body",
+                ))
+            });
+            let mut response = Response::new(Body::from_stream(stream));
+            *response.status_mut() = status;
+            response
+        }
+    };
+    if let Some(location) = location {
+        rendered.headers_mut().insert(
+            LOCATION,
+            HeaderValue::from_str(&location).expect("valid fake redirect location"),
+        );
+    }
+    if let Some(value) = truncated_header {
+        rendered
+            .headers_mut()
+            .insert(RESULT_TRUNCATED_HEADER, HeaderValue::from_static(value));
+    }
+    if let Some(value) = live_data_available_header {
+        rendered
+            .headers_mut()
+            .insert(LIVE_DATA_AVAILABLE_HEADER, HeaderValue::from_static(value));
+    }
+    rendered
+}
+
+struct McpChild {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    stderr: ChildStderr,
+}
+
+impl McpChild {
+    async fn spawn(
+        cli_endpoint: Option<&str>,
+        environment_endpoint: Option<&str>,
+        bearer_token: Option<&str>,
+    ) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tickr-cli"));
+        command
+            .arg("mcp")
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        if let Some(endpoint) = cli_endpoint {
+            command.arg("--api-endpoint").arg(endpoint);
+        }
+        if let Some(endpoint) = environment_endpoint {
+            command.env(API_ENDPOINT_ENV, endpoint);
+        }
+        if let Some(bearer_token) = bearer_token {
+            command.env(API_BEARER_TOKEN_ENV, bearer_token);
+        }
+
+        let mut child = command.spawn().expect("launch tickr-cli MCP facade");
+        let stdin = child.stdin.take().expect("piped stdin");
+        let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let stderr = child.stderr.take().expect("piped stderr");
+        Self {
+            child,
+            stdin,
+            stdout,
+            stderr,
+        }
+    }
+
+    async fn initialize(&mut self) -> Value {
+        write_frame(
+            &mut self.stdin,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": {"name": "tickr-wire-test", "version": "1"}
+                }
+            }),
+        )
+        .await;
+        let initialized = read_frame(&mut self.stdout).await;
+        write_frame(
+            &mut self.stdin,
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        )
+        .await;
+        initialized
+    }
+
+    async fn list_tools(&mut self, id: u64) -> Value {
+        write_frame(
+            &mut self.stdin,
+            json!({"jsonrpc": "2.0", "id": id, "method": "tools/list", "params": {}}),
+        )
+        .await;
+        read_frame(&mut self.stdout).await
+    }
+
+    async fn call_tool(&mut self, id: u64, name: &str, arguments: Value) -> Value {
+        write_frame(
+            &mut self.stdin,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": name,
+                    "arguments": arguments
+                }
+            }),
+        )
+        .await;
+        read_frame(&mut self.stdout).await
+    }
+
+    async fn register_workflow(&mut self, id: u64, arguments: Value) -> Value {
+        write_frame(
+            &mut self.stdin,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": "register_workflow",
+                    "arguments": arguments
+                }
+            }),
+        )
+        .await;
+        read_frame(&mut self.stdout).await
+    }
+
+    async fn trigger_workflow(&mut self, id: u64, arguments: Value) -> Value {
+        write_frame(
+            &mut self.stdin,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": "trigger_workflow",
+                    "arguments": arguments
+                }
+            }),
+        )
+        .await;
+        read_frame(&mut self.stdout).await
+    }
+
+    async fn cancel_workflow_instance(&mut self, id: u64, arguments: Value) -> Value {
+        write_frame(
+            &mut self.stdin,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": "cancel_workflow_instance",
+                    "arguments": arguments
+                }
+            }),
+        )
+        .await;
+        read_frame(&mut self.stdout).await
+    }
+
+    async fn list_workflows(&mut self, id: u64, arguments: Value) -> Value {
+        write_frame(
+            &mut self.stdin,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": "list_workflows",
+                    "arguments": arguments
+                }
+            }),
+        )
+        .await;
+        read_frame(&mut self.stdout).await
+    }
+
+    async fn list_workflow_instances(&mut self, id: u64, arguments: Value) -> Value {
+        write_frame(
+            &mut self.stdin,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": "list_workflow_instances",
+                    "arguments": arguments
+                }
+            }),
+        )
+        .await;
+        read_frame(&mut self.stdout).await
+    }
+
+    async fn list_task_instances(&mut self, id: u64, arguments: Value) -> Value {
+        write_frame(
+            &mut self.stdin,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": "list_task_instances",
+                    "arguments": arguments
+                }
+            }),
+        )
+        .await;
+        read_frame(&mut self.stdout).await
+    }
+
+    async fn get_task_logs(&mut self, id: u64, arguments: Value) -> Value {
+        write_frame(
+            &mut self.stdin,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_task_logs",
+                    "arguments": arguments
+                }
+            }),
+        )
+        .await;
+        read_frame(&mut self.stdout).await
+    }
+
+    async fn get_workflow_instance(&mut self, id: u64, arguments: Value) -> Value {
+        write_frame(
+            &mut self.stdin,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_workflow_instance",
+                    "arguments": arguments
+                }
+            }),
+        )
+        .await;
+        read_frame(&mut self.stdout).await
+    }
+
+    async fn finish(mut self) -> (String, String) {
+        drop(self.stdin);
+        let status = timeout(IO_TIMEOUT, self.child.wait())
+            .await
+            .expect("MCP process did not stop after EOF")
+            .expect("wait for MCP process");
+        assert!(status.success(), "MCP process exited with {status}");
+
+        let mut remaining_stdout = String::new();
+        self.stdout
+            .read_to_string(&mut remaining_stdout)
+            .await
+            .expect("drain stdout");
+        for line in remaining_stdout.lines().filter(|line| !line.is_empty()) {
+            let frame: Value =
+                serde_json::from_str(line).expect("stdout contains only JSON frames");
+            assert_eq!(frame["jsonrpc"], "2.0");
+        }
+
+        let mut diagnostics = String::new();
+        self.stderr
+            .read_to_string(&mut diagnostics)
+            .await
+            .expect("read diagnostics");
+        (remaining_stdout, diagnostics)
+    }
+}
+
+fn assert_register_tool(tool: &Value) {
+    assert_eq!(tool["name"], "register_workflow");
+    let description = tool["description"].as_str().expect("tool description");
+    assert!(description.contains("mutates Data-plane state"));
+    assert!(description.contains("no Idempotency-Key semantics"));
+    assert_eq!(tool["inputSchema"]["type"], "object");
+    assert_eq!(tool["inputSchema"]["required"], json!(["nickel_source"]));
+    assert_eq!(
+        tool["inputSchema"]["properties"]["nickel_source"]["type"],
+        "string"
+    );
+    assert_eq!(
+        tool["inputSchema"]["properties"]["namespace"]["type"],
+        "string"
+    );
+    assert!(
+        tool["inputSchema"]["properties"]["nickel_source"]["description"]
+            .as_str()
+            .is_some_and(|description| description.contains("512 KiB"))
+    );
+    assert_eq!(tool["annotations"]["readOnlyHint"], false);
+    assert_eq!(tool["annotations"]["destructiveHint"], true);
+    assert_eq!(tool["annotations"]["idempotentHint"], false);
+}
+
+fn assert_trigger_workflow_tool(tool: &Value) {
+    assert_eq!(tool["name"], "trigger_workflow");
+    let description = tool["description"].as_str().expect("tool description");
+    assert!(description.contains("mutates Data-plane state"));
+    assert!(description.contains("caller-supplied Idempotency-Key"));
+    assert!(description.contains("never retries automatically"));
+    assert_eq!(tool["inputSchema"]["type"], "object");
+    assert_eq!(
+        tool["inputSchema"]["required"],
+        json!(["workflow_id", "idempotency_key"])
+    );
+    let properties = &tool["inputSchema"]["properties"];
+    assert_eq!(properties["workflow_id"]["format"], "uuid");
+    assert_eq!(properties["idempotency_key"]["minLength"], 1);
+    assert_eq!(properties["scheduled_at"]["format"], "date-time");
+    assert_eq!(properties["inputs"]["type"], "object");
+    assert_eq!(properties["name"]["maxLength"], 200);
+    assert_eq!(tool["annotations"]["readOnlyHint"], false);
+    assert_eq!(tool["annotations"]["destructiveHint"], true);
+    assert_eq!(tool["annotations"]["idempotentHint"], true);
+}
+
+fn assert_cancel_workflow_instance_tool(tool: &Value) {
+    assert_eq!(tool["name"], "cancel_workflow_instance");
+    let description = tool["description"].as_str().expect("tool description");
+    assert!(description.contains("mutates Data-plane state"));
+    assert!(description.contains("caller-supplied Idempotency-Key"));
+    assert!(description.contains("never retries automatically"));
+    assert_eq!(tool["inputSchema"]["type"], "object");
+    assert_eq!(
+        tool["inputSchema"]["required"],
+        json!(["workflow_instance_id", "idempotency_key"])
+    );
+    let properties = &tool["inputSchema"]["properties"];
+    assert_eq!(properties["workflow_instance_id"]["format"], "uuid");
+    assert_eq!(properties["idempotency_key"]["minLength"], 1);
+    assert!(properties["note"]["description"]
+        .as_str()
+        .is_some_and(|description| description.contains("4 KiB")));
+    assert_eq!(tool["annotations"]["readOnlyHint"], false);
+    assert_eq!(tool["annotations"]["destructiveHint"], true);
+    assert_eq!(tool["annotations"]["idempotentHint"], true);
+}
+
+fn assert_list_workflows_tool(tool: &Value) {
+    assert_eq!(tool["name"], "list_workflows");
+    let description = tool["description"].as_str().expect("tool description");
+    assert!(description.contains("fresh bounded canonical Workflow projection"));
+    assert!(description.contains("read-only"));
+    assert!(description.contains("no polling"));
+    assert_eq!(tool["inputSchema"]["type"], "object");
+    assert_eq!(tool["inputSchema"]["required"], json!([]));
+    let limit = &tool["inputSchema"]["properties"]["limit"];
+    assert_eq!(limit["type"], "integer");
+    assert_eq!(limit["minimum"], 1);
+    assert_eq!(limit["maximum"], 200);
+    assert_eq!(limit["default"], 50);
+    assert_eq!(tool["annotations"]["readOnlyHint"], true);
+    assert_eq!(tool["annotations"]["destructiveHint"], false);
+    assert_eq!(tool["annotations"]["idempotentHint"], true);
+}
+
+fn assert_list_workflow_instances_tool(tool: &Value) {
+    assert_eq!(tool["name"], "list_workflow_instances");
+    let description = tool["description"].as_str().expect("tool description");
+    assert!(description.contains("fresh bounded canonical newest-first"));
+    assert!(description.contains("read-only"));
+    assert!(description.contains("no polling"));
+    assert!(description.contains("truncation"));
+    assert!(description.contains("live-data availability"));
+    assert_eq!(tool["inputSchema"]["type"], "object");
+    assert_eq!(tool["inputSchema"]["required"], json!(["workflow_id"]));
+    assert_eq!(
+        tool["inputSchema"]["properties"]["workflow_id"]["format"],
+        "uuid"
+    );
+    let limit = &tool["inputSchema"]["properties"]["limit"];
+    assert_eq!(limit["minimum"], 1);
+    assert_eq!(limit["maximum"], 200);
+    assert_eq!(limit["default"], 50);
+    assert_eq!(tool["inputSchema"]["properties"]["date"]["format"], "date");
+    assert_eq!(tool["inputSchema"]["properties"]["tz"]["type"], "string");
+    assert_eq!(tool["annotations"]["readOnlyHint"], true);
+    assert_eq!(tool["annotations"]["destructiveHint"], false);
+    assert_eq!(tool["annotations"]["idempotentHint"], true);
+}
+
+fn assert_list_task_instances_tool(tool: &Value) {
+    assert_eq!(tool["name"], "list_task_instances");
+    let description = tool["description"].as_str().expect("tool description");
+    assert!(description.contains("fresh bounded canonical Task-instance projection"));
+    assert!(description.contains("read-only"));
+    assert!(description.contains("preserves every Task-instance field"));
+    assert!(description.contains("without adapter sorting or polling"));
+    assert!(description.contains("truncation independently from live-data availability"));
+    assert_eq!(tool["inputSchema"]["type"], "object");
+    assert_eq!(
+        tool["inputSchema"]["required"],
+        json!(["workflow_instance_id"])
+    );
+    assert_eq!(
+        tool["inputSchema"]["properties"]["workflow_instance_id"]["format"],
+        "uuid"
+    );
+    let limit = &tool["inputSchema"]["properties"]["limit"];
+    assert_eq!(limit["type"], "integer");
+    assert_eq!(limit["minimum"], 1);
+    assert_eq!(limit["maximum"], 200);
+    assert_eq!(limit["default"], 50);
+    assert_eq!(tool["annotations"]["readOnlyHint"], true);
+    assert_eq!(tool["annotations"]["destructiveHint"], false);
+    assert_eq!(tool["annotations"]["idempotentHint"], true);
+}
+
+fn assert_get_workflow_instance_tool(tool: &Value) {
+    assert_eq!(tool["name"], "get_workflow_instance");
+    let description = tool["description"].as_str().expect("tool description");
+    assert!(description.contains("fresh complete canonical Instance snapshot"));
+    assert!(description.contains("read-only"));
+    assert!(description.contains("without polling, caching, or graph clipping"));
+    assert!(description.contains("oversized snapshots fail explicitly"));
+    assert_eq!(tool["inputSchema"]["type"], "object");
+    assert_eq!(
+        tool["inputSchema"]["required"],
+        json!(["workflow_instance_id"])
+    );
+    assert_eq!(
+        tool["inputSchema"]["properties"]["workflow_instance_id"]["format"],
+        "uuid"
+    );
+    assert_eq!(tool["annotations"]["readOnlyHint"], true);
+    assert_eq!(tool["annotations"]["destructiveHint"], false);
+    assert_eq!(tool["annotations"]["idempotentHint"], true);
+}
+
+fn assert_get_task_logs_tool(tool: &Value) {
+    assert_eq!(tool["name"], "get_task_logs");
+    let description = tool["description"].as_str().expect("tool description");
+    assert!(description.contains("fresh bounded tail page"));
+    assert!(description.contains("read-only"));
+    assert!(description.contains("without full-content download"));
+    assert!(description.contains("hidden polling"));
+    let schema = &tool["inputSchema"];
+    assert_eq!(
+        schema["required"],
+        json!(["workflow_id", "workflow_instance_id", "task_instance_id"])
+    );
+    for identity in ["workflow_id", "workflow_instance_id", "task_instance_id"] {
+        assert_eq!(schema["properties"][identity]["format"], "uuid");
+    }
+    assert_eq!(schema["properties"]["tail_batches"]["minimum"], 1);
+    assert_eq!(schema["properties"]["tail_batches"]["maximum"], 200);
+    assert_eq!(schema["properties"]["tail_batches"]["default"], 50);
+    assert_eq!(schema["properties"]["before_seq"]["minimum"], 0);
+    assert_eq!(tool["annotations"]["readOnlyHint"], true);
+    assert_eq!(tool["annotations"]["destructiveHint"], false);
+    assert_eq!(tool["annotations"]["idempotentHint"], true);
+}
+
+fn assert_sealed_input_schema(tool: &Value, expected_properties: &[&str]) {
+    let schema = &tool["inputSchema"];
+    assert_eq!(schema["type"], "object");
+    assert_eq!(schema["additionalProperties"], false);
+
+    let properties = schema["properties"]
+        .as_object()
+        .expect("tool inputSchema properties");
+    let mut actual_names = properties.keys().map(String::as_str).collect::<Vec<_>>();
+    let mut expected_names = expected_properties.to_vec();
+    actual_names.sort_unstable();
+    expected_names.sort_unstable();
+    assert_eq!(actual_names, expected_names, "unexpected tool input fields");
+
+    for (name, property) in properties {
+        assert!(
+            property["type"].is_string(),
+            "{name} must declare a protocol-visible type"
+        );
+        assert!(
+            property["description"]
+                .as_str()
+                .is_some_and(|description| !description.is_empty()),
+            "{name} must declare a protocol-visible description"
+        );
+    }
+
+    for annotation in ["readOnlyHint", "destructiveHint", "idempotentHint"] {
+        assert!(
+            tool["annotations"][annotation].is_boolean(),
+            "{annotation} must be protocol-visible"
+        );
+    }
+}
+
+fn assert_observation(response: &Value, status: StatusCode, data: &Value) {
+    assert!(response.get("error").is_none(), "unexpected protocol error");
+    assert_eq!(response["result"]["isError"], false);
+    let observation = &response["result"]["structuredContent"];
+    assert_eq!(observation["ok"], true);
+    assert_eq!(observation["http_status"], status.as_u16());
+    assert_eq!(&observation["data"], data);
+    chrono::DateTime::parse_from_rfc3339(
+        observation["observed_at"]
+            .as_str()
+            .expect("observation time string"),
+    )
+    .expect("RFC 3339 observation time");
+}
+
+fn assert_error_code(response: &Value, code: &str) {
+    assert!(response.get("error").is_none(), "unexpected protocol error");
+    assert_eq!(response["result"]["isError"], true);
+    assert_eq!(
+        response["result"]["structuredContent"]["error"]["code"],
+        code
+    );
+}
+
+fn assert_failure(response: &Value, code: &str, status: Option<StatusCode>, message: &str) {
+    assert_error_code(response, code);
+    let observation = &response["result"]["structuredContent"];
+    assert_eq!(observation["ok"], false);
+    assert_eq!(observation["error"]["message"], message);
+    assert_eq!(
+        observation.get("http_status").and_then(Value::as_u64),
+        status.map(|status| u64::from(status.as_u16()))
+    );
+    assert_eq!(
+        observation["error"]
+            .as_object()
+            .expect("error object")
+            .len(),
+        2
+    );
+    chrono::DateTime::parse_from_rfc3339(
+        observation["observed_at"]
+            .as_str()
+            .expect("observation time string"),
+    )
+    .expect("RFC 3339 observation time");
+}
+
+async fn assert_incompatible_document_is_cached(document: Value) {
+    let fake_api = FakeApi::spawn_with_openapi(
+        vec![FakeResponse::json(StatusCode::OK, document)],
+        vec![FakeResponse::json(
+            StatusCode::OK,
+            json!({"status": "NoOp"}),
+        )],
+    )
+    .await;
+    let mut process = McpChild::spawn(Some(&fake_api.endpoint), None, None).await;
+    process.initialize().await;
+
+    let first = process
+        .register_workflow(100, json!({"nickel_source": "42"}))
+        .await;
+    assert_error_code(&first, "incompatible_api");
+    let second = process
+        .register_workflow(101, json!({"nickel_source": "42"}))
+        .await;
+    assert_error_code(&second, "incompatible_api");
+
+    process.finish().await;
+    let requests = fake_api.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, Method::GET);
+    assert_eq!(requests[0].uri.path(), OPENAPI_ROUTE);
+}
+
+#[tokio::test]
+async fn child_process_negotiates_registry_and_survives_malformed_request() {
+    let mut process = McpChild::spawn(None, None, None).await;
+    let initialized = process.initialize().await;
+    assert_eq!(initialized["id"], 1);
+    assert_eq!(initialized["result"]["protocolVersion"], "2025-11-25");
+    assert_eq!(initialized["result"]["serverInfo"]["name"], "tickr-cli");
+    assert_eq!(
+        initialized["result"]["serverInfo"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
+    assert!(initialized["result"]["capabilities"]["tools"].is_object());
+
+    let tools = process.list_tools(2).await;
+    assert_eq!(tools["id"], 2);
+    let registry = tools["result"]["tools"]
+        .as_array()
+        .expect("tools/list array");
+    assert_eq!(registry.len(), 8);
+    assert_register_tool(&registry[0]);
+    assert_list_workflows_tool(&registry[1]);
+    assert_trigger_workflow_tool(&registry[2]);
+    assert_list_workflow_instances_tool(&registry[3]);
+    assert_get_workflow_instance_tool(&registry[4]);
+    assert_list_task_instances_tool(&registry[5]);
+    assert_get_task_logs_tool(&registry[6]);
+    assert_cancel_workflow_instance_tool(&registry[7]);
+    let names = registry
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("tool name"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        names,
+        vec![
+            "register_workflow",
+            "list_workflows",
+            "trigger_workflow",
+            "list_workflow_instances",
+            "get_workflow_instance",
+            "list_task_instances",
+            "get_task_logs",
+            "cancel_workflow_instance",
+        ]
+    );
+    assert_sealed_input_schema(&registry[0], &["nickel_source", "namespace"]);
+    assert_sealed_input_schema(&registry[1], &["limit"]);
+    assert_sealed_input_schema(
+        &registry[2],
+        &[
+            "workflow_id",
+            "idempotency_key",
+            "scheduled_at",
+            "inputs",
+            "name",
+        ],
+    );
+    assert_sealed_input_schema(&registry[3], &["workflow_id", "limit", "date", "tz"]);
+    assert_sealed_input_schema(&registry[4], &["workflow_instance_id"]);
+    assert_sealed_input_schema(&registry[5], &["workflow_instance_id", "limit"]);
+    assert_sealed_input_schema(
+        &registry[6],
+        &[
+            "workflow_id",
+            "workflow_instance_id",
+            "task_instance_id",
+            "tail_batches",
+            "before_seq",
+        ],
+    );
+    assert_sealed_input_schema(
+        &registry[7],
+        &["workflow_instance_id", "idempotency_key", "note"],
+    );
+    for deferred_name in [
+        "discover_agents",
+        "resolve_agent",
+        "wakeup",
+        "patch",
+        "replay",
+        "task_message",
+        "tickr_ctx",
+        "health",
+        "start_formation",
+        "stop_formation",
+        "operator_status",
+    ] {
+        assert!(!names.contains(&deferred_name));
+    }
+
+    write_frame(
+        &mut process.stdin,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/list",
+            "params": []
+        }),
+    )
+    .await;
+    let malformed = read_frame(&mut process.stdout).await;
+    assert_eq!(malformed["error"]["code"], -32600);
+
+    let after_error = process.list_tools(4).await;
+    assert_eq!(after_error["id"], 4);
+    assert_eq!(
+        after_error["result"]["tools"].as_array().map(Vec::len),
+        Some(8)
+    );
+
+    let (_, diagnostics) = process.finish().await;
+    assert!(
+        diagnostics.contains("MCP facade ready"),
+        "expected MCP diagnostics on stderr, got {diagnostics:?}"
+    );
+}
+
+#[tokio::test]
+async fn sealed_eight_tool_protocol_maps_each_call_once_and_rejects_pre_http_failures() {
+    let workflow_id = "00000000-0000-4000-8000-000000000010";
+    let workflow_instance_id = "00000000-0000-4000-8000-000000000100";
+    let task_instance_id = "00000000-0000-4000-8000-000000001001";
+    let signal_id = "00000000-0000-4000-8000-000000009001";
+    let scheduled_at = "2026-08-24T12:00:00Z";
+    let register_data = json!({
+        "message": "unchanged",
+        "status": "NoOp",
+        "workflow_id": workflow_id,
+        "workflow_version": 7
+    });
+    let workflow_rows = json!([]);
+    let trigger_data = json!({
+        "signal_id": signal_id,
+        "scheduled_at": scheduled_at,
+        "deduplicated": false
+    });
+    let workflow_instance_rows = json!([]);
+    let snapshot =
+        instance_snapshot_fixture(workflow_instance_id, "live", "InProgress", "protocol-suite");
+    let task_rows = json!([]);
+    let log_page = json!({
+        "batches": [{"seq": 49, "text": "protocol sealed\n"}],
+        "last_seq": 49,
+        "has_earlier": false,
+        "marker_present": true,
+        "exit_status": 0,
+        "exit_reason": "completed"
+    });
+
+    let fake_api = FakeApi::spawn_with_routes(
+        vec![FakeResponse::json(StatusCode::OK, compatible_openapi())],
+        vec![FakeResponse::json(StatusCode::OK, register_data.clone())],
+        vec![FakeResponse::json(StatusCode::OK, workflow_rows.clone())
+            .with_truncated_header("false")],
+        vec![
+            FakeResponse::json(StatusCode::OK, workflow_instance_rows.clone())
+                .with_truncated_header("false")
+                .with_live_data_available_header("true"),
+        ],
+        vec![FakeResponse::json(
+            StatusCode::ACCEPTED,
+            trigger_data.clone(),
+        )],
+        vec![FakeResponse::json(StatusCode::OK, snapshot.clone())],
+    )
+    .await;
+    {
+        let mut state = fake_api.state.lock().expect("fake API state lock");
+        state.task_instance_list_responses =
+            vec![FakeResponse::json(StatusCode::OK, task_rows.clone())
+                .with_truncated_header("false")
+                .with_live_data_available_header("true")]
+            .into();
+        state.task_log_responses =
+            vec![FakeResponse::json(StatusCode::OK, log_page.clone())].into();
+        state.cancel_responses = vec![FakeResponse::json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "cancel temporarily unavailable"}),
+        )]
+        .into();
+    }
+
+    let mut process = McpChild::spawn(Some(&fake_api.endpoint), None, None).await;
+    let initialized = process.initialize().await;
+    assert_eq!(initialized["result"]["protocolVersion"], "2025-11-25");
+
+    let listed = process.list_tools(2).await;
+    let registry = listed["result"]["tools"]
+        .as_array()
+        .expect("tools/list array");
+    assert_eq!(registry.len(), 8);
+    assert_register_tool(&registry[0]);
+    assert_list_workflows_tool(&registry[1]);
+    assert_trigger_workflow_tool(&registry[2]);
+    assert_list_workflow_instances_tool(&registry[3]);
+    assert_get_workflow_instance_tool(&registry[4]);
+    assert_list_task_instances_tool(&registry[5]);
+    assert_get_task_logs_tool(&registry[6]);
+    assert_cancel_workflow_instance_tool(&registry[7]);
+
+    let unknown = process.call_tool(3, "discover_agents", json!({})).await;
+    assert_eq!(unknown["error"]["code"], -32601);
+    let malformed = process.call_tool(4, "register_workflow", json!({})).await;
+    assert_failure(
+        &malformed,
+        "invalid_input",
+        None,
+        "register_workflow arguments do not match declared schema",
+    );
+    let out_of_bounds = process
+        .call_tool(5, "list_workflows", json!({"limit": 201}))
+        .await;
+    assert_failure(
+        &out_of_bounds,
+        "invalid_input",
+        None,
+        "limit must be between 1 and 200",
+    );
+    assert!(
+        fake_api.requests().is_empty(),
+        "unknown tools and malformed arguments must not issue HTTP"
+    );
+
+    let registered = process
+        .call_tool(
+            10,
+            "register_workflow",
+            json!({"nickel_source": "42", "namespace": "protocol"}),
+        )
+        .await;
+    assert_observation(&registered, StatusCode::OK, &register_data);
+    let workflows = process
+        .call_tool(11, "list_workflows", json!({"limit": 7}))
+        .await;
+    assert_observation(&workflows, StatusCode::OK, &workflow_rows);
+    let triggered = process
+        .call_tool(
+            12,
+            "trigger_workflow",
+            json!({
+                "workflow_id": workflow_id,
+                "idempotency_key": "protocol-trigger-key",
+                "scheduled_at": scheduled_at,
+                "inputs": {"suite": true},
+                "name": "protocol seal"
+            }),
+        )
+        .await;
+    assert_observation(&triggered, StatusCode::ACCEPTED, &trigger_data);
+    let workflow_instances = process
+        .call_tool(
+            13,
+            "list_workflow_instances",
+            json!({"workflow_id": workflow_id, "limit": 8}),
+        )
+        .await;
+    assert_observation(&workflow_instances, StatusCode::OK, &workflow_instance_rows);
+    let workflow_instance = process
+        .call_tool(
+            14,
+            "get_workflow_instance",
+            json!({"workflow_instance_id": workflow_instance_id}),
+        )
+        .await;
+    assert_observation(&workflow_instance, StatusCode::OK, &snapshot);
+    let task_instances = process
+        .call_tool(
+            15,
+            "list_task_instances",
+            json!({"workflow_instance_id": workflow_instance_id, "limit": 9}),
+        )
+        .await;
+    assert_observation(&task_instances, StatusCode::OK, &task_rows);
+    let task_logs = process
+        .call_tool(
+            16,
+            "get_task_logs",
+            json!({
+                "workflow_id": workflow_id,
+                "workflow_instance_id": workflow_instance_id,
+                "task_instance_id": task_instance_id,
+                "tail_batches": 10,
+                "before_seq": 50
+            }),
+        )
+        .await;
+    assert_observation(&task_logs, StatusCode::OK, &log_page);
+    let cancelled = process
+        .call_tool(
+            17,
+            "cancel_workflow_instance",
+            json!({
+                "workflow_instance_id": workflow_instance_id,
+                "idempotency_key": "protocol-cancel-key",
+                "note": "protocol suite"
+            }),
+        )
+        .await;
+    assert_failure(
+        &cancelled,
+        "api_unavailable",
+        Some(StatusCode::SERVICE_UNAVAILABLE),
+        "cancel temporarily unavailable",
+    );
+
+    let (remaining_stdout, diagnostics) = process.finish().await;
+    assert!(remaining_stdout.is_empty());
+    assert!(diagnostics.contains("MCP facade ready"));
+
+    let requests = fake_api.requests();
+    assert_eq!(requests.len(), 9);
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.uri.path() == OPENAPI_ROUTE)
+            .count(),
+        1,
+        "compatibility result must be cached for process lifetime"
+    );
+    assert_eq!(requests[0].method, Method::GET);
+    assert_eq!(requests[0].uri.path(), OPENAPI_ROUTE);
+
+    assert_eq!(requests[1].method, Method::POST);
+    assert_eq!(requests[1].uri.path(), REGISTER_ROUTE);
+    assert_eq!(
+        requests[1].body,
+        json!({"nickel_source": "42", "namespace": "protocol"})
+    );
+    assert!(!requests[1].headers.contains_key("Idempotency-Key"));
+
+    assert_eq!(requests[2].method, Method::GET);
+    assert_eq!(requests[2].uri.path(), WORKFLOW_LIST_ROUTE);
+    assert_eq!(requests[2].uri.query(), Some("limit=7"));
+
+    assert_eq!(requests[3].method, Method::POST);
+    assert_eq!(
+        requests[3].uri.path(),
+        format!("/api/workflows/{workflow_id}/trigger")
+    );
+    assert_eq!(
+        requests[3].headers.get("Idempotency-Key"),
+        Some(&HeaderValue::from_static("protocol-trigger-key"))
+    );
+    assert_eq!(
+        requests[3].body,
+        json!({
+            "scheduled_at": scheduled_at,
+            "inputs": {"suite": true},
+            "name": "protocol seal"
+        })
+    );
+
+    assert_eq!(requests[4].method, Method::GET);
+    assert_eq!(
+        requests[4].uri.path(),
+        format!("/api/workflows/{workflow_id}/instances")
+    );
+    assert_eq!(requests[4].uri.query(), Some("limit=8"));
+
+    assert_eq!(requests[5].method, Method::GET);
+    assert_eq!(
+        requests[5].uri.path(),
+        format!("/api/workflows/instances/{workflow_instance_id}")
+    );
+    assert!(requests[5].uri.query().is_none());
+
+    assert_eq!(requests[6].method, Method::GET);
+    assert_eq!(
+        requests[6].uri.path(),
+        format!("/api/workflows/instances/{workflow_instance_id}/tasks")
+    );
+    assert_eq!(requests[6].uri.query(), Some("limit=9"));
+
+    assert_eq!(requests[7].method, Method::GET);
+    assert_eq!(
+        requests[7].uri.path(),
+        format!(
+            "/api/workflows/{workflow_id}/instances/{workflow_instance_id}/tasks/{task_instance_id}/logs"
+        )
+    );
+    assert_eq!(
+        requests[7].uri.query(),
+        Some("tail_batches=10&before_seq=50")
+    );
+
+    assert_eq!(requests[8].method, Method::POST);
+    assert_eq!(
+        requests[8].uri.path(),
+        format!("/api/workflows/instances/{workflow_instance_id}/cancel")
+    );
+    assert_eq!(
+        requests[8].headers.get("Idempotency-Key"),
+        Some(&HeaderValue::from_static("protocol-cancel-key"))
+    );
+    assert_eq!(requests[8].body, json!({"note": "protocol suite"}));
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.method == Method::POST)
+            .count(),
+        3,
+        "state-changing calls must never be retried automatically"
+    );
+}
+
+#[tokio::test]
+async fn register_workflow_sends_one_fresh_canonical_request_per_outcome() {
+    let outcomes = vec![
+        (
+            StatusCode::ACCEPTED,
+            json!({
+                "message": "queued",
+                "status": "Building",
+                "task_count": 2,
+                "workflow_id": "workflow-1",
+                "workflow_version": 1
+            }),
+        ),
+        (
+            StatusCode::OK,
+            json!({
+                "message": "refreshed",
+                "status": "Refreshed",
+                "workflow_id": "workflow-1",
+                "workflow_version": 1
+            }),
+        ),
+        (
+            StatusCode::OK,
+            json!({
+                "message": "unchanged",
+                "status": "NoOp",
+                "workflow_id": "workflow-1",
+                "workflow_version": 1
+            }),
+        ),
+        (
+            StatusCode::ACCEPTED,
+            json!({
+                "message": "requeued",
+                "status": "BuildRequeued",
+                "task_count": 2,
+                "workflow_id": "workflow-1",
+                "workflow_version": 1
+            }),
+        ),
+    ];
+    let fake_api = FakeApi::spawn(
+        outcomes
+            .iter()
+            .map(|(status, body)| FakeResponse::json(*status, body.clone()))
+            .collect(),
+    )
+    .await;
+    let bearer_token = "mcp-test-bearer-secret";
+    let environment_endpoint = "http://192.0.2.1:6000/environment-endpoint-secret";
+    let mut process = McpChild::spawn(
+        Some(&fake_api.endpoint),
+        Some(environment_endpoint),
+        Some(bearer_token),
+    )
+    .await;
+    process.initialize().await;
+
+    let arguments = json!({
+        "nickel_source": "let Workflow = import \"workflow.ncl\" in Workflow",
+        "namespace": "engineering"
+    });
+    for (index, (status, body)) in outcomes.iter().enumerate() {
+        let response = process
+            .register_workflow(index as u64 + 10, arguments.clone())
+            .await;
+        assert_observation(&response, *status, body);
+    }
+
+    let (_, diagnostics) = process.finish().await;
+    assert!(!diagnostics.contains(&fake_api.endpoint));
+    assert!(!diagnostics.contains(environment_endpoint));
+    assert!(!diagnostics.contains(bearer_token));
+
+    let requests = fake_api.requests();
+    assert_eq!(requests.len(), outcomes.len() + 1);
+    assert_eq!(requests[0].method, Method::GET);
+    assert_eq!(requests[0].uri.path(), OPENAPI_ROUTE);
+    assert_eq!(requests[0].body, Value::Null);
+    assert_eq!(
+        requests[0]
+            .headers
+            .get(AUTHORIZATION)
+            .expect("OpenAPI Authorization header"),
+        "Bearer mcp-test-bearer-secret"
+    );
+    for request in &requests[1..] {
+        assert_eq!(request.method, Method::POST);
+        assert_eq!(request.uri.path(), REGISTER_ROUTE);
+        assert_eq!(request.body, arguments);
+        assert_eq!(
+            request
+                .headers
+                .get(AUTHORIZATION)
+                .expect("Authorization header"),
+            "Bearer mcp-test-bearer-secret"
+        );
+        assert!(request
+            .headers
+            .get(CONTENT_TYPE)
+            .expect("Content-Type header")
+            .to_str()
+            .expect("Content-Type text")
+            .starts_with("application/json"));
+        assert!(!request.headers.contains_key("idempotency-key"));
+    }
+}
+
+#[tokio::test]
+async fn register_workflow_does_not_follow_redirect_or_leak_configuration() {
+    let bearer_token = "redirect-bearer-secret";
+    let fake_api = FakeApi::spawn(Vec::new()).await;
+    let response_secret = format!("{}/response-secret", fake_api.endpoint);
+    {
+        let mut state = fake_api.state.lock().expect("fake API state lock");
+        state.register_responses.push_back(FakeResponse::redirect(
+            format!("{REGISTER_ROUTE}?secret=redirect-secret"),
+            json!({"message": response_secret}),
+        ));
+    }
+
+    let mut process = McpChild::spawn(None, Some(&fake_api.endpoint), Some(bearer_token)).await;
+    process.initialize().await;
+    let response = process
+        .register_workflow(20, json!({"nickel_source": "42"}))
+        .await;
+    assert_eq!(response["result"]["isError"], true);
+    assert_eq!(
+        response["result"]["structuredContent"]["error"]["code"],
+        "invalid_api_response"
+    );
+    assert_eq!(
+        response["result"]["structuredContent"]["http_status"],
+        StatusCode::TEMPORARY_REDIRECT.as_u16()
+    );
+    let public_response = response.to_string();
+    assert!(!public_response.contains(&fake_api.endpoint));
+    assert!(!public_response.contains("redirect-secret"));
+    assert!(!public_response.contains(bearer_token));
+
+    let (_, diagnostics) = process.finish().await;
+    assert!(!diagnostics.contains(&fake_api.endpoint));
+    assert!(!diagnostics.contains("redirect-secret"));
+    assert!(!diagnostics.contains(bearer_token));
+    let requests = fake_api.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].uri.path(), OPENAPI_ROUTE);
+    assert_eq!(requests[1].uri.path(), REGISTER_ROUTE);
+    assert_eq!(requests[1].body, json!({"nickel_source": "42"}));
+}
+
+#[tokio::test]
+async fn register_failures_map_to_bounded_protocol_error_observations() {
+    let mapped_failures = [
+        (StatusCode::BAD_REQUEST, "invalid_input"),
+        (StatusCode::UNAUTHORIZED, "unauthenticated"),
+        (StatusCode::FORBIDDEN, "forbidden"),
+        (StatusCode::NOT_FOUND, "not_found"),
+        (StatusCode::REQUEST_TIMEOUT, "timeout"),
+        (StatusCode::CONFLICT, "conflict"),
+        (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
+        (StatusCode::SERVICE_UNAVAILABLE, "api_unavailable"),
+    ];
+    let mut responses = mapped_failures
+        .iter()
+        .map(|(status, code)| {
+            FakeResponse::json(*status, json!({"error": format!("public {code} failure")}))
+        })
+        .collect::<Vec<_>>();
+    responses.extend([
+        FakeResponse::json(
+            StatusCode::IM_A_TEAPOT,
+            json!({"error": "an unknown status must not be guessed"}),
+        ),
+        FakeResponse::raw(StatusCode::OK, b"{malformed JSON".to_vec()),
+        FakeResponse::json(
+            StatusCode::OK,
+            json!({
+                "message": "missing required outcome fields",
+                "status": "NoOp"
+            }),
+        ),
+        FakeResponse::json(
+            StatusCode::BAD_REQUEST,
+            json!({
+                "error": "Bearer configured-bearer-secret at https://internal.example leaked request body"
+            }),
+        ),
+        FakeResponse::json(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "\u{00e9}".repeat(3_000)}),
+        ),
+    ]);
+
+    let fake_api = FakeApi::spawn(responses).await;
+    let mut process = McpChild::spawn(
+        Some(&fake_api.endpoint),
+        None,
+        Some("configured-bearer-secret"),
+    )
+    .await;
+    process.initialize().await;
+    let arguments = json!({
+        "nickel_source": "let safe_fixture = 1 in safe_fixture",
+        "namespace": "failure-fixture"
+    });
+
+    for (index, (status, code)) in mapped_failures.iter().enumerate() {
+        let response = process
+            .register_workflow(index as u64 + 200, arguments.clone())
+            .await;
+        assert_failure(
+            &response,
+            code,
+            Some(*status),
+            &format!("public {code} failure"),
+        );
+    }
+
+    let unexpected = process.register_workflow(220, arguments.clone()).await;
+    assert_failure(
+        &unexpected,
+        "invalid_api_response",
+        Some(StatusCode::IM_A_TEAPOT),
+        "an unknown status must not be guessed",
+    );
+
+    let malformed = process.register_workflow(221, arguments.clone()).await;
+    assert_failure(
+        &malformed,
+        "invalid_api_response",
+        Some(StatusCode::OK),
+        "API component returned an invalid Register response",
+    );
+
+    let wrong_shape = process.register_workflow(222, arguments.clone()).await;
+    assert_failure(
+        &wrong_shape,
+        "invalid_api_response",
+        Some(StatusCode::OK),
+        "API component returned an invalid Register response",
+    );
+
+    let secret_bearing = process.register_workflow(223, arguments.clone()).await;
+    assert_failure(
+        &secret_bearing,
+        "invalid_input",
+        Some(StatusCode::BAD_REQUEST),
+        "API component rejected Register input",
+    );
+    let secret_projection = secret_bearing.to_string();
+    assert!(!secret_projection.contains("configured-bearer-secret"));
+    assert!(!secret_projection.contains("internal.example"));
+    assert!(!secret_projection.contains("leaked request body"));
+
+    let oversized_message = process.register_workflow(224, arguments).await;
+    assert_error_code(&oversized_message, "invalid_input");
+    let bounded_message = oversized_message["result"]["structuredContent"]["error"]["message"]
+        .as_str()
+        .expect("bounded public message");
+    assert_eq!(bounded_message.len(), 4 * 1024);
+    assert!(bounded_message.is_char_boundary(bounded_message.len()));
+
+    let (_, diagnostics) = process.finish().await;
+    assert!(!diagnostics.contains(&fake_api.endpoint));
+    assert!(!diagnostics.contains("configured-bearer-secret"));
+    assert!(!diagnostics.contains("internal.example"));
+}
+
+#[tokio::test]
+async fn validation_and_unavailable_transport_use_failure_envelope() {
+    let fake_api = FakeApi::spawn(Vec::new()).await;
+    let mut process = McpChild::spawn(Some(&fake_api.endpoint), None, None).await;
+    process.initialize().await;
+    let invalid = process
+        .register_workflow(230, json!({"namespace": "missing-source"}))
+        .await;
+    assert_failure(
+        &invalid,
+        "invalid_input",
+        None,
+        "register_workflow arguments do not match declared schema",
+    );
+    process.finish().await;
+    let requests = fake_api.requests();
+    assert!(
+        requests.is_empty(),
+        "invalid arguments must fail before compatibility HTTP"
+    );
+
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("reserve unavailable endpoint");
+    let endpoint = format!(
+        "http://{}",
+        listener.local_addr().expect("unavailable endpoint address")
+    );
+    drop(listener);
+    let mut process = McpChild::spawn(Some(&endpoint), None, None).await;
+    process.initialize().await;
+    let unavailable = process
+        .register_workflow(231, json!({"nickel_source": "42"}))
+        .await;
+    assert_failure(
+        &unavailable,
+        "api_unavailable",
+        None,
+        "API component OpenAPI document is unavailable",
+    );
+    let (_, diagnostics) = process.finish().await;
+    assert!(!diagnostics.contains(&endpoint));
+}
+
+#[tokio::test]
+async fn unavailable_openapi_is_retried_before_register() {
+    let data = json!({
+        "message": "Workflow unchanged",
+        "status": "NoOp",
+        "workflow_id": "00000000-0000-0000-0000-000000000001",
+        "workflow_version": 1
+    });
+    let fake_api = FakeApi::spawn_with_openapi(
+        vec![
+            FakeResponse::json(StatusCode::NOT_FOUND, json!({"message": "missing"})),
+            FakeResponse::json(StatusCode::OK, compatible_openapi()),
+        ],
+        vec![FakeResponse::json(StatusCode::OK, data.clone())],
+    )
+    .await;
+    let mut process = McpChild::spawn(Some(&fake_api.endpoint), None, None).await;
+
+    let initialized = process.initialize().await;
+    assert_eq!(initialized["result"]["serverInfo"]["name"], "tickr-cli");
+    let tools = process.list_tools(102).await;
+    assert_eq!(tools["result"]["tools"].as_array().map(Vec::len), Some(8));
+    assert!(fake_api.requests().is_empty());
+
+    let unavailable = process
+        .register_workflow(103, json!({"nickel_source": "42"}))
+        .await;
+    assert_error_code(&unavailable, "api_unavailable");
+    let requests_after_unavailable = fake_api.requests();
+    assert_eq!(requests_after_unavailable.len(), 1);
+    assert_eq!(requests_after_unavailable[0].uri.path(), OPENAPI_ROUTE);
+
+    let registered = process
+        .register_workflow(104, json!({"nickel_source": "42"}))
+        .await;
+    assert_observation(&registered, StatusCode::OK, &data);
+    process.finish().await;
+
+    let requests = fake_api.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].uri.path(), OPENAPI_ROUTE);
+    assert_eq!(requests[1].uri.path(), OPENAPI_ROUTE);
+    assert_eq!(requests[2].uri.path(), REGISTER_ROUTE);
+}
+
+#[tokio::test]
+async fn incompatible_api_version_is_rejected_and_cached() {
+    let mut document = compatible_openapi();
+    document["info"]["version"] = json!("1.2.0");
+    assert_incompatible_document_is_cached(document).await;
+}
+
+#[tokio::test]
+async fn missing_required_route_is_rejected_and_cached() {
+    let mut document = compatible_openapi();
+    document["paths"]
+        .as_object_mut()
+        .expect("OpenAPI paths")
+        .remove(
+            "/api/workflows/{workflow_id}/instances/{workflow_instance_id}/tasks/{task_instance_id}/logs",
+        );
+    assert_incompatible_document_is_cached(document).await;
+}
+
+#[tokio::test]
+async fn wrong_required_method_is_rejected_and_cached() {
+    let mut document = compatible_openapi();
+    let register_path = document["paths"][REGISTER_ROUTE]
+        .as_object_mut()
+        .expect("Register path");
+    let operation = register_path.remove("post").expect("Register POST");
+    register_path.insert("get".to_owned(), operation);
+    assert_incompatible_document_is_cached(document).await;
+}
+
+#[tokio::test]
+async fn missing_list_limit_is_rejected_and_cached() {
+    let mut document = compatible_openapi();
+    document["paths"]["/api/workflows/instances/{id}/tasks"]["get"]["parameters"] = json!([]);
+    assert_incompatible_document_is_cached(document).await;
+}
+
+#[tokio::test]
+async fn unsafe_plaintext_endpoint_is_rejected_before_any_request() {
+    let endpoint = "http://192.0.2.1:6000/endpoint-secret";
+    let bearer_token = "unsafe-endpoint-bearer-secret";
+    let output = timeout(
+        IO_TIMEOUT,
+        Command::new(env!("CARGO_BIN_EXE_tickr-cli"))
+            .arg("mcp")
+            .arg("--api-endpoint")
+            .arg(endpoint)
+            .env_clear()
+            .env(API_BEARER_TOKEN_ENV, bearer_token)
+            .output(),
+    )
+    .await
+    .expect("unsafe MCP configuration did not exit")
+    .expect("launch MCP facade with unsafe endpoint");
+
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let diagnostics = String::from_utf8(output.stderr).expect("UTF-8 diagnostics");
+    assert!(diagnostics.contains("plaintext MCP API endpoint must use a loopback host"));
+    assert!(!diagnostics.contains(endpoint));
+    assert!(!diagnostics.contains("endpoint-secret"));
+    assert!(!diagnostics.contains(bearer_token));
+}
+
+fn register_data_for_encoded_observation_size(target_bytes: usize) -> Value {
+    let mut data = json!({
+        "message": "",
+        "status": "NoOp",
+        "workflow_id": "workflow-payload-boundary",
+        "workflow_version": 1,
+    });
+    let observation = json!({
+        "ok": true,
+        "observed_at": "2000-01-01T00:00:00.000Z",
+        "http_status": StatusCode::OK.as_u16(),
+        "data": &data,
+    });
+    let base_bytes = serde_json::to_vec(&observation)
+        .expect("encode baseline operation envelope")
+        .len();
+    let filler_bytes = target_bytes
+        .checked_sub(base_bytes)
+        .expect("target accommodates operation envelope");
+    assert!(filler_bytes >= 2, "target accommodates UTF-8 fixture");
+    data["message"] = json!(format!("é{}", "a".repeat(filler_bytes - 2)));
+
+    let sized_observation = json!({
+        "ok": true,
+        "observed_at": "2000-01-01T00:00:00.000Z",
+        "http_status": StatusCode::OK.as_u16(),
+        "data": &data,
+    });
+    assert_eq!(
+        serde_json::to_vec(&sized_observation)
+            .expect("encode sized operation envelope")
+            .len(),
+        target_bytes
+    );
+    data
+}
+
+#[tokio::test]
+async fn register_source_bound_uses_utf8_bytes_before_any_http_request() {
+    const PAYLOAD_LIMIT: usize = 512 * 1024;
+
+    let accepted_data = json!({
+        "message": "unchanged",
+        "status": "NoOp",
+        "workflow_id": "workflow-1",
+        "workflow_version": 1,
+    });
+    let fake_api = FakeApi::spawn(vec![FakeResponse::json(
+        StatusCode::OK,
+        accepted_data.clone(),
+    )])
+    .await;
+    let mut process = McpChild::spawn(Some(&fake_api.endpoint), None, None).await;
+    process.initialize().await;
+
+    let exact_source = format!("é{}", "a".repeat(PAYLOAD_LIMIT - 2));
+    assert_eq!(exact_source.len(), PAYLOAD_LIMIT);
+    let oversized = process
+        .register_workflow(300, json!({"nickel_source": format!("{exact_source}x")}))
+        .await;
+    assert_failure(
+        &oversized,
+        "invalid_input",
+        None,
+        "nickel_source exceeds 512 KiB limit",
+    );
+    assert!(
+        fake_api.requests().is_empty(),
+        "oversized source must fail before compatibility HTTP"
+    );
+
+    let accepted = process
+        .register_workflow(301, json!({"nickel_source": exact_source}))
+        .await;
+    assert_observation(&accepted, StatusCode::OK, &accepted_data);
+
+    process.finish().await;
+    let requests = fake_api.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].uri.path(), OPENAPI_ROUTE);
+    assert_eq!(requests[1].uri.path(), REGISTER_ROUTE);
+}
+
+#[tokio::test]
+async fn encoded_operation_envelope_accepts_limit_and_rejects_next_byte() {
+    const PAYLOAD_LIMIT: usize = 512 * 1024;
+
+    let exact_data = register_data_for_encoded_observation_size(PAYLOAD_LIMIT);
+    let oversized_data = register_data_for_encoded_observation_size(PAYLOAD_LIMIT + 1);
+    let fake_api = FakeApi::spawn(vec![
+        FakeResponse::json(StatusCode::OK, exact_data.clone()),
+        FakeResponse::json(StatusCode::OK, oversized_data),
+    ])
+    .await;
+    let mut process = McpChild::spawn(Some(&fake_api.endpoint), None, None).await;
+    process.initialize().await;
+
+    let exact = process
+        .register_workflow(310, json!({"nickel_source": "42"}))
+        .await;
+    assert_observation(&exact, StatusCode::OK, &exact_data);
+    let exact_observation = &exact["result"]["structuredContent"];
+    assert_eq!(
+        serde_json::to_vec(exact_observation)
+            .expect("encode returned operation envelope")
+            .len(),
+        PAYLOAD_LIMIT
+    );
+
+    let oversized = process
+        .register_workflow(311, json!({"nickel_source": "42"}))
+        .await;
+    assert_error_code(&oversized, "response_too_large");
+    let observation = &oversized["result"]["structuredContent"];
+    assert_eq!(observation["error"]["observed_bytes"], PAYLOAD_LIMIT + 1);
+    assert_eq!(observation["error"]["limit_bytes"], PAYLOAD_LIMIT);
+    assert_eq!(observation["http_status"], StatusCode::OK.as_u16());
+    assert!(
+        observation.get("data").is_none(),
+        "response-too-large must not expose partial operation data"
+    );
+    assert!(!oversized.to_string().contains("workflow-payload-boundary"));
+
+    process.finish().await;
+    let requests = fake_api.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].uri.path(), OPENAPI_ROUTE);
+    assert_eq!(requests[1].uri.path(), REGISTER_ROUTE);
+    assert_eq!(requests[2].uri.path(), REGISTER_ROUTE);
+}
+
+#[tokio::test]
+async fn error_message_bound_preserves_multibyte_utf8_and_encoded_result_limit() {
+    const PAYLOAD_LIMIT: usize = 512 * 1024;
+    const MESSAGE_LIMIT: usize = 4 * 1024;
+
+    let fake_api = FakeApi::spawn(vec![FakeResponse::json(
+        StatusCode::BAD_REQUEST,
+        json!({"error": "é".repeat(MESSAGE_LIMIT / 2 + 1)}),
+    )])
+    .await;
+    let mut process = McpChild::spawn(Some(&fake_api.endpoint), None, None).await;
+    process.initialize().await;
+
+    let response = process
+        .register_workflow(320, json!({"nickel_source": "42"}))
+        .await;
+    assert_error_code(&response, "invalid_input");
+    let observation = &response["result"]["structuredContent"];
+    let message = observation["error"]["message"]
+        .as_str()
+        .expect("bounded public error message");
+    assert_eq!(message.len(), MESSAGE_LIMIT);
+    assert_eq!(message, "é".repeat(MESSAGE_LIMIT / 2));
+    assert!(message.is_char_boundary(message.len()));
+    assert!(
+        serde_json::to_vec(observation)
+            .expect("encode error observation")
+            .len()
+            <= PAYLOAD_LIMIT
+    );
+
+    process.finish().await;
+}
+
+#[tokio::test]
+async fn list_workflows_forwards_default_and_requested_limits_with_fresh_ordered_data() {
+    let first_rows = json!([
+        {
+            "id": "00000000-0000-0000-0000-000000000001",
+            "namespace": "alpha",
+            "slug": "first",
+            "name": "First",
+            "trigger": {"type": "manual"},
+            "build_status": "Ready",
+            "completed_runs": 3,
+            "operation_extension": {"preserved": true}
+        },
+        {
+            "id": "00000000-0000-0000-0000-000000000002",
+            "namespace": "beta",
+            "slug": "second",
+            "name": "Second",
+            "trigger": {"type": "manual"},
+            "build_status": "Building",
+            "completed_runs": 0
+        }
+    ]);
+    let second_rows = json!([first_rows[1].clone()]);
+    let fake_api = FakeApi::spawn_with_workflow_lists(vec![
+        FakeResponse::json(StatusCode::OK, first_rows.clone()).with_truncated_header("false"),
+        FakeResponse::json(StatusCode::OK, second_rows.clone()).with_truncated_header("true"),
+    ])
+    .await;
+    let mut process =
+        McpChild::spawn(Some(&fake_api.endpoint), None, Some("workflow-list-token")).await;
+    process.initialize().await;
+
+    let default_limit = process.list_workflows(300, json!({})).await;
+    assert_observation(&default_limit, StatusCode::OK, &first_rows);
+    assert_eq!(
+        default_limit["result"]["structuredContent"]["meta"]["truncated"],
+        false
+    );
+
+    let requested_limit = process.list_workflows(301, json!({"limit": 1})).await;
+    assert_observation(&requested_limit, StatusCode::OK, &second_rows);
+    assert_eq!(
+        requested_limit["result"]["structuredContent"]["meta"]["truncated"],
+        true
+    );
+
+    let requests = fake_api.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].method, Method::GET);
+    assert_eq!(requests[0].uri.path(), OPENAPI_ROUTE);
+    for (request, limit) in requests[1..].iter().zip(["limit=50", "limit=1"]) {
+        assert_eq!(request.method, Method::GET);
+        assert_eq!(request.uri.path(), WORKFLOW_LIST_ROUTE);
+        assert_eq!(request.uri.query(), Some(limit));
+        assert_eq!(request.body, Value::Null);
+        assert_eq!(
+            request.headers[AUTHORIZATION],
+            HeaderValue::from_static("Bearer workflow-list-token")
+        );
+    }
+
+    process.finish().await;
+}
+
+#[tokio::test]
+async fn list_workflows_rejects_invalid_limits_before_http() {
+    let fake_api = FakeApi::spawn_with_workflow_lists(Vec::new()).await;
+    let mut process = McpChild::spawn(Some(&fake_api.endpoint), None, None).await;
+    process.initialize().await;
+
+    for (id, arguments) in [
+        (310, json!({"limit": 0})),
+        (311, json!({"limit": 201})),
+        (312, json!({"limit": null})),
+        (313, json!({"limit": 1, "unexpected": true})),
+    ] {
+        let response = process.list_workflows(id, arguments).await;
+        assert_failure(
+            &response,
+            "invalid_input",
+            None,
+            if id == 310 || id == 311 {
+                "limit must be between 1 and 200"
+            } else {
+                "list_workflows arguments do not match declared schema"
+            },
+        );
+    }
+    assert!(
+        fake_api.requests().is_empty(),
+        "invalid bounds must fail before compatibility or Workflow-list HTTP"
+    );
+
+    process.finish().await;
+}
+
+#[tokio::test]
+async fn list_workflows_rejects_malformed_missing_metadata_and_oversized_responses_atomically() {
+    let oversized_rows = json!([{"payload": "x".repeat(512 * 1024)}]);
+    let fake_api = FakeApi::spawn_with_workflow_lists(vec![
+        FakeResponse::raw(StatusCode::OK, b"{malformed JSON".to_vec())
+            .with_truncated_header("false"),
+        FakeResponse::json(StatusCode::OK, json!({"not": "an array"}))
+            .with_truncated_header("false"),
+        FakeResponse::json(StatusCode::OK, json!([])),
+        FakeResponse::json(StatusCode::OK, oversized_rows).with_truncated_header("true"),
+    ])
+    .await;
+    let mut process = McpChild::spawn(Some(&fake_api.endpoint), None, None).await;
+    process.initialize().await;
+
+    for id in [320, 321] {
+        let response = process.list_workflows(id, json!({"limit": 50})).await;
+        assert_failure(
+            &response,
+            "invalid_api_response",
+            Some(StatusCode::OK),
+            "API component returned an invalid Workflow list response",
+        );
+        assert!(
+            response["result"]["structuredContent"]
+                .get("data")
+                .is_none(),
+            "malformed responses must not expose partial rows"
+        );
+    }
+
+    let missing_header = process.list_workflows(322, json!({"limit": 50})).await;
+    assert_failure(
+        &missing_header,
+        "invalid_api_response",
+        Some(StatusCode::OK),
+        "API component returned an invalid Workflow list truncation header",
+    );
+
+    let oversized = process.list_workflows(323, json!({"limit": 50})).await;
+    assert_error_code(&oversized, "response_too_large");
+    let observation = &oversized["result"]["structuredContent"];
+    assert_eq!(observation["http_status"], StatusCode::OK.as_u16());
+    assert!(observation.get("data").is_none());
+    assert!(observation.get("meta").is_none());
+    assert!(observation["error"]["observed_bytes"]
+        .as_u64()
+        .is_some_and(|bytes| bytes > 512 * 1024));
+    assert_eq!(observation["error"]["limit_bytes"], 512 * 1024);
+
+    let requests = fake_api.requests();
+    assert_eq!(requests.len(), 5);
+    assert_eq!(requests[0].uri.path(), OPENAPI_ROUTE);
+    assert!(
+        requests[1..]
+            .iter()
+            .all(|request| request.uri.path() == WORKFLOW_LIST_ROUTE),
+        "every valid invocation performs exactly one Workflow-list GET"
+    );
+
+    process.finish().await;
+}
+
+#[tokio::test]
+async fn trigger_workflow_forwards_optional_fields_and_preserves_deduplication() {
+    let workflow_id = "11111111-1111-4111-8111-111111111111";
+    let signal_id = "22222222-2222-4222-8222-222222222222";
+    let idempotency_key = "trigger-key-Case-Sensitive-42";
+    let scheduled_at = "2026-08-25T12:34:56+02:00";
+    let first_data = json!({
+        "signal_id": signal_id,
+        "scheduled_at": scheduled_at,
+        "deduplicated": false
+    });
+    let deduplicated_data = json!({
+        "signal_id": signal_id,
+        "scheduled_at": scheduled_at,
+        "deduplicated": true
+    });
+    let fake_api = FakeApi::spawn_with_triggers(vec![
+        FakeResponse::json(StatusCode::OK, first_data.clone()),
+        FakeResponse::json(StatusCode::ACCEPTED, deduplicated_data.clone()),
+    ])
+    .await;
+    let mut process = McpChild::spawn(Some(&fake_api.endpoint), None, None).await;
+    process.initialize().await;
+    let arguments = json!({
+        "workflow_id": workflow_id,
+        "idempotency_key": idempotency_key,
+        "scheduled_at": scheduled_at,
+        "inputs": {
+            "count": 3,
+            "nested": {"enabled": true}
+        },
+        "name": "nightly reconciliation"
+    });
+
+    let first = process.trigger_workflow(300, arguments.clone()).await;
+    assert_observation(&first, StatusCode::OK, &first_data);
+    let deduplicated = process.trigger_workflow(301, arguments).await;
+    assert_observation(&deduplicated, StatusCode::ACCEPTED, &deduplicated_data);
+
+    process.finish().await;
+    let requests = fake_api.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].method, Method::GET);
+    assert_eq!(requests[0].uri.path(), OPENAPI_ROUTE);
+    for request in &requests[1..] {
+        assert_eq!(request.method, Method::POST);
+        assert_eq!(
+            request.uri.path(),
+            format!("/api/workflows/{workflow_id}/trigger")
+        );
+        assert_eq!(
+            request
+                .headers
+                .get("Idempotency-Key")
+                .expect("Idempotency-Key header")
+                .to_str()
+                .expect("Idempotency-Key text"),
+            idempotency_key
+        );
+        assert_eq!(
+            request.body,
+            json!({
+                "scheduled_at": scheduled_at,
+                "inputs": {
+                    "count": 3,
+                    "nested": {"enabled": true}
+                },
+                "name": "nightly reconciliation"
+            })
+        );
+        assert!(request.body.get("workflow_id").is_none());
+        assert!(request.body.get("idempotency_key").is_none());
+    }
+}
+
+#[tokio::test]
+async fn trigger_workflow_rejects_facade_owned_invalid_fields_before_http() {
+    let fake_api = FakeApi::spawn_with_triggers(Vec::new()).await;
+    let mut process = McpChild::spawn(Some(&fake_api.endpoint), None, None).await;
+    process.initialize().await;
+    let workflow_id = "11111111-1111-4111-8111-111111111111";
+    let invalid_arguments = [
+        json!({"workflow_id": "not-a-uuid", "idempotency_key": "key"}),
+        json!({"workflow_id": workflow_id, "idempotency_key": ""}),
+        json!({"workflow_id": workflow_id, "idempotency_key": "bad\nkey"}),
+        json!({
+            "workflow_id": workflow_id,
+            "idempotency_key": "key",
+            "scheduled_at": "tomorrow"
+        }),
+        json!({
+            "workflow_id": workflow_id,
+            "idempotency_key": "key",
+            "inputs": ["not", "an", "object"]
+        }),
+        json!({
+            "workflow_id": workflow_id,
+            "idempotency_key": "key",
+            "name": "é".repeat(201)
+        }),
+    ];
+
+    for (index, arguments) in invalid_arguments.into_iter().enumerate() {
+        let response = process
+            .trigger_workflow(320 + index as u64, arguments)
+            .await;
+        assert_error_code(&response, "invalid_input");
+    }
+
+    process.finish().await;
+    assert!(
+        fake_api.requests().is_empty(),
+        "validation must precede compatibility and operation HTTP"
+    );
+}
+
+#[tokio::test]
+async fn trigger_workflow_never_retries_ambiguous_failure_but_allows_explicit_same_key_retry() {
+    let workflow_id = "11111111-1111-4111-8111-111111111111";
+    let signal_id = "22222222-2222-4222-8222-222222222222";
+    let idempotency_key = "stable-trigger-key";
+    let deduplicated_data = json!({
+        "signal_id": signal_id,
+        "scheduled_at": null,
+        "deduplicated": true
+    });
+    let fake_api = FakeApi::spawn_with_triggers(vec![
+        FakeResponse::abort(StatusCode::ACCEPTED),
+        FakeResponse::json(StatusCode::ACCEPTED, deduplicated_data.clone()),
+    ])
+    .await;
+    let mut process = McpChild::spawn(Some(&fake_api.endpoint), None, None).await;
+    process.initialize().await;
+    let arguments = json!({
+        "workflow_id": workflow_id,
+        "idempotency_key": idempotency_key
+    });
+
+    let ambiguous = process.trigger_workflow(340, arguments.clone()).await;
+    assert_error_code(&ambiguous, "api_unavailable");
+    let after_ambiguous = fake_api.requests();
+    assert_eq!(after_ambiguous.len(), 2);
+    assert_eq!(
+        after_ambiguous[1].uri.path(),
+        format!("/api/workflows/{workflow_id}/trigger")
+    );
+
+    let explicit_retry = process.trigger_workflow(341, arguments).await;
+    assert_observation(&explicit_retry, StatusCode::ACCEPTED, &deduplicated_data);
+
+    process.finish().await;
+    let requests = fake_api.requests();
+    assert_eq!(requests.len(), 3);
+    for request in &requests[1..] {
+        assert_eq!(
+            request
+                .headers
+                .get("Idempotency-Key")
+                .expect("Idempotency-Key header"),
+            HeaderValue::from_static(idempotency_key)
+        );
+        assert_eq!(request.body, json!({}));
+    }
+}
+
+#[tokio::test]
+async fn list_workflow_instances_forwards_filters_and_preserves_fresh_degraded_metadata() {
+    let workflow_id = "00000000-0000-0000-0000-000000000010";
+    let first_rows = json!([
+        {
+            "id": "00000000-0000-0000-0000-000000000102",
+            "workflow_id": workflow_id,
+            "scheduled_at": "2026-08-24T14:00:00Z",
+            "status": "Running",
+            "operation_extension": {"preserved": true}
+        },
+        {
+            "id": "00000000-0000-0000-0000-000000000101",
+            "workflow_id": workflow_id,
+            "scheduled_at": "2026-08-24T13:00:00Z",
+            "status": "Completed"
+        }
+    ]);
+    let second_rows = json!([first_rows[0].clone()]);
+    let fake_api = FakeApi::spawn_with_workflow_instance_lists(vec![
+        FakeResponse::json(StatusCode::OK, first_rows.clone())
+            .with_truncated_header("true")
+            .with_live_data_available_header("false"),
+        FakeResponse::json(StatusCode::OK, second_rows.clone())
+            .with_truncated_header("false")
+            .with_live_data_available_header("true"),
+    ])
+    .await;
+    let mut process =
+        McpChild::spawn(Some(&fake_api.endpoint), None, Some("instance-list-token")).await;
+    process.initialize().await;
+
+    let archive_only = process
+        .list_workflow_instances(400, json!({"workflow_id": workflow_id}))
+        .await;
+    assert_observation(&archive_only, StatusCode::OK, &first_rows);
+    assert_eq!(
+        archive_only["result"]["structuredContent"]["meta"]["truncated"],
+        true
+    );
+    assert_eq!(
+        archive_only["result"]["structuredContent"]["meta"]["live_data_available"],
+        false
+    );
+
+    let live = process
+        .list_workflow_instances(
+            401,
+            json!({
+                "workflow_id": workflow_id,
+                "limit": 1,
+                "date": "2026-08-24",
+                "tz": "America/New_York"
+            }),
+        )
+        .await;
+    assert_observation(&live, StatusCode::OK, &second_rows);
+    assert_eq!(
+        live["result"]["structuredContent"]["meta"]["truncated"],
+        false
+    );
+    assert_eq!(
+        live["result"]["structuredContent"]["meta"]["live_data_available"],
+        true
+    );
+
+    let requests = fake_api.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].uri.path(), OPENAPI_ROUTE);
+    for (request, query) in requests[1..]
+        .iter()
+        .zip(["limit=50", "limit=1&date=2026-08-24&tz=America%2FNew_York"])
+    {
+        assert_eq!(request.method, Method::GET);
+        assert_eq!(
+            request.uri.path(),
+            format!("/api/workflows/{workflow_id}/instances")
+        );
+        assert_eq!(request.uri.query(), Some(query));
+        assert_eq!(request.body, Value::Null);
+        assert_eq!(
+            request.headers[AUTHORIZATION],
+            HeaderValue::from_static("Bearer instance-list-token")
+        );
+    }
+
+    process.finish().await;
+}
+
+#[tokio::test]
+async fn list_workflow_instances_rejects_identity_bounds_date_and_timezone_before_http() {
+    let workflow_id = "00000000-0000-0000-0000-000000000010";
+    let fake_api = FakeApi::spawn_with_workflow_instance_lists(Vec::new()).await;
+    let mut process = McpChild::spawn(Some(&fake_api.endpoint), None, None).await;
+    process.initialize().await;
+
+    let cases = [
+        (
+            410,
+            json!({"workflow_id": "not-a-uuid"}),
+            "workflow_id must be a UUID",
+        ),
+        (
+            411,
+            json!({"workflow_id": workflow_id, "limit": 0}),
+            "limit must be between 1 and 200",
+        ),
+        (
+            412,
+            json!({"workflow_id": workflow_id, "limit": 201}),
+            "limit must be between 1 and 200",
+        ),
+        (
+            413,
+            json!({"workflow_id": workflow_id, "date": "2026-02-30"}),
+            "date must be a valid local date in YYYY-MM-DD format",
+        ),
+        (
+            414,
+            json!({"workflow_id": workflow_id, "tz": "Not/AZone"}),
+            "tz must be an IANA timezone",
+        ),
+        (
+            415,
+            json!({"workflow_id": workflow_id, "unexpected": true}),
+            "list_workflow_instances arguments do not match declared schema",
+        ),
+    ];
+    for (id, arguments, message) in cases {
+        let response = process.list_workflow_instances(id, arguments).await;
+        assert_failure(&response, "invalid_input", None, message);
+    }
+    assert!(
+        fake_api.requests().is_empty(),
+        "invalid Workflow-instance inputs must fail before compatibility or operation HTTP"
+    );
+
+    process.finish().await;
+}
+
+#[tokio::test]
+async fn list_workflow_instances_rejects_invalid_metadata_and_oversized_rows_without_partial_data()
+{
+    let workflow_id = "00000000-0000-0000-0000-000000000010";
+    let oversized_rows = json!([{
+        "id": "00000000-0000-0000-0000-000000000101",
+        "archive_payload": "x".repeat(512 * 1024)
+    }]);
+    let fake_api = FakeApi::spawn_with_workflow_instance_lists(vec![
+        FakeResponse::json(StatusCode::OK, json!([])).with_live_data_available_header("false"),
+        FakeResponse::json(StatusCode::OK, json!([]))
+            .with_truncated_header("true")
+            .with_live_data_available_header("unavailable"),
+        FakeResponse::json(StatusCode::OK, oversized_rows)
+            .with_truncated_header("true")
+            .with_live_data_available_header("false"),
+    ])
+    .await;
+    let mut process = McpChild::spawn(Some(&fake_api.endpoint), None, None).await;
+    process.initialize().await;
+
+    let invalid_truncation = process
+        .list_workflow_instances(420, json!({"workflow_id": workflow_id}))
+        .await;
+    assert_failure(
+        &invalid_truncation,
+        "invalid_api_response",
+        Some(StatusCode::OK),
+        "API component returned an invalid Workflow-instance list truncation header",
+    );
+
+    let invalid_live_data = process
+        .list_workflow_instances(421, json!({"workflow_id": workflow_id}))
+        .await;
+    assert_failure(
+        &invalid_live_data,
+        "invalid_api_response",
+        Some(StatusCode::OK),
+        "API component returned an invalid Workflow-instance live-data header",
+    );
+
+    let oversized = process
+        .list_workflow_instances(422, json!({"workflow_id": workflow_id}))
+        .await;
+    assert_error_code(&oversized, "response_too_large");
+    let observation = &oversized["result"]["structuredContent"];
+    assert_eq!(observation["http_status"], StatusCode::OK.as_u16());
+    assert!(observation.get("data").is_none());
+    assert!(observation.get("meta").is_none());
+    assert!(observation["error"]["observed_bytes"]
+        .as_u64()
+        .is_some_and(|bytes| bytes > 512 * 1024));
+    assert_eq!(observation["error"]["limit_bytes"], 512 * 1024);
+
+    process.finish().await;
+}
+
+fn instance_snapshot_fixture(
+    workflow_instance_id: &str,
+    storage: &str,
+    state: &str,
+    name: &str,
+) -> Value {
+    let graph = json!({
+        "start": "00000000-0000-0000-0000-000000000201",
+        "end": "00000000-0000-0000-0000-000000000202",
+        "nodes": [{
+            "code": "START",
+            "id": "00000000-0000-0000-0000-000000000201",
+            "kind": "start",
+            "ground": "success",
+            "grounded_at": "2026-08-23T10:00:00Z",
+            "ghost": false,
+            "pre_grounded": false
+        }],
+        "edges": []
+    });
+    json!({
+        "id": workflow_instance_id,
+        "workflow_id": "00000000-0000-0000-0000-000000000010",
+        "name": name,
+        "workflow_name": "fixture-workflow",
+        "workflow_version": 7,
+        "state": state,
+        "scheduled_at": "2026-08-23T09:59:00Z",
+        "triggered_at": "2026-08-23T10:00:00Z",
+        "started_at": "2026-08-23T10:00:01Z",
+        "completed_at": if state == "Completed" {
+            Value::String("2026-08-23T10:01:00Z".to_owned())
+        } else {
+            Value::Null
+        },
+        "transitions": [{
+            "from": "Triggered",
+            "to": state,
+            "at": "2026-08-23T10:00:01Z"
+        }],
+        "triggered_by": {
+            "kind": "Manual",
+            "signal_id": "00000000-0000-0000-0000-000000000203",
+            "name": null,
+            "source_instance": null,
+            "resume_from": []
+        },
+        "tags": {"fixture": storage},
+        "storage": storage,
+        "task_count": 0,
+        "completed_tasks": 0,
+        "tasks": [],
+        "task_instances": [],
+        "graph": graph.clone(),
+        "routing_variables": {},
+        "version": 1,
+        "applied_patches": [{
+            "patch_key": "patch-fixture",
+            "prior_version": 0,
+            "version": 1,
+            "reason": "fixture provenance",
+            "provenance": "external",
+            "applied_at": "2026-08-23T10:00:30Z",
+            "ops": [],
+            "minted_map": {}
+        }],
+        "version_snapshots": {"0": graph}
+    })
+}
+
+fn instance_snapshot_for_encoded_observation_size(
+    target_bytes: usize,
+    workflow_instance_id: &str,
+) -> Value {
+    let mut data = instance_snapshot_fixture(workflow_instance_id, "archived", "Completed", "");
+    let observation = json!({
+        "ok": true,
+        "observed_at": "2000-01-01T00:00:00.000Z",
+        "http_status": StatusCode::OK.as_u16(),
+        "data": &data,
+    });
+    let base_bytes = serde_json::to_vec(&observation)
+        .expect("encode baseline Instance snapshot envelope")
+        .len();
+    let filler_bytes = target_bytes
+        .checked_sub(base_bytes)
+        .expect("target accommodates Instance snapshot envelope");
+    assert!(filler_bytes >= 2, "target accommodates UTF-8 fixture");
+    data["name"] = json!(format!("é{}", "a".repeat(filler_bytes - 2)));
+
+    let sized_observation = json!({
+        "ok": true,
+        "observed_at": "2000-01-01T00:00:00.000Z",
+        "http_status": StatusCode::OK.as_u16(),
+        "data": &data,
+    });
+    assert_eq!(
+        serde_json::to_vec(&sized_observation)
+            .expect("encode sized Instance snapshot envelope")
+            .len(),
+        target_bytes
+    );
+    data
+}
+
+#[tokio::test]
+async fn get_workflow_instance_preserves_fresh_archive_and_live_snapshots() {
+    let workflow_instance_id = "00000000-0000-0000-0000-000000000101";
+    let archived =
+        instance_snapshot_fixture(workflow_instance_id, "archived", "Completed", "archived");
+    let live =
+        instance_snapshot_fixture(workflow_instance_id, "live", "InProgress", "live-refreshed");
+    let fake_api = FakeApi::spawn_with_workflow_instances(vec![
+        FakeResponse::json(StatusCode::OK, archived.clone()),
+        FakeResponse::json(StatusCode::OK, live.clone()),
+    ])
+    .await;
+    let mut process = McpChild::spawn(Some(&fake_api.endpoint), None, None).await;
+    process.initialize().await;
+
+    let first = process
+        .get_workflow_instance(430, json!({"workflow_instance_id": workflow_instance_id}))
+        .await;
+    assert_observation(&first, StatusCode::OK, &archived);
+    let second = process
+        .get_workflow_instance(431, json!({"workflow_instance_id": workflow_instance_id}))
+        .await;
+    assert_observation(&second, StatusCode::OK, &live);
+
+    process.finish().await;
+    let requests = fake_api.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].uri.path(), OPENAPI_ROUTE);
+    for request in &requests[1..] {
+        assert_eq!(request.method, Method::GET);
+        assert_eq!(
+            request.uri.path(),
+            format!("/api/workflows/instances/{workflow_instance_id}")
+        );
+        assert!(request.uri.query().is_none());
+    }
+}
+
+#[tokio::test]
+async fn get_workflow_instance_distinguishes_missing_unavailable_and_malformed_data() {
+    let workflow_instance_id = "00000000-0000-0000-0000-000000000101";
+    let fake_api = FakeApi::spawn_with_workflow_instances(vec![
+        FakeResponse::json(StatusCode::NOT_FOUND, json!({})),
+        FakeResponse::json(StatusCode::SERVICE_UNAVAILABLE, json!({})),
+        FakeResponse::json(StatusCode::OK, json!({"storage": "live"})),
+    ])
+    .await;
+    let mut process = McpChild::spawn(Some(&fake_api.endpoint), None, None).await;
+    process.initialize().await;
+
+    let invalid = process
+        .get_workflow_instance(440, json!({"workflow_instance_id": "not-a-uuid"}))
+        .await;
+    assert_failure(
+        &invalid,
+        "invalid_input",
+        None,
+        "workflow_instance_id must be a UUID",
+    );
+    assert!(fake_api.requests().is_empty());
+
+    let missing = process
+        .get_workflow_instance(441, json!({"workflow_instance_id": workflow_instance_id}))
+        .await;
+    assert_failure(
+        &missing,
+        "not_found",
+        Some(StatusCode::NOT_FOUND),
+        "Workflow instance was not found",
+    );
+    let unavailable = process
+        .get_workflow_instance(442, json!({"workflow_instance_id": workflow_instance_id}))
+        .await;
+    assert_failure(
+        &unavailable,
+        "api_unavailable",
+        Some(StatusCode::SERVICE_UNAVAILABLE),
+        "API component live store unavailable for Workflow-instance detail",
+    );
+    let malformed = process
+        .get_workflow_instance(443, json!({"workflow_instance_id": workflow_instance_id}))
+        .await;
+    assert_failure(
+        &malformed,
+        "invalid_api_response",
+        Some(StatusCode::OK),
+        "API component returned an invalid Instance snapshot",
+    );
+
+    process.finish().await;
+    let requests = fake_api.requests();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[0].uri.path(), OPENAPI_ROUTE);
+    assert!(requests[1..]
+        .iter()
+        .all(|request| request.uri.path()
+            == format!("/api/workflows/instances/{workflow_instance_id}")));
+}
+
+#[tokio::test]
+async fn get_workflow_instance_result_bound_is_exact_and_atomic() {
+    const PAYLOAD_LIMIT: usize = 512 * 1024;
+    let workflow_instance_id = "00000000-0000-0000-0000-000000000101";
+    let exact = instance_snapshot_for_encoded_observation_size(PAYLOAD_LIMIT, workflow_instance_id);
+    let oversized =
+        instance_snapshot_for_encoded_observation_size(PAYLOAD_LIMIT + 1, workflow_instance_id);
+    let fake_api = FakeApi::spawn_with_workflow_instances(vec![
+        FakeResponse::json(StatusCode::OK, exact.clone()),
+        FakeResponse::json(StatusCode::OK, oversized),
+    ])
+    .await;
+    let mut process = McpChild::spawn(Some(&fake_api.endpoint), None, None).await;
+    process.initialize().await;
+
+    let accepted = process
+        .get_workflow_instance(450, json!({"workflow_instance_id": workflow_instance_id}))
+        .await;
+    assert_observation(&accepted, StatusCode::OK, &exact);
+    assert_eq!(
+        serde_json::to_vec(&accepted["result"]["structuredContent"])
+            .expect("encode returned Instance snapshot envelope")
+            .len(),
+        PAYLOAD_LIMIT
+    );
+
+    let rejected = process
+        .get_workflow_instance(451, json!({"workflow_instance_id": workflow_instance_id}))
+        .await;
+    assert_error_code(&rejected, "response_too_large");
+    let observation = &rejected["result"]["structuredContent"];
+    assert_eq!(observation["http_status"], StatusCode::OK.as_u16());
+    assert_eq!(observation["error"]["observed_bytes"], PAYLOAD_LIMIT + 1);
+    assert_eq!(observation["error"]["limit_bytes"], PAYLOAD_LIMIT);
+    assert!(observation.get("data").is_none());
+    assert!(!rejected.to_string().contains("fixture provenance"));
+
+    process.finish().await;
+    let requests = fake_api.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].uri.path(), OPENAPI_ROUTE);
+    assert!(requests[1..]
+        .iter()
+        .all(|request| request.uri.path()
+            == format!("/api/workflows/instances/{workflow_instance_id}")));
+}
+
+#[tokio::test]
+async fn list_task_instances_preserves_fresh_canonical_rows_and_degraded_metadata() {
+    let workflow_instance_id = "00000000-0000-0000-0000-000000000100";
+    let workflow_id = "00000000-0000-0000-0000-000000000010";
+    let first_rows = json!([
+        {
+            "id": "00000000-0000-0000-0000-000000001001",
+            "task_id": "00000000-0000-0000-0000-000000000001",
+            "workflow_instance_id": workflow_instance_id,
+            "workflow_id": workflow_id,
+            "name": "prepare",
+            "task_type": "RegularTask",
+            "state": "Completed",
+            "executor_id": "executor-a",
+            "attempt": 0,
+            "operation_extension": {"preserved": true}
+        },
+        {
+            "id": "00000000-0000-0000-0000-000000001002",
+            "task_id": "00000000-0000-0000-0000-000000000001",
+            "workflow_instance_id": workflow_instance_id,
+            "workflow_id": workflow_id,
+            "name": "prepare",
+            "task_type": "RegularTask",
+            "state": "Running",
+            "executor_id": null,
+            "attempt": 1
+        },
+        {
+            "id": "00000000-0000-0000-0000-000000001003",
+            "task_id": "00000000-0000-0000-0000-000000000002",
+            "workflow_instance_id": workflow_instance_id,
+            "workflow_id": workflow_id,
+            "name": "publish",
+            "task_type": "SensorTask",
+            "state": "Pending",
+            "executor_id": null,
+            "attempt": 0
+        }
+    ]);
+    let second_rows = json!([first_rows[1].clone()]);
+    let fake_api = FakeApi::spawn_with_task_instance_lists(vec![
+        FakeResponse::json(StatusCode::OK, first_rows.clone())
+            .with_truncated_header("true")
+            .with_live_data_available_header("false"),
+        FakeResponse::json(StatusCode::OK, second_rows.clone())
+            .with_truncated_header("false")
+            .with_live_data_available_header("true"),
+    ])
+    .await;
+    let mut process =
+        McpChild::spawn(Some(&fake_api.endpoint), None, Some("task-list-token")).await;
+    process.initialize().await;
+
+    let archive_only = process
+        .list_task_instances(500, json!({"workflow_instance_id": workflow_instance_id}))
+        .await;
+    assert_observation(&archive_only, StatusCode::OK, &first_rows);
+    assert_eq!(
+        archive_only["result"]["structuredContent"]["meta"]["truncated"],
+        true
+    );
+    assert_eq!(
+        archive_only["result"]["structuredContent"]["meta"]["live_data_available"],
+        false
+    );
+
+    let live = process
+        .list_task_instances(
+            501,
+            json!({"workflow_instance_id": workflow_instance_id, "limit": 1}),
+        )
+        .await;
+    assert_observation(&live, StatusCode::OK, &second_rows);
+    assert_eq!(
+        live["result"]["structuredContent"]["meta"]["truncated"],
+        false
+    );
+    assert_eq!(
+        live["result"]["structuredContent"]["meta"]["live_data_available"],
+        true
+    );
+
+    let requests = fake_api.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].uri.path(), OPENAPI_ROUTE);
+    for (request, query) in requests[1..].iter().zip(["limit=50", "limit=1"]) {
+        assert_eq!(request.method, Method::GET);
+        assert_eq!(
+            request.uri.path(),
+            format!("/api/workflows/instances/{workflow_instance_id}/tasks")
+        );
+        assert_eq!(request.uri.query(), Some(query));
+        assert_eq!(request.body, Value::Null);
+        assert_eq!(
+            request.headers[AUTHORIZATION],
+            HeaderValue::from_static("Bearer task-list-token")
+        );
+    }
+
+    process.finish().await;
+}
+
+#[tokio::test]
+async fn list_task_instances_rejects_identity_bounds_and_unknown_fields_before_http() {
+    let workflow_instance_id = "00000000-0000-0000-0000-000000000100";
+    let fake_api = FakeApi::spawn_with_task_instance_lists(Vec::new()).await;
+    let mut process = McpChild::spawn(Some(&fake_api.endpoint), None, None).await;
+    process.initialize().await;
+
+    let cases = [
+        (
+            508,
+            json!({}),
+            "list_task_instances arguments do not match declared schema",
+        ),
+        (
+            509,
+            json!({"workflow_instance_id": 42}),
+            "list_task_instances arguments do not match declared schema",
+        ),
+        (
+            510,
+            json!({"workflow_instance_id": "not-a-uuid"}),
+            "workflow_instance_id must be a UUID",
+        ),
+        (
+            511,
+            json!({"workflow_instance_id": workflow_instance_id, "limit": 0}),
+            "limit must be between 1 and 200",
+        ),
+        (
+            512,
+            json!({"workflow_instance_id": workflow_instance_id, "limit": 201}),
+            "limit must be between 1 and 200",
+        ),
+        (
+            513,
+            json!({"workflow_instance_id": workflow_instance_id, "unexpected": true}),
+            "list_task_instances arguments do not match declared schema",
+        ),
+    ];
+    for (id, arguments, message) in cases {
+        let response = process.list_task_instances(id, arguments).await;
+        assert_failure(&response, "invalid_input", None, message);
+    }
+
+    assert!(
+        fake_api.requests().is_empty(),
+        "invalid Task-instance inputs must fail before compatibility or operation HTTP"
+    );
+    process.finish().await;
+}
+
+#[tokio::test]
+async fn list_task_instances_rejects_invalid_metadata_and_oversized_rows_atomically() {
+    let workflow_instance_id = "00000000-0000-0000-0000-000000000100";
+    let oversized_rows = json!([{
+        "id": "00000000-0000-0000-0000-000000001001",
+        "task_id": "00000000-0000-0000-0000-000000000001",
+        "workflow_instance_id": workflow_instance_id,
+        "workflow_id": "00000000-0000-0000-0000-000000000010",
+        "name": "oversized",
+        "task_type": "RegularTask",
+        "state": "Running",
+        "executor_id": null,
+        "attempt": 0,
+        "payload": "x".repeat(512 * 1024)
+    }]);
+    let fake_api = FakeApi::spawn_with_task_instance_lists(vec![
+        FakeResponse::json(StatusCode::OK, json!([])).with_live_data_available_header("false"),
+        FakeResponse::json(StatusCode::OK, json!([]))
+            .with_truncated_header("true")
+            .with_live_data_available_header("unavailable"),
+        FakeResponse::json(StatusCode::OK, oversized_rows)
+            .with_truncated_header("true")
+            .with_live_data_available_header("false"),
+    ])
+    .await;
+    let mut process = McpChild::spawn(Some(&fake_api.endpoint), None, None).await;
+    process.initialize().await;
+
+    let invalid_truncation = process
+        .list_task_instances(520, json!({"workflow_instance_id": workflow_instance_id}))
+        .await;
+    assert_failure(
+        &invalid_truncation,
+        "invalid_api_response",
+        Some(StatusCode::OK),
+        "API component returned an invalid Task-instance list truncation header",
+    );
+
+    let invalid_live_data = process
+        .list_task_instances(521, json!({"workflow_instance_id": workflow_instance_id}))
+        .await;
+    assert_failure(
+        &invalid_live_data,
+        "invalid_api_response",
+        Some(StatusCode::OK),
+        "API component returned an invalid Task-instance live-data header",
+    );
+
+    let oversized = process
+        .list_task_instances(522, json!({"workflow_instance_id": workflow_instance_id}))
+        .await;
+    assert_error_code(&oversized, "response_too_large");
+    let observation = &oversized["result"]["structuredContent"];
+    assert_eq!(observation["http_status"], StatusCode::OK.as_u16());
+    assert!(observation.get("data").is_none());
+    assert!(observation.get("meta").is_none());
+    assert!(observation["error"]["observed_bytes"].as_u64().unwrap() > 512 * 1024);
+    assert_eq!(observation["error"]["limit_bytes"], 512 * 1024);
+
+    process.finish().await;
+}
+
+#[tokio::test]
+async fn get_task_logs_uses_one_bounded_tail_get_and_preserves_canonical_pages() {
+    let workflow_id = "00000000-0000-0000-0000-000000000010";
+    let workflow_instance_id = "00000000-0000-0000-0000-000000000100";
+    let task_instance_id = "00000000-0000-0000-0000-000000001001";
+    let recent_page = json!({
+        "batches": [
+            {"seq": 42, "text": "preparing\n"},
+            {"seq": 43, "text": "running\n"}
+        ],
+        "last_seq": 43,
+        "has_earlier": true,
+        "marker_present": false,
+        "exit_status": null,
+        "exit_reason": null
+    });
+    let earlier_page = json!({
+        "batches": [{"seq": 40, "text": "starting\n"}],
+        "last_seq": 40,
+        "has_earlier": false,
+        "marker_present": true,
+        "exit_status": 0,
+        "exit_reason": "completed"
+    });
+    let fake_api = FakeApi::spawn_with_task_logs(vec![
+        FakeResponse::json(StatusCode::OK, recent_page.clone()),
+        FakeResponse::json(StatusCode::OK, earlier_page.clone()),
+    ])
+    .await;
+    let mut process = McpChild::spawn(Some(&fake_api.endpoint), None, Some("task-log-token")).await;
+    process.initialize().await;
+
+    let recent = process
+        .get_task_logs(
+            600,
+            json!({
+                "workflow_id": workflow_id,
+                "workflow_instance_id": workflow_instance_id,
+                "task_instance_id": task_instance_id
+            }),
+        )
+        .await;
+    assert_observation(&recent, StatusCode::OK, &recent_page);
+
+    let earlier = process
+        .get_task_logs(
+            601,
+            json!({
+                "workflow_id": workflow_id,
+                "workflow_instance_id": workflow_instance_id,
+                "task_instance_id": task_instance_id,
+                "tail_batches": 2,
+                "before_seq": 42
+            }),
+        )
+        .await;
+    assert_observation(&earlier, StatusCode::OK, &earlier_page);
+
+    let requests = fake_api.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].uri.path(), OPENAPI_ROUTE);
+    for (request, query) in requests[1..]
+        .iter()
+        .zip(["tail_batches=50", "tail_batches=2&before_seq=42"])
+    {
+        assert_eq!(request.method, Method::GET);
+        assert_eq!(
+            request.uri.path(),
+            format!(
+                "/api/workflows/{workflow_id}/instances/{workflow_instance_id}/tasks/{task_instance_id}/logs"
+            )
+        );
+        assert_eq!(request.uri.query(), Some(query));
+        assert_eq!(request.body, Value::Null);
+        assert_eq!(
+            request.headers[AUTHORIZATION],
+            HeaderValue::from_static("Bearer task-log-token")
+        );
+    }
+
+    process.finish().await;
+}
+
+#[tokio::test]
+async fn get_task_logs_rejects_invalid_identities_and_paging_before_http() {
+    let workflow_id = "00000000-0000-0000-0000-000000000010";
+    let workflow_instance_id = "00000000-0000-0000-0000-000000000100";
+    let task_instance_id = "00000000-0000-0000-0000-000000001001";
+    let fake_api = FakeApi::spawn_with_task_logs(Vec::new()).await;
+    let mut process = McpChild::spawn(Some(&fake_api.endpoint), None, None).await;
+    process.initialize().await;
+
+    let cases = [
+        (
+            610,
+            json!({}),
+            "get_task_logs arguments do not match declared schema",
+        ),
+        (
+            611,
+            json!({
+                "workflow_id": "not-a-uuid",
+                "workflow_instance_id": workflow_instance_id,
+                "task_instance_id": task_instance_id
+            }),
+            "workflow_id must be a UUID",
+        ),
+        (
+            612,
+            json!({
+                "workflow_id": workflow_id,
+                "workflow_instance_id": "not-a-uuid",
+                "task_instance_id": task_instance_id
+            }),
+            "workflow_instance_id must be a UUID",
+        ),
+        (
+            613,
+            json!({
+                "workflow_id": workflow_id,
+                "workflow_instance_id": workflow_instance_id,
+                "task_instance_id": "not-a-uuid"
+            }),
+            "task_instance_id must be a UUID",
+        ),
+        (
+            614,
+            json!({
+                "workflow_id": workflow_id,
+                "workflow_instance_id": workflow_instance_id,
+                "task_instance_id": task_instance_id,
+                "tail_batches": 0
+            }),
+            "tail_batches must be between 1 and 200",
+        ),
+        (
+            615,
+            json!({
+                "workflow_id": workflow_id,
+                "workflow_instance_id": workflow_instance_id,
+                "task_instance_id": task_instance_id,
+                "tail_batches": 201
+            }),
+            "tail_batches must be between 1 and 200",
+        ),
+        (
+            616,
+            json!({
+                "workflow_id": workflow_id,
+                "workflow_instance_id": workflow_instance_id,
+                "task_instance_id": task_instance_id,
+                "before_seq": -1
+            }),
+            "get_task_logs arguments do not match declared schema",
+        ),
+        (
+            617,
+            json!({
+                "workflow_id": workflow_id,
+                "workflow_instance_id": workflow_instance_id,
+                "task_instance_id": task_instance_id,
+                "unexpected": true
+            }),
+            "get_task_logs arguments do not match declared schema",
+        ),
+    ];
+    for (id, arguments, message) in cases {
+        let response = process.get_task_logs(id, arguments).await;
+        assert_failure(&response, "invalid_input", None, message);
+    }
+
+    assert!(
+        fake_api.requests().is_empty(),
+        "invalid Log inputs must fail before compatibility or operation HTTP"
+    );
+    process.finish().await;
+}
+
+#[tokio::test]
+async fn get_task_logs_rejects_full_content_shape_and_oversized_page_atomically() {
+    let workflow_id = "00000000-0000-0000-0000-000000000010";
+    let workflow_instance_id = "00000000-0000-0000-0000-000000000100";
+    let task_instance_id = "00000000-0000-0000-0000-000000001001";
+    let oversized_page = json!({
+        "batches": [{"seq": 1, "text": "x".repeat(512 * 1024)}],
+        "last_seq": 1,
+        "has_earlier": false,
+        "marker_present": false
+    });
+    let fake_api = FakeApi::spawn_with_task_logs(vec![
+        FakeResponse::json(
+            StatusCode::OK,
+            json!({"logs": "unbounded full content", "marker_present": false}),
+        ),
+        FakeResponse::json(StatusCode::OK, oversized_page),
+    ])
+    .await;
+    let mut process = McpChild::spawn(Some(&fake_api.endpoint), None, None).await;
+    process.initialize().await;
+    let arguments = json!({
+        "workflow_id": workflow_id,
+        "workflow_instance_id": workflow_instance_id,
+        "task_instance_id": task_instance_id
+    });
+
+    let invalid = process.get_task_logs(620, arguments.clone()).await;
+    assert_failure(
+        &invalid,
+        "invalid_api_response",
+        Some(StatusCode::OK),
+        "API component returned an invalid Task-instance Log page",
+    );
+
+    let oversized = process.get_task_logs(621, arguments).await;
+    assert_error_code(&oversized, "response_too_large");
+    let observation = &oversized["result"]["structuredContent"];
+    assert_eq!(observation["http_status"], StatusCode::OK.as_u16());
+    assert!(observation.get("data").is_none());
+    assert!(observation.get("meta").is_none());
+    assert!(observation["error"]["observed_bytes"].as_u64().unwrap() > 512 * 1024);
+    assert_eq!(observation["error"]["limit_bytes"], 512 * 1024);
+
+    process.finish().await;
+}
+
+#[tokio::test]
+async fn cancel_workflow_instance_preserves_all_outcomes_and_exact_request_mapping() {
+    let workflow_instance_id = "11111111-1111-4111-8111-111111111111";
+    let signal_id = "22222222-2222-4222-8222-222222222222";
+    let idempotency_key = "cancel-key-Case-Sensitive-42";
+    let applied = json!({"signal_id": signal_id, "applied": true});
+    let accepted = json!({
+        "signal_id": signal_id,
+        "applied": false,
+        "instances_matched": 1,
+        "deduplicated": false
+    });
+    let deduplicated = json!({"signal_id": signal_id, "deduplicated": true});
+    let fake_api = FakeApi::spawn_with_cancels(vec![
+        FakeResponse::json(StatusCode::OK, applied.clone()),
+        FakeResponse::json(StatusCode::ACCEPTED, accepted.clone()),
+        FakeResponse::json(StatusCode::OK, deduplicated.clone()),
+        FakeResponse::json(
+            StatusCode::CONFLICT,
+            json!({"error": "idempotency key reused with different payload"}),
+        ),
+    ])
+    .await;
+    let mut process = McpChild::spawn(Some(&fake_api.endpoint), None, None).await;
+    process.initialize().await;
+
+    let base_arguments = json!({
+        "workflow_instance_id": workflow_instance_id,
+        "idempotency_key": idempotency_key
+    });
+    let applied_response = process
+        .cancel_workflow_instance(700, base_arguments.clone())
+        .await;
+    assert_observation(&applied_response, StatusCode::OK, &applied);
+
+    let note = "stop after current checkpoint";
+    let with_note = json!({
+        "workflow_instance_id": workflow_instance_id,
+        "idempotency_key": idempotency_key,
+        "note": note
+    });
+    let accepted_response = process
+        .cancel_workflow_instance(701, with_note.clone())
+        .await;
+    assert_observation(&accepted_response, StatusCode::ACCEPTED, &accepted);
+    let deduplicated_response = process
+        .cancel_workflow_instance(702, with_note.clone())
+        .await;
+    assert_observation(&deduplicated_response, StatusCode::OK, &deduplicated);
+    let conflict = process.cancel_workflow_instance(703, with_note).await;
+    assert_failure(
+        &conflict,
+        "conflict",
+        Some(StatusCode::CONFLICT),
+        "idempotency key reused with different payload",
+    );
+
+    process.finish().await;
+    let requests = fake_api.requests();
+    assert_eq!(requests.len(), 5);
+    assert_eq!(requests[0].method, Method::GET);
+    assert_eq!(requests[0].uri.path(), OPENAPI_ROUTE);
+    for (index, request) in requests[1..].iter().enumerate() {
+        assert_eq!(request.method, Method::POST);
+        assert_eq!(
+            request.uri.path(),
+            format!("/api/workflows/instances/{workflow_instance_id}/cancel")
+        );
+        assert_eq!(
+            request.headers.get("Idempotency-Key"),
+            Some(&HeaderValue::from_static(idempotency_key))
+        );
+        assert_eq!(
+            request.body,
+            if index == 0 {
+                json!({})
+            } else {
+                json!({"note": note})
+            }
+        );
+        assert!(request.body.get("workflow_instance_id").is_none());
+        assert!(request.body.get("idempotency_key").is_none());
+    }
+}
+
+#[tokio::test]
+async fn cancel_workflow_instance_enforces_identity_key_and_exact_utf8_note_bound() {
+    let workflow_instance_id = "11111111-1111-4111-8111-111111111111";
+    let signal_id = "22222222-2222-4222-8222-222222222222";
+    let outcome = json!({"signal_id": signal_id, "applied": true});
+    let fake_api = FakeApi::spawn_with_cancels(vec![
+        FakeResponse::json(StatusCode::OK, outcome.clone()),
+        FakeResponse::json(StatusCode::OK, outcome.clone()),
+    ])
+    .await;
+    let mut process = McpChild::spawn(Some(&fake_api.endpoint), None, None).await;
+    process.initialize().await;
+
+    let exact_ascii = "a".repeat(4 * 1024);
+    let exact_multibyte = "é".repeat(2 * 1024);
+    for (index, note) in [&exact_ascii, &exact_multibyte].into_iter().enumerate() {
+        let response = process
+            .cancel_workflow_instance(
+                720 + index as u64,
+                json!({
+                    "workflow_instance_id": workflow_instance_id,
+                    "idempotency_key": "bounded-note-key",
+                    "note": note
+                }),
+            )
+            .await;
+        assert_observation(&response, StatusCode::OK, &outcome);
+    }
+
+    let invalid_arguments = [
+        json!({
+            "workflow_instance_id": "not-a-uuid",
+            "idempotency_key": "key"
+        }),
+        json!({
+            "workflow_instance_id": workflow_instance_id,
+            "idempotency_key": ""
+        }),
+        json!({
+            "workflow_instance_id": workflow_instance_id,
+            "idempotency_key": "invalid\nheader"
+        }),
+        json!({
+            "workflow_instance_id": workflow_instance_id,
+            "idempotency_key": "key",
+            "note": "a".repeat(4 * 1024 + 1)
+        }),
+        json!({
+            "workflow_instance_id": workflow_instance_id,
+            "idempotency_key": "key",
+            "note": format!("{}x", "é".repeat(2 * 1024))
+        }),
+    ];
+    for (index, arguments) in invalid_arguments.into_iter().enumerate() {
+        let response = process
+            .cancel_workflow_instance(730 + index as u64, arguments)
+            .await;
+        assert_error_code(&response, "invalid_input");
+    }
+
+    process.finish().await;
+    let requests = fake_api.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].uri.path(), OPENAPI_ROUTE);
+    assert_eq!(requests[1].body, json!({"note": exact_ascii}));
+    assert_eq!(requests[2].body, json!({"note": exact_multibyte}));
+}
+
+#[tokio::test]
+async fn cancel_workflow_instance_never_retries_ambiguous_transport_or_timeout() {
+    let workflow_instance_id = "11111111-1111-4111-8111-111111111111";
+    let arguments = json!({
+        "workflow_instance_id": workflow_instance_id,
+        "idempotency_key": "stable-cancel-key",
+        "note": "operator requested"
+    });
+    let fake_api = FakeApi::spawn_with_cancels(vec![
+        FakeResponse::abort(StatusCode::ACCEPTED),
+        FakeResponse::json(
+            StatusCode::REQUEST_TIMEOUT,
+            json!({"error": "cancellation timed out"}),
+        ),
+    ])
+    .await;
+    let mut process = McpChild::spawn(Some(&fake_api.endpoint), None, None).await;
+    process.initialize().await;
+
+    let ambiguous = process
+        .cancel_workflow_instance(750, arguments.clone())
+        .await;
+    assert_error_code(&ambiguous, "api_unavailable");
+    assert_eq!(
+        fake_api.requests().len(),
+        2,
+        "transport ambiguity must not trigger an automatic retry"
+    );
+
+    let timed_out = process.cancel_workflow_instance(751, arguments).await;
+    assert_failure(
+        &timed_out,
+        "timeout",
+        Some(StatusCode::REQUEST_TIMEOUT),
+        "cancellation timed out",
+    );
+    assert_eq!(
+        fake_api.requests().len(),
+        3,
+        "timeout must not trigger an automatic retry"
+    );
+
+    process.finish().await;
+}
+
+const TRACER_TIMEOUT: Duration = Duration::from_secs(240);
+const TRACER_CONTROL_PLANE_TOKEN: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const TRACER_LOG_SEQUENCE: &str = "mcp-tracer:first\nmcp-tracer:second\n";
+
+#[derive(Clone)]
+struct TracerTaskProjection {
+    definition: wf::TaskDefinition,
+    instance_id: String,
+    state: String,
+    executor_id: Option<String>,
+}
+
+struct TracerRunProjection {
+    workflow_id: String,
+    workflow_version: i64,
+    instance_id: String,
+    signal_id: String,
+    name: String,
+    state: String,
+    scheduled_at: String,
+    tasks: Vec<TracerTaskProjection>,
+}
+
+#[derive(Default)]
+struct TracerControlModel {
+    workflow: Option<wf::WorkflowDefinition>,
+    pending_trigger: Option<sp::Signal>,
+    run: Option<TracerRunProjection>,
+}
+
+struct TracerControlState {
+    connected: Arc<AtomicBool>,
+    model: Mutex<TracerControlModel>,
+}
+
+fn tracer_grpc_frame(message: ConductorRelayMessage) -> Bytes {
+    let payload = message.encode_to_vec();
+    let mut frame = Vec::with_capacity(5 + payload.len());
+    frame.push(0);
+    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&payload);
+    Bytes::from(frame)
+}
+
+fn tracer_dispatch(run: &TracerRunProjection, task_name: &str) -> ConductorRelayMessage {
+    let task = run
+        .tasks
+        .iter()
+        .find(|task| task.definition.name == task_name)
+        .expect("tracer Task definition");
+    ConductorRelayMessage {
+        entity_type: EntityType::TaskQueueItem as i32,
+        payload: tc::TaskDispatch {
+            task_instance_id: task.instance_id.clone(),
+            task_id: task.definition.id.clone(),
+            workflow_instance_id: run.instance_id.clone(),
+            workflow_id: run.workflow_id.clone(),
+            name: task.definition.name.clone(),
+            task_type: task.definition.task_type,
+            nix_expression_path: task.definition.nix_expression_path.clone(),
+            nix_args: task.definition.nix_args.clone(),
+            outputs: task.definition.outputs.clone(),
+            inputs: task.definition.inputs.clone(),
+            secrets: task.definition.secrets.clone(),
+            tenant_id: String::new(),
+            originating_signal_id: Some(run.signal_id.clone()),
+            gate_signal_ids: Default::default(),
+            gate_signal_ids_ambient: Vec::new(),
+        }
+        .encode_to_vec(),
+        tenant_id: None,
+    }
+}
+
+fn materialize_tracer_trigger(
+    model: &mut TracerControlModel,
+    signal: sp::Signal,
+) -> VecDeque<Bytes> {
+    let Some(workflow) = model.workflow.clone() else {
+        model.pending_trigger = Some(signal);
+        return VecDeque::new();
+    };
+    let Some(sp::signal::Variant::Trigger(trigger)) = signal.variant else {
+        return VecDeque::new();
+    };
+    let tasks = workflow
+        .tasks
+        .iter()
+        .filter(|task| matches!(task.name.as_str(), "emit-known-log" | "wait-for-cancel"))
+        .cloned()
+        .map(|definition| TracerTaskProjection {
+            definition,
+            instance_id: uuid::Uuid::new_v4().to_string(),
+            state: "Pending".to_owned(),
+            executor_id: None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(tasks.len(), 2, "published tracer Workflow Task set");
+    let scheduled_at = trigger
+        .scheduled_at
+        .filter(|scheduled_at| !scheduled_at.is_empty())
+        .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
+    model.run = Some(TracerRunProjection {
+        workflow_id: workflow.id,
+        workflow_version: workflow.version,
+        instance_id: uuid::Uuid::new_v4().to_string(),
+        signal_id: signal.signal_id,
+        name: trigger
+            .name
+            .unwrap_or_else(|| "mcp-live-tracer-instance".to_owned()),
+        state: "Running".to_owned(),
+        scheduled_at,
+        tasks,
+    });
+    let dispatch = tracer_dispatch(
+        model.run.as_ref().expect("materialized tracer run"),
+        "emit-known-log",
+    );
+    VecDeque::from([tracer_grpc_frame(dispatch)])
+}
+
+fn handle_tracer_relay_message(state: &TracerControlState, encoded: &[u8]) -> VecDeque<Bytes> {
+    let message =
+        ConductorRelayMessage::decode(encoded).expect("decode tracer Conductor relay message");
+    let mut model = state.model.lock().expect("tracer Control-plane state");
+    match EntityType::try_from(message.entity_type).expect("tracer relay entity type") {
+        EntityType::SubmitWorkflow => {
+            model.workflow = Some(
+                wf::WorkflowDefinition::decode(message.payload.as_slice())
+                    .expect("decode published tracer Workflow"),
+            );
+            if let Some(signal) = model.pending_trigger.take() {
+                materialize_tracer_trigger(&mut model, signal)
+            } else {
+                VecDeque::new()
+            }
+        }
+        EntityType::Signal => {
+            let signal =
+                sp::Signal::decode(message.payload.as_slice()).expect("decode tracer Signal");
+            match signal.variant.as_ref() {
+                Some(sp::signal::Variant::Trigger(_)) => {
+                    materialize_tracer_trigger(&mut model, signal)
+                }
+                Some(sp::signal::Variant::Cancel(_)) => {
+                    let Some(run) = model.run.as_mut() else {
+                        return VecDeque::new();
+                    };
+                    run.state = "Cancelled".to_owned();
+                    let task = run
+                        .tasks
+                        .iter_mut()
+                        .find(|task| task.definition.name == "wait-for-cancel")
+                        .expect("cancellable tracer Task");
+                    task.state = "Cancelled".to_owned();
+                    let cancellation = tc::CancelTaskRequest {
+                        task_instance_id: task.instance_id.clone(),
+                        task_id: task.definition.id.clone(),
+                        workflow_instance_id: run.instance_id.clone(),
+                        workflow_id: run.workflow_id.clone(),
+                    };
+                    VecDeque::from([tracer_grpc_frame(ConductorRelayMessage {
+                        entity_type: EntityType::CancelTask as i32,
+                        payload: cancellation.encode_to_vec(),
+                        tenant_id: None,
+                    })])
+                }
+                _ => VecDeque::new(),
+            }
+        }
+        EntityType::TaskEvent => {
+            let event =
+                tc::TaskEvent::decode(message.payload.as_slice()).expect("decode tracer TaskEvent");
+            let Some(run) = model.run.as_mut() else {
+                return VecDeque::new();
+            };
+            let Some(task) = run
+                .tasks
+                .iter_mut()
+                .find(|task| task.instance_id == event.task_instance_id)
+            else {
+                return VecDeque::new();
+            };
+            task.executor_id = event.executor_id;
+            let mut dispatch_later = false;
+            match event.kind.as_ref() {
+                Some(tc::task_event::Kind::Delivered(_)) => {
+                    task.state = "Pending".to_owned();
+                }
+                Some(tc::task_event::Kind::Assigned(_))
+                | Some(tc::task_event::Kind::Started(_)) => {
+                    task.state = "Running".to_owned();
+                }
+                Some(tc::task_event::Kind::Completed(_)) => {
+                    task.state = "Completed".to_owned();
+                    if task.definition.name == "emit-known-log" {
+                        dispatch_later = true;
+                    } else {
+                        run.state = "Completed".to_owned();
+                    }
+                }
+                Some(tc::task_event::Kind::Failed(_))
+                | Some(tc::task_event::Kind::Unhealthy(_)) => {
+                    task.state = "Failed".to_owned();
+                    if run.state != "Cancelled" {
+                        run.state = "Failed".to_owned();
+                    }
+                }
+                None => {}
+            }
+            if dispatch_later {
+                VecDeque::from([tracer_grpc_frame(tracer_dispatch(run, "wait-for-cancel"))])
+            } else {
+                VecDeque::new()
+            }
+        }
+        _ => VecDeque::new(),
+    }
+}
+
+async fn accept_tracer_relay(
+    State(state): State<Arc<TracerControlState>>,
+    headers: HeaderMap,
+    request: Request,
+) -> Response {
+    assert_eq!(
+        headers.get(AUTHORIZATION),
+        Some(&HeaderValue::from_static(
+            "Bearer AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        ))
+    );
+    state.connected.store(true, Ordering::Release);
+
+    let inbound = request.into_body().into_data_stream();
+    let outbound = futures_util::stream::unfold(
+        (inbound, Vec::new(), true, VecDeque::<Bytes>::new(), state),
+        |(mut inbound, mut buffered, mut skip_handshake, mut pending, state)| async move {
+            loop {
+                if let Some(frame) = pending.pop_front() {
+                    return Some((
+                        Ok::<Bytes, Infallible>(frame),
+                        (inbound, buffered, skip_handshake, pending, state),
+                    ));
+                }
+
+                if buffered.len() >= 5 {
+                    let payload_len =
+                        u32::from_be_bytes([buffered[1], buffered[2], buffered[3], buffered[4]])
+                            as usize;
+                    let frame_len = 5 + payload_len;
+                    if buffered.len() >= frame_len {
+                        let frame = buffered.drain(..frame_len).collect::<Vec<_>>();
+                        if skip_handshake {
+                            skip_handshake = false;
+                            continue;
+                        }
+                        pending.extend(handle_tracer_relay_message(&state, &frame[5..]));
+                        continue;
+                    }
+                }
+
+                match inbound.next().await {
+                    Some(Ok(chunk)) => buffered.extend_from_slice(&chunk),
+                    Some(Err(_)) | None => return None,
+                }
+            }
+        },
+    );
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "application/grpc")
+        .body(Body::from_stream(outbound))
+        .expect("build tracer relay response")
+}
+
+async fn reject_tracer_control_plane_request() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({"error": "not present in tracer fixture"})),
+    )
+        .into_response()
+}
+
+async fn tracer_control_plane_instances(
+    State(state): State<Arc<TracerControlState>>,
+    headers: HeaderMap,
+) -> Response {
+    assert_eq!(
+        headers.get(AUTHORIZATION),
+        Some(&HeaderValue::from_static(
+            "Bearer AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        ))
+    );
+    let model = state.model.lock().expect("tracer Control-plane state");
+    let rows = model
+        .run
+        .as_ref()
+        .map(|run| {
+            vec![json!({
+                "id": run.instance_id,
+                "workflow_id": run.workflow_id,
+                "workflow_version": run.workflow_version,
+                "name": run.name,
+                "state": run.state,
+                "scheduled_at": run.scheduled_at,
+                "task_count": run.tasks.len(),
+                "completed_tasks": run
+                    .tasks
+                    .iter()
+                    .filter(|task| task.state == "Completed")
+                    .count()
+            })]
+        })
+        .unwrap_or_default();
+    Json(rows).into_response()
+}
+
+async fn tracer_control_plane_tasks(
+    State(state): State<Arc<TracerControlState>>,
+    headers: HeaderMap,
+) -> Response {
+    assert_eq!(
+        headers.get(AUTHORIZATION),
+        Some(&HeaderValue::from_static(
+            "Bearer AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        ))
+    );
+    let model = state.model.lock().expect("tracer Control-plane state");
+    let Some(run) = model.run.as_ref() else {
+        return Json(json!([])).into_response();
+    };
+    Json(Value::Array(
+        run.tasks
+            .iter()
+            .map(|task| {
+                json!({
+                    "id": task.instance_id,
+                    "task_id": task.definition.id,
+                    "workflow_instance_id": run.instance_id,
+                    "workflow_id": run.workflow_id,
+                    "name": task.definition.name,
+                    "task_type": "RegularTask",
+                    "state": task.state,
+                    "executor_id": task.executor_id,
+                    "attempt": 0
+                })
+            })
+            .collect(),
+    ))
+    .into_response()
+}
+
+async fn tracer_control_plane_detail(
+    State(state): State<Arc<TracerControlState>>,
+    headers: HeaderMap,
+) -> Response {
+    assert_eq!(
+        headers.get(AUTHORIZATION),
+        Some(&HeaderValue::from_static(
+            "Bearer AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        ))
+    );
+    let model = state.model.lock().expect("tracer Control-plane state");
+    let Some(run) = model.run.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mut snapshot = instance_snapshot_fixture(&run.instance_id, "live", &run.state, &run.name);
+    snapshot["workflow_id"] = Value::String(run.workflow_id.clone());
+    snapshot["workflow_version"] = Value::from(run.workflow_version);
+    snapshot["scheduled_at"] = Value::String(run.scheduled_at.clone());
+    Json(snapshot).into_response()
+}
+
+struct TracerFormation {
+    child: Child,
+    endpoint: String,
+    workflow_source: String,
+    relay_connected: Arc<AtomicBool>,
+    control_plane: JoinHandle<()>,
+    _directory: tempfile::TempDir,
+}
+
+impl TracerFormation {
+    async fn spawn() -> Self {
+        let directory = tempfile::tempdir().expect("create MCP tracer directory");
+        let data_root = directory.path().join("data");
+        std::fs::create_dir(&data_root).expect("create Tickr Lite data directory");
+        std::fs::set_permissions(&data_root, std::fs::Permissions::from_mode(0o700))
+            .expect("secure Tickr Lite data directory");
+        let database = data_root.join("tickr.db");
+        let sqlite_url = format!("sqlite://{}", database.display());
+
+        let workloads = directory.path().join("workloads");
+        std::fs::create_dir(&workloads).expect("create tracer workload flake");
+        std::fs::write(workloads.join("flake.nix"), tracer_workload_flake())
+            .expect("write tracer workload flake");
+        std::fs::write(
+            workloads.join("flake.lock"),
+            include_str!("../examples/flake.lock"),
+        )
+        .expect("write locked tracer workload inputs");
+        let workflow_source = tracer_workflow_source(&workloads);
+
+        let relay_connected = Arc::new(AtomicBool::new(false));
+        let control_state = Arc::new(TracerControlState {
+            connected: Arc::clone(&relay_connected),
+            model: Mutex::new(TracerControlModel::default()),
+        });
+        let control_listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind tracer Control-plane fixture");
+        let control_address = control_listener
+            .local_addr()
+            .expect("tracer Control-plane address");
+        let control_endpoint = format!("http://{control_address}");
+        let control_router = Router::new()
+            .route(
+                "/tickr.ConductorRelayService/StreamConductorRelay",
+                post(accept_tracer_relay),
+            )
+            .route(
+                "/api/workflows/instances",
+                get(tracer_control_plane_instances),
+            )
+            .route(
+                "/api/workflows/{workflow_id}/instances",
+                get(tracer_control_plane_instances),
+            )
+            .route(
+                "/api/workflows/instances/{instance_id}/tasks",
+                get(tracer_control_plane_tasks),
+            )
+            .route(
+                "/api/workflows/instances/{instance_id}",
+                get(tracer_control_plane_detail),
+            )
+            .fallback(reject_tracer_control_plane_request)
+            .with_state(control_state);
+        let control_plane = tokio::spawn(async move {
+            axum::serve(control_listener, control_router)
+                .await
+                .expect("serve tracer Control-plane fixture");
+        });
+
+        let port_probe =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("reserve Tickr Lite API port");
+        let api_address = port_probe.local_addr().expect("Tickr Lite API address");
+        drop(port_probe);
+        let endpoint = format!("http://{api_address}");
+
+        let migration = Command::new(env!("CARGO_BIN_EXE_tickr-cli"))
+            .args(["migrate", "--formation", "tickr-lite"])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .env("TICKR_SQL_BACKEND", "sqlite")
+            .env("TICKR_SQL_TOPOLOGY", "single-node")
+            .env("TICKR_CONDUCTOR_SQLITE_URL", &sqlite_url)
+            .output()
+            .await
+            .expect("run Tickr Lite migration");
+        assert!(
+            migration.status.success(),
+            "Tickr Lite migration failed: {}",
+            String::from_utf8_lossy(&migration.stderr)
+        );
+
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tickr-lite"));
+        command
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .env_remove("TICKR_HOME")
+            .env_remove("TICKR_CONDUCTOR_POSTGRES_URL")
+            .env_remove("TICKR_NATS_URL")
+            .env_remove("TICKR_LOG_STORAGE_ENDPOINT")
+            .env_remove("TICKR_CONSOLE_DIST")
+            .env("TICKR_SQL_BACKEND", "sqlite")
+            .env("TICKR_SQL_TOPOLOGY", "single-node")
+            .env("TICKR_CONDUCTOR_SQLITE_URL", &sqlite_url)
+            .env("TICKR_TENANT_SLUG", "mcp-live-tracer")
+            .env("TICKR_API_BIND_ADDR", api_address.to_string())
+            .env("TICKR_CTRL_HTTP_URL", &control_endpoint)
+            .env("TICKR_CTRL_RELAY_URL", &control_endpoint)
+            .env(
+                "TICKR_CONTROL_PLANE_BEARER_TOKEN",
+                TRACER_CONTROL_PLANE_TOKEN,
+            )
+            .env("TICKR_ALLOW_INSECURE_CONTROL_PLANE_LOOPBACK", "true")
+            .env("TICKR_LOG_BATCH_INTERVAL_MS", "10")
+            .env("TICKR_LOG_FLUSH_DEADLINE_MS", "5000")
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        let child = command
+            .spawn()
+            .expect("launch independent Tickr Lite formation");
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .expect("build tracer readiness client");
+        timeout(TRACER_TIMEOUT, async {
+            loop {
+                let ready = client
+                    .get(format!("{endpoint}/health"))
+                    .send()
+                    .await
+                    .map(|response| response.status() == StatusCode::OK)
+                    .unwrap_or(false);
+                if ready && relay_connected.load(Ordering::Acquire) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("Tickr Lite formation did not become ready");
+
+        Self {
+            child,
+            endpoint,
+            workflow_source,
+            relay_connected,
+            control_plane,
+            _directory: directory,
+        }
+    }
+
+    fn assert_alive(&mut self) {
+        assert!(
+            self.child
+                .try_wait()
+                .expect("inspect Tickr Lite process")
+                .is_none(),
+            "Tickr Lite formation stopped with MCP process"
+        );
+    }
+
+    async fn finish(&mut self) {
+        self.child
+            .start_kill()
+            .expect("request Tickr Lite termination");
+        timeout(Duration::from_secs(10), self.child.wait())
+            .await
+            .expect("Tickr Lite did not terminate")
+            .expect("wait for Tickr Lite");
+        self.control_plane.abort();
+    }
+}
+
+impl Drop for TracerFormation {
+    fn drop(&mut self) {
+        let _ = self.child.start_kill();
+        self.control_plane.abort();
+    }
+}
+
+trait TracerFormationHarness {
+    fn endpoint(&self) -> &str;
+    fn workflow_source(&self) -> &str;
+    fn relay_connected(&self) -> bool;
+    fn assert_alive(&mut self);
+    async fn finish(&mut self);
+}
+
+impl TracerFormationHarness for TracerFormation {
+    fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    fn workflow_source(&self) -> &str {
+        &self.workflow_source
+    }
+
+    fn relay_connected(&self) -> bool {
+        self.relay_connected.load(Ordering::Acquire)
+    }
+
+    fn assert_alive(&mut self) {
+        TracerFormation::assert_alive(self);
+    }
+
+    async fn finish(&mut self) {
+        TracerFormation::finish(self).await;
+    }
+}
+
+struct TracerProcess {
+    label: &'static str,
+    child: Child,
+}
+
+struct AllNatsTracerFormation {
+    processes: Vec<TracerProcess>,
+    endpoint: String,
+    workflow_source: String,
+    relay_connected: Arc<AtomicBool>,
+    control_plane: JoinHandle<()>,
+    _directory: tempfile::TempDir,
+    _nats: ContainerAsync<Nats>,
+    _postgres: ContainerAsync<Postgres>,
+    _minio: ContainerAsync<MinIO>,
+}
+
+impl AllNatsTracerFormation {
+    async fn spawn() -> Option<Self> {
+        if !Command::new("nickel")
+            .arg("--version")
+            .output()
+            .await
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+        {
+            eprintln!("skipping all-NATS MCP tracer: nickel unavailable");
+            return None;
+        }
+
+        let nats_command = NatsServerCmd::default().with_jetstream();
+        let nats = match Nats::default()
+            .with_tag("2.11.11")
+            .with_cmd(&nats_command)
+            .start()
+            .await
+        {
+            Ok(container) => container,
+            Err(error) => {
+                eprintln!("skipping all-NATS MCP tracer: isolated NATS unavailable: {error}");
+                return None;
+            }
+        };
+        let nats_port = nats
+            .get_host_port_ipv4(4222)
+            .await
+            .expect("map all-NATS tracer NATS port");
+        let nats_url = format!("nats://127.0.0.1:{nats_port}");
+
+        let postgres = match Postgres::default().with_tag("16-alpine").start().await {
+            Ok(container) => container,
+            Err(error) => {
+                eprintln!("skipping all-NATS MCP tracer: isolated Postgres unavailable: {error}");
+                return None;
+            }
+        };
+        let postgres_port = postgres
+            .get_host_port_ipv4(5432)
+            .await
+            .expect("map all-NATS tracer Postgres port");
+        let postgres_url =
+            format!("postgres://postgres:postgres@127.0.0.1:{postgres_port}/postgres");
+
+        let minio = match MinIO::default().start().await {
+            Ok(container) => container,
+            Err(error) => {
+                eprintln!("skipping all-NATS MCP tracer: isolated MinIO unavailable: {error}");
+                return None;
+            }
+        };
+        let mut create_bucket = minio
+            .exec(ExecCommand::new(["mkdir", "-p", "/data/tickr-logs"]))
+            .await
+            .expect("create all-NATS tracer final-Log bucket");
+        create_bucket
+            .stdout_to_vec()
+            .await
+            .expect("read all-NATS tracer bucket command");
+        assert_eq!(
+            create_bucket
+                .exit_code()
+                .await
+                .expect("MinIO bucket command"),
+            Some(0),
+            "create all-NATS tracer final-Log bucket"
+        );
+        let minio_port = minio
+            .get_host_port_ipv4(9000)
+            .await
+            .expect("map all-NATS tracer MinIO port");
+        let object_storage_url = format!("http://127.0.0.1:{minio_port}");
+
+        let migration = Command::new(env!("CARGO_BIN_EXE_tickr-cli"))
+            .arg("migrate")
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .env_remove("TICKR_SQL_BACKEND")
+            .env_remove("TICKR_SQL_TOPOLOGY")
+            .env_remove("TICKR_CONDUCTOR_SQLITE_URL")
+            .env("TICKR_CONDUCTOR_POSTGRES_URL", &postgres_url)
+            .output()
+            .await
+            .expect("run all-NATS tracer migration");
+        assert!(
+            migration.status.success(),
+            "all-NATS tracer migration failed: {}",
+            String::from_utf8_lossy(&migration.stderr)
+        );
+
+        let directory = tempfile::tempdir().expect("create all-NATS MCP tracer directory");
+        let workloads = directory.path().join("workloads");
+        std::fs::create_dir(&workloads).expect("create all-NATS tracer workload flake");
+        std::fs::write(workloads.join("flake.nix"), tracer_workload_flake())
+            .expect("write all-NATS tracer workload flake");
+        std::fs::write(
+            workloads.join("flake.lock"),
+            include_str!("../examples/flake.lock"),
+        )
+        .expect("write locked all-NATS tracer workload inputs");
+        let workflow_source = tracer_workflow_source(&workloads);
+
+        let relay_connected = Arc::new(AtomicBool::new(false));
+        let control_state = Arc::new(TracerControlState {
+            connected: Arc::clone(&relay_connected),
+            model: Mutex::new(TracerControlModel::default()),
+        });
+        let control_listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind all-NATS tracer Control-plane fixture");
+        let control_address = control_listener
+            .local_addr()
+            .expect("all-NATS tracer Control-plane address");
+        let control_endpoint = format!("http://{control_address}");
+        let control_router = Router::new()
+            .route(
+                "/tickr.ConductorRelayService/StreamConductorRelay",
+                post(accept_tracer_relay),
+            )
+            .route(
+                "/api/workflows/instances",
+                get(tracer_control_plane_instances),
+            )
+            .route(
+                "/api/workflows/{workflow_id}/instances",
+                get(tracer_control_plane_instances),
+            )
+            .route(
+                "/api/workflows/instances/{instance_id}/tasks",
+                get(tracer_control_plane_tasks),
+            )
+            .route(
+                "/api/workflows/instances/{instance_id}",
+                get(tracer_control_plane_detail),
+            )
+            .fallback(reject_tracer_control_plane_request)
+            .with_state(control_state);
+        let control_plane = tokio::spawn(async move {
+            axum::serve(control_listener, control_router)
+                .await
+                .expect("serve all-NATS tracer Control-plane fixture");
+        });
+
+        let port_probe =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("reserve all-NATS API port");
+        let api_address = port_probe
+            .local_addr()
+            .expect("all-NATS tracer API address");
+        drop(port_probe);
+        let endpoint = format!("http://{api_address}");
+
+        let mut processes = Vec::with_capacity(3);
+        for (label, subcommand) in [
+            ("all-NATS Conductor", "conductor"),
+            ("all-NATS API component", "api"),
+            ("all-NATS Executor", "executor"),
+        ] {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_tickr-cli"));
+            command.arg(subcommand);
+            configure_all_nats_tracer_process(
+                &mut command,
+                &postgres_url,
+                &nats_url,
+                &object_storage_url,
+                &control_endpoint,
+            );
+            if subcommand == "api" {
+                command.env("TICKR_API_BIND_ADDR", api_address.to_string());
+            }
+            let child = command
+                .spawn()
+                .unwrap_or_else(|error| panic!("launch {label}: {error}"));
+            processes.push(TracerProcess { label, child });
+        }
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .expect("build all-NATS tracer readiness client");
+        timeout(TRACER_TIMEOUT, async {
+            loop {
+                for process in &mut processes {
+                    if let Some(status) = process
+                        .child
+                        .try_wait()
+                        .unwrap_or_else(|error| panic!("inspect {}: {error}", process.label))
+                    {
+                        panic!("{} exited before readiness: {status}", process.label);
+                    }
+                }
+                let api_ready = client
+                    .get(format!("{endpoint}/health"))
+                    .send()
+                    .await
+                    .ok()
+                    .is_some_and(|response| response.status() == StatusCode::OK);
+                if api_ready && relay_connected.load(Ordering::Acquire) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("all-NATS tracer formation did not become ready");
+        assert_eq!(
+            processes.len(),
+            3,
+            "MCP must remain a separately launched opt-in process"
+        );
+
+        Some(Self {
+            processes,
+            endpoint,
+            workflow_source,
+            relay_connected,
+            control_plane,
+            _directory: directory,
+            _nats: nats,
+            _postgres: postgres,
+            _minio: minio,
+        })
+    }
+}
+
+fn configure_all_nats_tracer_process(
+    command: &mut Command,
+    postgres_url: &str,
+    nats_url: &str,
+    object_storage_url: &str,
+    control_endpoint: &str,
+) {
+    command
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env_remove("TICKR_HOME")
+        .env_remove("TICKR_SQL_BACKEND")
+        .env_remove("TICKR_SQL_TOPOLOGY")
+        .env_remove("TICKR_CONDUCTOR_SQLITE_URL")
+        .env_remove("TICKR_CONSOLE_DIST")
+        .env("TICKR_CONDUCTOR_POSTGRES_URL", postgres_url)
+        .env("TICKR_NATS_URL", nats_url)
+        .env("TICKR_TENANT_SLUG", "mcp-all-nats-tracer")
+        .env(
+            "TICKR_DSL_PATHS",
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("dsl"),
+        )
+        .env("TICKR_CTRL_HTTP_URL", control_endpoint)
+        .env("TICKR_CTRL_RELAY_URL", control_endpoint)
+        .env(
+            "TICKR_CONTROL_PLANE_BEARER_TOKEN",
+            TRACER_CONTROL_PLANE_TOKEN,
+        )
+        .env("TICKR_ALLOW_INSECURE_CONTROL_PLANE_LOOPBACK", "true")
+        .env("TICKR_LOG_STORAGE_ENDPOINT", object_storage_url)
+        .env("TICKR_LOG_STORAGE_BUCKET", "tickr-logs")
+        .env("TICKR_LOG_STORAGE_ACCESS_KEY_ID", "minioadmin")
+        .env("TICKR_LOG_STORAGE_SECRET_ACCESS_KEY", "minioadmin")
+        .env("TICKR_LOG_STORAGE_REGION", "us-east-1")
+        .env("TICKR_LOG_BATCH_INTERVAL_MS", "10")
+        .env("TICKR_LOG_FLUSH_DEADLINE_MS", "5000")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+}
+
+impl TracerFormationHarness for AllNatsTracerFormation {
+    fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    fn workflow_source(&self) -> &str {
+        &self.workflow_source
+    }
+
+    fn relay_connected(&self) -> bool {
+        self.relay_connected.load(Ordering::Acquire)
+    }
+
+    fn assert_alive(&mut self) {
+        for process in &mut self.processes {
+            assert!(
+                process
+                    .child
+                    .try_wait()
+                    .unwrap_or_else(|error| panic!("inspect {}: {error}", process.label))
+                    .is_none(),
+                "{} stopped with MCP process",
+                process.label
+            );
+        }
+    }
+
+    async fn finish(&mut self) {
+        for process in &mut self.processes {
+            process
+                .child
+                .start_kill()
+                .unwrap_or_else(|error| panic!("request {} termination: {error}", process.label));
+        }
+        for process in &mut self.processes {
+            timeout(Duration::from_secs(10), process.child.wait())
+                .await
+                .unwrap_or_else(|_| panic!("{} did not terminate", process.label))
+                .unwrap_or_else(|error| panic!("wait for {}: {error}", process.label));
+        }
+        self.control_plane.abort();
+    }
+}
+
+impl Drop for AllNatsTracerFormation {
+    fn drop(&mut self) {
+        for process in &mut self.processes {
+            let _ = process.child.start_kill();
+        }
+        self.control_plane.abort();
+    }
+}
+
+fn tracer_workload_flake() -> &'static str {
+    r#"{
+  description = "MCP live tracer workloads";
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  outputs = { nixpkgs, ... }:
+    let
+      systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
+      forEachSystem = f: builtins.listToAttrs (map (system: {
+        name = system;
+        value = f system;
+      }) systems);
+    in {
+      packages = forEachSystem (system:
+        let pkgs = import nixpkgs { inherit system; };
+        in {
+          emit = pkgs.writeShellApplication {
+            name = "mcp-tracer-emit";
+            text = ''
+              printf 'mcp-tracer:first\nmcp-tracer:second\n'
+            '';
+          };
+          wait = pkgs.writeShellApplication {
+            name = "mcp-tracer-wait";
+            text = ''
+              printf 'mcp-tracer:waiting\n'
+              sleep 300
+            '';
+          };
+        });
+    };
+}"#
+}
+
+fn tracer_workflow_source(workloads: &std::path::Path) -> String {
+    let canonical_workloads =
+        std::fs::canonicalize(workloads).expect("canonicalize tracer workload path");
+    let flake = canonical_workloads
+        .to_str()
+        .expect("tracer workload path must be UTF-8");
+    format!(
+        r#"let {{ mkTask, mkTaskGroup, mkWorkflow, chain, .. }} = import "lib.ncl" in
+let emit = mkTask {{
+  name = "emit-known-log",
+  args = [],
+  nix_expression_path = "path:{flake}#emit",
+  outputs = [],
+}} in
+let wait = mkTask {{
+  name = "wait-for-cancel",
+  args = [],
+  nix_expression_path = "path:{flake}#wait",
+  outputs = [],
+}} in
+mkWorkflow {{
+  slug = "mcp-live-tracer",
+  name = "mcp-live-tracer",
+  args = [],
+  outputs = [],
+  tasks = [
+    mkTaskGroup {{
+      name = "tracer",
+      args = [],
+      outputs = [],
+      tasks = [ chain [ emit, wait ] ],
+    }},
+  ],
+}}"#
+    )
+}
+
+async fn await_direct_http_state(
+    client: &reqwest::Client,
+    endpoint: &str,
+    path: &str,
+    description: &str,
+    predicate: impl Fn(&Value) -> bool,
+) -> Value {
+    timeout(TRACER_TIMEOUT, async {
+        loop {
+            if let Ok(response) = client.get(format!("{endpoint}{path}")).send().await {
+                if response.status() == StatusCode::OK {
+                    if let Ok(value) = response.json::<Value>().await {
+                        if predicate(&value) {
+                            return value;
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out awaiting direct HTTP state: {description}"))
+}
+
+fn successful_tool_observation<'a>(
+    response: &'a Value,
+    expected_statuses: &[StatusCode],
+) -> &'a Value {
+    assert!(response.get("error").is_none(), "unexpected protocol error");
+    assert_eq!(
+        response["result"]["isError"], false,
+        "unexpected failed MCP tool response: {response}"
+    );
+    let observation = &response["result"]["structuredContent"];
+    let object = observation
+        .as_object()
+        .expect("structured operation envelope");
+    assert_eq!(observation["ok"], true);
+    let status = observation["http_status"]
+        .as_u64()
+        .expect("HTTP status in successful envelope");
+    assert!(
+        expected_statuses
+            .iter()
+            .any(|expected| u64::from(expected.as_u16()) == status),
+        "unexpected successful HTTP status {status}"
+    );
+    chrono::DateTime::parse_from_rfc3339(
+        observation["observed_at"]
+            .as_str()
+            .expect("facade observation time"),
+    )
+    .expect("RFC 3339 facade observation time");
+    assert!(object.contains_key("data"));
+    assert!(object.keys().all(|key| matches!(
+        key.as_str(),
+        "ok" | "observed_at" | "http_status" | "data" | "meta"
+    )));
+    assert!(
+        serde_json::to_vec(observation)
+            .expect("encode operation envelope")
+            .len()
+            <= 512 * 1024,
+        "operation envelope exceeded MCP result bound"
+    );
+    observation
+}
+
+fn rows(value: &Value) -> &[Value] {
+    value.as_array().expect("bounded operation row array")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tickr_lite_mcp_tracer_registers_observes_logs_and_cancels_fresh_state() {
+    run_mcp_tracer(TracerFormation::spawn().await).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn all_nats_mcp_tracer_matches_tickr_lite_protocol_and_fresh_state() {
+    let Some(formation) = AllNatsTracerFormation::spawn().await else {
+        return;
+    };
+    run_mcp_tracer(formation).await;
+}
+
+async fn run_mcp_tracer(mut formation: impl TracerFormationHarness) {
+    let tracer_nonce = uuid::Uuid::new_v4();
+    let trigger_idempotency_key = format!("trigger-{tracer_nonce}");
+    let cancel_idempotency_key = format!("cancel-{tracer_nonce}");
+    let direct = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .expect("build direct HTTP synchronization client");
+    let mut mcp = McpChild::spawn(Some(formation.endpoint()), None, None).await;
+
+    let initialized = mcp.initialize().await;
+    assert_eq!(initialized["result"]["protocolVersion"], "2025-11-25");
+    let listed_tools = mcp.list_tools(800).await;
+    let tools = rows(&listed_tools["result"]["tools"]);
+    let tool_names = tools
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("tool name"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        tool_names,
+        [
+            "register_workflow",
+            "list_workflows",
+            "trigger_workflow",
+            "list_workflow_instances",
+            "get_workflow_instance",
+            "list_task_instances",
+            "get_task_logs",
+            "cancel_workflow_instance",
+        ]
+    );
+    assert_register_tool(&tools[0]);
+    assert_list_workflows_tool(&tools[1]);
+    assert_trigger_workflow_tool(&tools[2]);
+    assert_list_workflow_instances_tool(&tools[3]);
+    assert_get_workflow_instance_tool(&tools[4]);
+    assert_list_task_instances_tool(&tools[5]);
+    assert_get_task_logs_tool(&tools[6]);
+    assert_cancel_workflow_instance_tool(&tools[7]);
+    assert!(formation.workflow_source().len() < 512 * 1024);
+
+    let registered = mcp
+        .call_tool(
+            801,
+            "register_workflow",
+            json!({
+                "nickel_source": formation.workflow_source(),
+                "namespace": "mcp-tracer"
+            }),
+        )
+        .await;
+    let registered =
+        successful_tool_observation(&registered, &[StatusCode::OK, StatusCode::ACCEPTED]);
+    let workflow_id = registered["data"]["workflow_id"]
+        .as_str()
+        .expect("registered Workflow identity")
+        .to_owned();
+
+    await_direct_http_state(
+        &direct,
+        formation.endpoint(),
+        "/api/workflows?limit=10",
+        "registered Workflow build readiness",
+        |value| {
+            rows(value).iter().any(|row| {
+                row["id"] == workflow_id && row["build_status"].as_str() == Some("Ready")
+            })
+        },
+    )
+    .await;
+
+    let workflows = mcp
+        .call_tool(802, "list_workflows", json!({"limit": 10}))
+        .await;
+    let workflows = successful_tool_observation(&workflows, &[StatusCode::OK]);
+    assert_eq!(workflows["meta"]["truncated"], false);
+    assert!(
+        rows(&workflows["data"])
+            .iter()
+            .any(|row| row["id"] == workflow_id),
+        "bounded Workflow list did not locate registered Workflow"
+    );
+
+    let triggered = mcp
+        .call_tool(
+            803,
+            "trigger_workflow",
+            json!({
+                "workflow_id": workflow_id,
+                "idempotency_key": trigger_idempotency_key,
+                "name": "MCP live tracer instance"
+            }),
+        )
+        .await;
+    let triggered =
+        successful_tool_observation(&triggered, &[StatusCode::OK, StatusCode::ACCEPTED]);
+    assert_eq!(triggered["data"]["deduplicated"], false);
+
+    let direct_instances_path = format!("/api/workflows/{workflow_id}/instances?limit=10");
+    let direct_instances = await_direct_http_state(
+        &direct,
+        formation.endpoint(),
+        &direct_instances_path,
+        "triggered Workflow instance",
+        |value| !rows(value).is_empty(),
+    )
+    .await;
+    let direct_instance_id = rows(&direct_instances)[0]["id"]
+        .as_str()
+        .expect("direct Workflow-instance identity")
+        .to_owned();
+
+    let instances = mcp
+        .call_tool(
+            804,
+            "list_workflow_instances",
+            json!({"workflow_id": workflow_id, "limit": 10}),
+        )
+        .await;
+    let instances = successful_tool_observation(&instances, &[StatusCode::OK]);
+    assert_eq!(instances["meta"]["truncated"], false);
+    assert_eq!(instances["meta"]["live_data_available"], true);
+    let instance_id = rows(&instances["data"])
+        .iter()
+        .find(|row| row["id"] == direct_instance_id)
+        .and_then(|row| row["id"].as_str())
+        .expect("MCP list located triggered Workflow instance")
+        .to_owned();
+
+    let direct_tasks_path = format!("/api/workflows/instances/{instance_id}/tasks?limit=10");
+    let direct_tasks = await_direct_http_state(
+        &direct,
+        formation.endpoint(),
+        &direct_tasks_path,
+        "completed Log Task and cancellable later Task",
+        |value| {
+            let rows = rows(value);
+            rows.iter().any(|row| {
+                row["name"] == "emit-known-log" && row["state"].as_str() == Some("Completed")
+            }) && rows.iter().any(|row| {
+                row["name"] == "wait-for-cancel" && row["state"].as_str() == Some("Running")
+            })
+        },
+    )
+    .await;
+    let log_task_id = rows(&direct_tasks)
+        .iter()
+        .find(|row| row["name"] == "emit-known-log")
+        .and_then(|row| row["id"].as_str())
+        .expect("completed Log Task-instance identity")
+        .to_owned();
+
+    let initial_detail = mcp
+        .call_tool(
+            805,
+            "get_workflow_instance",
+            json!({"workflow_instance_id": instance_id}),
+        )
+        .await;
+    let initial_detail = successful_tool_observation(&initial_detail, &[StatusCode::OK]);
+    assert_eq!(initial_detail["data"]["id"], instance_id);
+    assert_ne!(initial_detail["data"]["state"], "Cancelled");
+    let initial_state = initial_detail["data"]["state"].clone();
+    let initial_observed_at = chrono::DateTime::parse_from_rfc3339(
+        initial_detail["observed_at"]
+            .as_str()
+            .expect("initial observation time"),
+    )
+    .expect("initial RFC 3339 observation time");
+
+    let tasks = mcp
+        .call_tool(
+            806,
+            "list_task_instances",
+            json!({"workflow_instance_id": instance_id, "limit": 10}),
+        )
+        .await;
+    let tasks = successful_tool_observation(&tasks, &[StatusCode::OK]);
+    assert_eq!(tasks["meta"]["truncated"], false);
+    assert_eq!(tasks["meta"]["live_data_available"], true);
+    assert!(rows(&tasks["data"]).iter().any(|row| {
+        row["name"] == "emit-known-log" && row["state"].as_str() == Some("Completed")
+    }));
+    assert!(rows(&tasks["data"]).iter().any(|row| {
+        row["name"] == "wait-for-cancel" && row["state"].as_str() == Some("Running")
+    }));
+
+    let direct_logs_path = format!(
+        "/api/workflows/{workflow_id}/instances/{instance_id}/tasks/{log_task_id}/logs?tail_batches=2"
+    );
+    await_direct_http_state(
+        &direct,
+        formation.endpoint(),
+        &direct_logs_path,
+        "terminal bounded Log page",
+        |value| {
+            let text = rows(&value["batches"])
+                .iter()
+                .filter_map(|batch| batch["text"].as_str())
+                .collect::<String>();
+            text.contains(TRACER_LOG_SEQUENCE) && value["marker_present"] == true
+        },
+    )
+    .await;
+
+    let logs = mcp
+        .call_tool(
+            807,
+            "get_task_logs",
+            json!({
+                "workflow_id": workflow_id,
+                "workflow_instance_id": instance_id,
+                "task_instance_id": log_task_id,
+                "tail_batches": 2
+            }),
+        )
+        .await;
+    let logs = successful_tool_observation(&logs, &[StatusCode::OK]);
+    let log_text = rows(&logs["data"]["batches"])
+        .iter()
+        .filter_map(|batch| batch["text"].as_str())
+        .collect::<String>();
+    assert!(
+        log_text.contains(TRACER_LOG_SEQUENCE),
+        "bounded Log page lost known line sequence: {log_text:?}"
+    );
+    assert!(logs["data"]["last_seq"].is_number());
+    assert_eq!(logs["data"]["has_earlier"], false);
+    assert_eq!(logs["data"]["marker_present"], true);
+    assert_eq!(logs["data"]["exit_status"], 0);
+
+    let cancelled = mcp
+        .call_tool(
+            808,
+            "cancel_workflow_instance",
+            json!({
+                "workflow_instance_id": instance_id,
+                "idempotency_key": cancel_idempotency_key,
+                "note": "complete MCP live tracer"
+            }),
+        )
+        .await;
+    successful_tool_observation(&cancelled, &[StatusCode::OK, StatusCode::ACCEPTED]);
+
+    let direct_detail_path = format!("/api/workflows/instances/{instance_id}");
+    await_direct_http_state(
+        &direct,
+        formation.endpoint(),
+        &direct_detail_path,
+        "canonical Workflow-instance cancellation",
+        |value| value["state"].as_str() == Some("Cancelled"),
+    )
+    .await;
+
+    let final_detail = mcp
+        .call_tool(
+            809,
+            "get_workflow_instance",
+            json!({"workflow_instance_id": instance_id}),
+        )
+        .await;
+    let final_detail = successful_tool_observation(&final_detail, &[StatusCode::OK]);
+    assert_eq!(final_detail["data"]["id"], instance_id);
+    assert_eq!(final_detail["data"]["state"], "Cancelled");
+    assert_ne!(final_detail["data"]["state"], initial_state);
+    let final_observed_at = chrono::DateTime::parse_from_rfc3339(
+        final_detail["observed_at"]
+            .as_str()
+            .expect("final observation time"),
+    )
+    .expect("final RFC 3339 observation time");
+    assert!(final_observed_at >= initial_observed_at);
+
+    mcp.finish().await;
+    assert!(formation.relay_connected());
+    formation.assert_alive();
+    formation.finish().await;
+}

@@ -451,6 +451,24 @@ fn token_digest_hex(token: &str) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tenant_registration_process_maps_and_admits_without_retry() {
+    let listener = match TcpListener::bind("127.0.0.1:7000").await {
+        Ok(listener) => listener,
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+            let existing = reqwest::Client::new()
+                .get("http://127.0.0.1:7000/v1/tenants")
+                .timeout(std::time::Duration::from_secs(1))
+                .send()
+                .await;
+            if matches!(existing, Ok(response) if response.status() == StatusCode::OK) {
+                eprintln!(
+                    "skipping fixed-port process scenario: live Private Tenant administration API owns 127.0.0.1:7000"
+                );
+                return;
+            }
+            panic!("port 7000 is occupied by a non-Tickr service: {error}");
+        }
+        Err(error) => panic!("bind local Private Tenant administration API: {error}"),
+    };
     let postgres = Postgres::default()
         .start()
         .await
@@ -521,9 +539,6 @@ async fn tenant_registration_process_maps_and_admits_without_retry() {
         )
         .route("/protected/{tenant_id}", get(protected_tenant_channel))
         .with_state(state);
-    let listener = TcpListener::bind("127.0.0.1:7000")
-        .await
-        .expect("bind local Private Tenant administration API");
     let shutdown = CancellationToken::new();
     let server_shutdown = shutdown.clone();
     let server = tokio::spawn(async move {

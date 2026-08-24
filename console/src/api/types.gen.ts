@@ -1699,7 +1699,9 @@ export interface operations {
     };
     list_workflows_handler: {
         parameters: {
-            query?: never;
+            query?: {
+                limit?: number | null;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -1709,11 +1711,20 @@ export interface operations {
             /** @description Public API contract. */
             200: {
                 headers: {
+                    /** @description Public API contract. */
+                    "X-Tickr-Result-Truncated"?: boolean;
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["Workflow"][];
                 };
+            };
+            /** @description Public API contract. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Public API contract. */
             500: {
@@ -2085,7 +2096,9 @@ export interface operations {
     };
     list_task_instances_handler: {
         parameters: {
-            query?: never;
+            query?: {
+                limit?: number | null;
+            };
             header?: never;
             path: {
                 id: string;
@@ -2097,6 +2110,10 @@ export interface operations {
             /** @description Public API contract. */
             200: {
                 headers: {
+                    /** @description Public API contract. */
+                    "X-Live-Data-Available"?: boolean;
+                    /** @description Public API contract. */
+                    "X-Tickr-Result-Truncated"?: boolean;
                     [name: string]: unknown;
                 };
                 content: {
@@ -2332,6 +2349,7 @@ export interface operations {
             query?: {
                 date?: string | null;
                 tz?: string | null;
+                limit?: number | null;
             };
             header?: never;
             path: {
@@ -2344,6 +2362,10 @@ export interface operations {
             /** @description Public API contract. */
             200: {
                 headers: {
+                    /** @description Public API contract. */
+                    "X-Live-Data-Available"?: boolean;
+                    /** @description Public API contract. */
+                    "X-Tickr-Result-Truncated"?: boolean;
                     [name: string]: unknown;
                 };
                 content: {
