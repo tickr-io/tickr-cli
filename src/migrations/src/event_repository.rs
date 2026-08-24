@@ -37,6 +37,17 @@ pub struct EventProjectionInput {
     pub archived_at: DateTime<Utc>,
 }
 
+fn activity_effect_link(event: &EventProjectionInput) -> Option<(Uuid, Uuid)> {
+    if event.event_type != "WorkflowInstanceCreated" {
+        return None;
+    }
+    let payload = event.payload.get("WorkflowInstanceCreated")?;
+    let signal_id = Uuid::parse_str(payload.get("originating_signal_id")?.as_str()?).ok()?;
+    let workflow_instance_id =
+        Uuid::parse_str(payload.get("workflow_instance_id")?.as_str()?).ok()?;
+    Some((signal_id, workflow_instance_id))
+}
+
 /// One public Event projection row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EventProjectionRow {
@@ -154,6 +165,40 @@ impl ReadOnlyRepositoryBundle {
         match &self.pool {
             BackendPool::Postgres(pool) => events_postgres(pool, filter, after, limit).await,
             BackendPool::Sqlite(pool) => events_sqlite(pool, filter, after, limit).await,
+        }
+    }
+    /// Select one authoritative Tenant Event projection row by full UUID.
+    pub async fn event(
+        &self,
+        event_id: Uuid,
+    ) -> Result<Option<EventProjectionRow>, RepositoryError> {
+        match &self.pool {
+            BackendPool::Postgres(pool) => {
+                let row = sqlx::query(
+                    "SELECT seq, id, ts, event_type, payload FROM events WHERE id = $1",
+                )
+                .bind(event_id)
+                .fetch_optional(pool)
+                .await
+                .map_err(repository_sqlx_error)?;
+                Ok(row.map(|row| EventProjectionRow {
+                    seq: row.get("seq"),
+                    id: row.get("id"),
+                    ts: row.get("ts"),
+                    event_type: row.get("event_type"),
+                    payload: row.get("payload"),
+                }))
+            }
+            BackendPool::Sqlite(pool) => {
+                let row: Option<(i64, String, i64, String, String)> = sqlx::query_as(
+                    "SELECT seq, id, ts, event_type, payload FROM events WHERE id = ?1",
+                )
+                .bind(encode_uuid(event_id))
+                .fetch_optional(pool)
+                .await
+                .map_err(repository_sqlx_error)?;
+                row.map(decode_sqlite_event).transpose()
+            }
         }
     }
 
@@ -282,6 +327,38 @@ async fn insert_page_postgres(
         .await
         .map_err(repository_sqlx_error)?;
         if result.rows_affected() == 1 {
+            if let Some((signal_id, workflow_instance_id)) = activity_effect_link(event) {
+                sqlx::query(
+                    "UPDATE activity_signal_effects SET server_event_id = $1 \
+                     WHERE signal_id = $2 AND workflow_instance_id = $3 \
+                       AND server_event_id IS NULL",
+                )
+                .bind(event.id)
+                .bind(signal_id)
+                .bind(workflow_instance_id)
+                .execute(&mut *transaction)
+                .await
+                .map_err(repository_sqlx_error)?;
+                sqlx::query(
+                    "UPDATE activity_signals s SET \
+                     applied_effect_count = applied.count, \
+                     state = CASE \
+                       WHEN s.expected_effect_count > 0 AND s.expected_effect_count = applied.count \
+                       THEN 'Settled' ELSE s.state END, \
+                     result = CASE \
+                       WHEN s.expected_effect_count > 0 AND s.expected_effect_count = applied.count \
+                       THEN 'Applied' ELSE s.result END \
+                     FROM (SELECT COUNT(*) AS count FROM activity_signal_effects e \
+                           WHERE e.signal_id = $1 AND e.server_event_id IS NOT NULL) applied \
+                     WHERE s.signal_id = $1",
+                )
+                .bind(signal_id)
+                .execute(&mut *transaction)
+                .await
+                .map_err(repository_sqlx_error)?;
+            }
+        }
+        if result.rows_affected() == 1 {
             inserted += 1;
             next_seq += 1;
         }
@@ -352,6 +429,42 @@ async fn insert_page_sqlite_transaction(
         .execute(&mut *connection)
         .await
         .map_err(repository_sqlx_error)?;
+        if result.rows_affected() == 1 {
+            if let Some((signal_id, workflow_instance_id)) = activity_effect_link(event) {
+                sqlx::query(
+                    "UPDATE activity_signal_effects SET server_event_id = ?1 \
+                     WHERE signal_id = ?2 AND workflow_instance_id = ?3 \
+                       AND server_event_id IS NULL",
+                )
+                .bind(encode_uuid(event.id))
+                .bind(encode_uuid(signal_id))
+                .bind(encode_uuid(workflow_instance_id))
+                .execute(&mut *connection)
+                .await
+                .map_err(repository_sqlx_error)?;
+                let encoded_signal_id = encode_uuid(signal_id);
+                sqlx::query(
+                    "UPDATE activity_signals SET \
+                     applied_effect_count = (SELECT COUNT(*) FROM activity_signal_effects e \
+                       WHERE e.signal_id = ?1 AND e.server_event_id IS NOT NULL), \
+                     state = CASE \
+                       WHEN expected_effect_count > 0 AND expected_effect_count = (\
+                         SELECT COUNT(*) FROM activity_signal_effects e \
+                         WHERE e.signal_id = ?1 AND e.server_event_id IS NOT NULL) \
+                       THEN 'Settled' ELSE state END, \
+                     result = CASE \
+                       WHEN expected_effect_count > 0 AND expected_effect_count = (\
+                         SELECT COUNT(*) FROM activity_signal_effects e \
+                         WHERE e.signal_id = ?1 AND e.server_event_id IS NOT NULL) \
+                       THEN 'Applied' ELSE result END \
+                     WHERE signal_id = ?1",
+                )
+                .bind(encoded_signal_id)
+                .execute(&mut *connection)
+                .await
+                .map_err(repository_sqlx_error)?;
+            }
+        }
         if result.rows_affected() == 1 {
             inserted += 1;
             next_seq += 1;
@@ -1269,6 +1382,83 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![10, 9, 8]
         );
+        // Applying Server Event evidence may arrive on either side of the
+        // local effect write. Both orders converge on the same durable link.
+        for (index, effect_first) in [true, false].into_iter().enumerate() {
+            let signal_id = Uuid::from_u128(40_000 + index as u128);
+            let activity_event_id = Uuid::from_u128(50_000 + index as u128);
+            let effect_workflow_id = Uuid::from_u128(60_000 + index as u128);
+            let effect_instance_id = Uuid::from_u128(70_000 + index as u128);
+            let server_event_id = Uuid::from_u128(80_000 + index as u128);
+            reopened_writer
+                .record_http_activity_accepted(
+                    &crate::activity_repository::HttpActivityAcceptedInput {
+                        event_id: activity_event_id,
+                        signal_id,
+                        received_at: instant("2026-07-21T10:01:00Z"),
+                        workflow_id: effect_workflow_id,
+                        workflow_version: Some(1),
+                        trigger_name: Some("lineage law".to_owned()),
+                        idempotency_key: None,
+                        captures: serde_json::json!([]),
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(reopened_writer
+                .mark_activity_signal_dispatching(signal_id)
+                .await
+                .unwrap());
+            if effect_first {
+                reopened_writer
+                    .record_activity_workflow_effect(signal_id, effect_instance_id, None)
+                    .await
+                    .unwrap();
+                let pending = reopened_reader
+                    .activity_signal(signal_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(pending.state, "Dispatching");
+                assert_eq!(pending.result, None);
+                assert_eq!(pending.expected_effect_count, Some(1));
+                assert_eq!(pending.applied_effect_count, 0);
+            }
+            reopened_writer
+                .insert_event_page(&[event(
+                    server_event_id.as_u128(),
+                    "2026-07-21T10:01:01Z",
+                    "2026-07-21T10:01:01Z",
+                    "WorkflowInstanceCreated",
+                    serde_json::json!({
+                        "WorkflowInstanceCreated": {
+                            "workflow_instance_id": effect_instance_id,
+                            "originating_signal_id": signal_id
+                        }
+                    }),
+                )])
+                .await
+                .unwrap();
+            if !effect_first {
+                reopened_writer
+                    .record_activity_workflow_effect(signal_id, effect_instance_id, None)
+                    .await
+                    .unwrap();
+            }
+            let effects = reopened_reader.activity_effects(signal_id).await.unwrap();
+            assert_eq!(effects.len(), 1);
+            assert_eq!(effects[0].server_event_id, Some(server_event_id));
+            let settled = reopened_reader
+                .activity_signal(signal_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(settled.state, "Settled");
+            assert_eq!(settled.result.as_deref(), Some("Applied"));
+            assert_eq!(settled.expected_effect_count, Some(1));
+            assert_eq!(settled.applied_effect_count, 1);
+        }
+
         reopened_reader.close().await;
         reopened_writer.close().await;
     }

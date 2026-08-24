@@ -24,6 +24,86 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/activity/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Activity Events
+         * @description Public API contract.
+         */
+        get: operations["list_activity_events_handler"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/activity/events/{event_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Activity Event
+         * @description Public API contract.
+         */
+        get: operations["get_activity_event_handler"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/activity/signals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Activity Signals
+         * @description Public API contract.
+         */
+        get: operations["list_activity_signals_handler"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/activity/signals/{signal_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Activity Signal
+         * @description Public API contract.
+         */
+        get: operations["get_activity_signal_handler"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/compaction/quarantine": {
         parameters: {
             query?: never;
@@ -110,6 +190,26 @@ export interface paths {
          * @description Public API contract.
          */
         get: operations["list_events_handler"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/events/{server_event_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Server Event
+         * @description Public API contract.
+         */
+        get: operations["get_event_handler"];
         put?: never;
         post?: never;
         delete?: never;
@@ -639,6 +739,100 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        ActivityEffectResponse: {
+            observed_at: string;
+            server_event_code?: string | null;
+            /** Format: uuid */
+            server_event_id?: string | null;
+            /** Format: uuid */
+            workflow_id?: string | null;
+            workflow_instance_code: string;
+            /** Format: uuid */
+            workflow_instance_id: string;
+        };
+        ActivityEventDetailResponse: {
+            event: components["schemas"]["ActivityEventResponse"];
+            payload?: unknown;
+            signals: components["schemas"]["ActivitySignalRefResponse"][];
+        };
+        ActivityEventResponse: {
+            event_code: string;
+            /** Format: uuid */
+            event_id: string;
+            idempotency_key?: string | null;
+            payload_availability: components["schemas"]["ActivityPayloadAvailability"];
+            received_at: string;
+            rejection_reason?: null | components["schemas"]["ActivityRejectionReason"];
+            result?: null | components["schemas"]["ActivityEventResult"];
+            state: components["schemas"]["ActivityEventState"];
+            transport: components["schemas"]["ActivityTransport"];
+            trigger_name?: string | null;
+            /** Format: uuid */
+            workflow_id?: string | null;
+        };
+        /** @enum {string} */
+        ActivityEventResult: "Translated" | "Unmatched" | "PartiallyTranslated" | "Rejected";
+        /** @enum {string} */
+        ActivityEventState: "Received" | "Translating" | "Settled";
+        ActivityEventsPageResponse: {
+            history_started_at: string;
+            items: components["schemas"]["ActivityEventResponse"][];
+            /** Format: int64 */
+            matching_count: number;
+            next_cursor?: string | null;
+        };
+        /** @enum {string} */
+        ActivityPayloadAvailability: "Available" | "Unavailable";
+        /** @enum {string} */
+        ActivityRejectionReason: "WorkflowNotFound" | "InputValidation" | "CaptureExtraction";
+        ActivitySignalDetailResponse: {
+            effects: components["schemas"]["ActivityEffectResponse"][];
+            signal: components["schemas"]["ActivitySignalResponse"];
+        };
+        ActivitySignalRefResponse: {
+            result?: null | components["schemas"]["ActivitySignalResult"];
+            signal_code: string;
+            /** Format: uuid */
+            signal_id: string;
+            state: components["schemas"]["ActivitySignalState"];
+        };
+        ActivitySignalResponse: {
+            /** Format: int64 */
+            applied_effect_count: number;
+            event_code?: string | null;
+            /** Format: uuid */
+            event_id?: string | null;
+            /** Format: int64 */
+            expected_effect_count?: number | null;
+            minted_at: string;
+            result?: null | components["schemas"]["ActivitySignalResult"];
+            signal_code: string;
+            /** Format: uuid */
+            signal_id: string;
+            source_kind: components["schemas"]["ActivitySignalSourceKind"];
+            state: components["schemas"]["ActivitySignalState"];
+            variant: components["schemas"]["ActivitySignalVariant"];
+        };
+        /** @enum {string} */
+        ActivitySignalResult: "Applied" | "NoEffect" | "PartiallyApplied" | "Failed";
+        /** @enum {string} */
+        ActivitySignalSourceKind: "ExternalEvent";
+        /** @enum {string} */
+        ActivitySignalState: "Minted" | "Dispatching" | "Settled";
+        /** @enum {string} */
+        ActivitySignalVariant: "Trigger";
+        ActivitySignalsPageResponse: {
+            history_started_at: string;
+            items: components["schemas"]["ActivitySignalResponse"][];
+            /** Format: int64 */
+            matching_count: number;
+            next_cursor?: string | null;
+        };
+        /**
+         * @description Public API contract.
+         * @enum {string}
+         */
+        ActivityTransport: "Http";
         AppliedPatchView: {
             applied_at: string;
             minted_map: {
@@ -1570,6 +1764,9 @@ export interface components {
         /** @description Public API contract. */
         TriggerResult: {
             deduplicated: boolean;
+            event_code?: string | null;
+            /** Format: uuid */
+            event_id?: string | null;
             /** Format: date-time */
             scheduled_at?: string | null;
             /** Format: uuid */
@@ -1694,6 +1891,164 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HelloResponse"];
                 };
+            };
+        };
+    };
+    list_activity_events_handler: {
+        parameters: {
+            query?: {
+                cursor?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Public API contract. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActivityEventsPageResponse"];
+                };
+            };
+            /** @description Public API contract. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Public API contract. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_activity_event_handler: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                event_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Public API contract. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActivityEventDetailResponse"];
+                };
+            };
+            /** @description Public API contract. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Public API contract. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Public API contract. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    list_activity_signals_handler: {
+        parameters: {
+            query?: {
+                cursor?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Public API contract. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActivitySignalsPageResponse"];
+                };
+            };
+            /** @description Public API contract. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Public API contract. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_activity_signal_handler: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                signal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Public API contract. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActivitySignalDetailResponse"];
+                };
+            };
+            /** @description Public API contract. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Public API contract. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Public API contract. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -1859,6 +2214,49 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["Event"][];
                 };
+            };
+            /** @description Public API contract. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_event_handler: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                server_event_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Public API contract. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Event"];
+                };
+            };
+            /** @description Public API contract. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Public API contract. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Public API contract. */
             500: {
@@ -2977,7 +3375,7 @@ export interface operations {
         };
         responses: {
             /** @description Public API contract. */
-            202: {
+            200: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3000,13 +3398,6 @@ export interface operations {
                 content?: never;
             };
             /** @description Public API contract. */
-            408: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Public API contract. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3014,7 +3405,35 @@ export interface operations {
                 content?: never;
             };
             /** @description Public API contract. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Public API contract. */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Public API contract. */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Public API contract. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Public API contract. */
+            504: {
                 headers: {
                     [name: string]: unknown;
                 };

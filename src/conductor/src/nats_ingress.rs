@@ -1021,6 +1021,7 @@ async fn process_reserved_envelope(
                 },
                 hash_payload,
                 name: None,
+                activity: None,
             };
             let effects = working_set
                 .process_trigger(repositories, request, reservation.signal_id())

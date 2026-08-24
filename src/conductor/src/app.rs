@@ -414,6 +414,7 @@ async fn run_conductor_composed(
             ingress_coordinator,
             Arc::new(nats_ingress::ScopeStoreIngressWorkingSet::new(
                 selected_ingress_scope_store
+                    .clone()
                     .context("selected EventIngress requires the selected ScopeStore")?,
             )),
         ),
@@ -455,6 +456,7 @@ async fn run_conductor_composed(
     let api_commands_state = crate::api_commands_consumer::ApiCommandsState {
         definition_repository: Arc::clone(&definition_repository),
         nats: nats.clone(),
+        trigger_scope_store: selected_ingress_scope_store,
         signal_applied_notifications,
         relay_sender: Arc::new(crate::wakeup_translator::DefaultRelaySender),
         patch_relay_sender: Arc::new(crate::patch_pipeline::DefaultPatchRelaySender),

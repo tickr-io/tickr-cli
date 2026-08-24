@@ -35,6 +35,12 @@ export type IdentityRef = components['schemas']['IdentityRef'];
 export type ReplayResult = components['schemas']['ReplayResult'];
 export type ReplayRow = components['schemas']['ReplayRow'];
 export type TenantInfo = components['schemas']['TenantInfo'];
+export type ActivityEvent = components['schemas']['ActivityEventResponse'];
+export type ActivitySignal = components['schemas']['ActivitySignalResponse'];
+export type ActivityEventsPage = components['schemas']['ActivityEventsPageResponse'];
+export type ActivitySignalsPage = components['schemas']['ActivitySignalsPageResponse'];
+export type ActivityEventDetail = components['schemas']['ActivityEventDetailResponse'];
+export type ActivitySignalDetail = components['schemas']['ActivitySignalDetailResponse'];
 
 export class ApiError extends Error {
   status: number;

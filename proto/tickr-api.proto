@@ -159,11 +159,13 @@ message TriggerPayload {
   message Fresh {
     string signal_id = 1;
     optional string scheduled_at = 2;
+    optional string event_id = 3;
   }
 
   message Deduplicated {
     string original_signal_id = 1;
     optional string scheduled_at = 2;
+    optional string event_id = 3;
   }
 
   message Conflict {

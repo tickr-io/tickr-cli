@@ -980,6 +980,7 @@ async fn spawn_command_consumer(nats: &async_nats::Client) -> CancellationToken 
     let state = tickr_conductor::api_commands_consumer::ApiCommandsState {
         definition_repository,
         nats: nats.clone(),
+        trigger_scope_store: None,
         signal_applied_notifications:
             tickr_conductor::signal_applied_notifier::all_nats_signal_applied_notifications(
                 nats.clone(),

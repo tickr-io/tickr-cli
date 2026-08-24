@@ -102,6 +102,7 @@ impl CommandBusConsumer for NatsCommandBusConsumer {
 pub struct ApiCommandsState {
     pub definition_repository: Arc<tickr_migrations::backend::WriterRepositoryBundle>,
     pub nats: NatsClient,
+    pub trigger_scope_store: Option<Arc<dyn tickr_migrations::scope_repository::ScopeStore>>,
     pub signal_applied_notifications:
         crate::signal_applied_notifier::SharedSignalAppliedReconciliationStream,
     pub relay_sender: Arc<dyn WakeupRelaySender>,
@@ -129,6 +130,7 @@ pub struct LiteApiCommandsState {
 pub trait ApiCommandDispatchState {
     fn repositories(&self) -> &Arc<tickr_migrations::backend::WriterRepositoryBundle>;
     fn nats(&self) -> Option<&NatsClient>;
+    fn trigger_scope_store(&self) -> Option<&dyn tickr_migrations::scope_repository::ScopeStore>;
     fn relay_sender(&self) -> &Arc<dyn WakeupRelaySender>;
     fn patch_relay_sender(&self) -> &Arc<dyn crate::patch_pipeline::PatchRelaySender>;
     fn replay_relay_sender(&self) -> Option<&Arc<dyn crate::replay_pipeline::ReplayRelaySender>>;
@@ -145,6 +147,9 @@ impl ApiCommandDispatchState for ApiCommandsState {
 
     fn nats(&self) -> Option<&NatsClient> {
         Some(&self.nats)
+    }
+    fn trigger_scope_store(&self) -> Option<&dyn tickr_migrations::scope_repository::ScopeStore> {
+        self.trigger_scope_store.as_deref()
     }
 
     fn relay_sender(&self) -> &Arc<dyn WakeupRelaySender> {
@@ -176,6 +181,9 @@ impl ApiCommandDispatchState for LiteApiCommandsState {
     }
 
     fn nats(&self) -> Option<&NatsClient> {
+        None
+    }
+    fn trigger_scope_store(&self) -> Option<&dyn tickr_migrations::scope_repository::ScopeStore> {
         None
     }
 
@@ -959,6 +967,10 @@ async fn dispatch_trigger(
     // trigger handler, not the wider NATS-ingress tuple).
     let hash_payload = inputs.clone().unwrap_or(Value::Object(Default::default()));
     let scheduled_at_str = scheduled_at.map(|dt| dt.to_rfc3339());
+    let activity = crate::trigger_pipeline::HttpTriggerActivity {
+        event_id: Uuid::new_v4(),
+        received_at: Utc::now(),
+    };
 
     let pipeline_req = PReq {
         workflow_id,
@@ -968,9 +980,17 @@ async fn dispatch_trigger(
         source: SignalSource::Manual,
         hash_payload,
         name: req.name,
+        activity: Some(activity),
     };
 
-    let result = if let Some(nats) = state.nats() {
+    let result = if let Some(scope_store) = state.trigger_scope_store() {
+        crate::trigger_pipeline::process_trigger_with_scope_store(
+            state.repositories().as_ref(),
+            scope_store,
+            pipeline_req,
+        )
+        .await
+    } else if let Some(nats) = state.nats() {
         process_trigger(state.repositories().as_ref(), nats, pipeline_req).await
     } else {
         crate::trigger_pipeline::process_trigger_local(state.repositories().as_ref(), pipeline_req)
@@ -1018,10 +1038,36 @@ async fn dispatch_trigger(
 
     match outcome {
         TriggerOutcome::Fresh {
-            signal_id, signal, ..
+            signal_id,
+            signal,
+            event_id,
+            ..
         } => {
+            if event_id.is_some() {
+                match state
+                    .repositories()
+                    .mark_activity_signal_dispatching(signal_id)
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return error_response(
+                            500,
+                            api::CommandErrorCode::Internal,
+                            "Activity Signal relation unavailable".to_string(),
+                        )
+                    }
+                    Err(error) => {
+                        return error_response(
+                            500,
+                            api::CommandErrorCode::Internal,
+                            error.to_string(),
+                        )
+                    }
+                }
+            }
             // The HTTP trigger path blocks on the relay send and surfaces a
-            // failure as 503; mirror that here.
+            // failure as 503; the committed Signal remains Dispatching.
             if let Err(e) = state.relay_sender().send(&signal).await {
                 return error_response(
                     503,
@@ -1034,14 +1080,19 @@ async fn dispatch_trigger(
                 api::trigger_payload::Outcome::Fresh(api::trigger_payload::Fresh {
                     signal_id: signal_id.to_string(),
                     scheduled_at: scheduled_at_str,
+                    event_id: event_id.map(|id| id.to_string()),
                 }),
             )
         }
-        TriggerOutcome::Deduplicated { original_signal_id } => trigger_response(
+        TriggerOutcome::Deduplicated {
+            original_signal_id,
+            event_id,
+        } => trigger_response(
             200,
             api::trigger_payload::Outcome::Deduplicated(api::trigger_payload::Deduplicated {
                 original_signal_id: original_signal_id.to_string(),
                 scheduled_at: scheduled_at_str,
+                event_id: event_id.map(|id| id.to_string()),
             }),
         ),
         TriggerOutcome::Conflict {

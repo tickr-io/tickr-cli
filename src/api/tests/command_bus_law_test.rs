@@ -340,10 +340,13 @@ async fn exercise_backend(kind: BackendKind) {
     assert!(cleaned, "expired correlation was not cleaned on {kind:?}");
 
     let oversized = api::ApiCommandRequest {
-        body: Some(api::api_command_request::Body::Register(
-            api::RegisterRequest {
-                nickel_source: "x".repeat(DEFAULT_MAX_PAYLOAD_BYTES + 1),
-                namespace: String::new(),
+        body: Some(api::api_command_request::Body::Trigger(
+            api::TriggerRequest {
+                workflow_id: Uuid::new_v4().to_string(),
+                scheduled_at: None,
+                inputs: Some(vec![b'x'; DEFAULT_MAX_PAYLOAD_BYTES + 1]),
+                idempotency_key: None,
+                name: None,
             },
         )),
     };

@@ -35,6 +35,8 @@ describe('route smoke tests', () => {
     { path: '/workflows/wf1/instances/i1', heading: '—' },
     { path: '/workflows/wf1/instances/i1/tasks/t1', heading: 'Task' },
     { path: '/events', heading: 'Event log' },
+    { path: '/activity/events', heading: 'Activity' },
+    { path: '/activity/signals', heading: 'Activity' },
     { path: '/health', heading: 'Health' },
     { path: '/settings', heading: 'Settings' },
   ];
