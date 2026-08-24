@@ -19,11 +19,16 @@ use tickr_conductor::signal_applied_notifier::{
     all_nats_signal_applied_notifications, signal_applied_notifications,
     SharedSignalAppliedReconciliationStream, SignalAppliedNotificationRoles,
 };
+use tickr_migrations::activity_repository::{
+    ActivityEffectKind, ActivityEffectTargetKind, PlannedActivityEffectInput,
+    StandaloneActivitySignalInput,
+};
 use tickr_migrations::backend::{
     ReadOnlyRepositoryBundle, RepositoryFactory, WriterRepositoryBundle,
 };
 use tickr_proto::codec::signal::decode_signal;
 use tickr_proto::config::DataPlaneSql;
+use tickr_proto::signal as sp;
 use tickr_proto::ConductorRelayMessage;
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -159,7 +164,7 @@ async fn exercise_backend(kind: BackendKind) {
 
     let materialization_repository = backend.writer();
     let backend_activity_reader = backend.reader();
-    let materialize = tokio::spawn(async move {
+    let persist_evidence = tokio::spawn(async move {
         let message = tokio::time::timeout(Duration::from_secs(2), relay_rx.recv())
             .await
             .expect("cancel reaches relay")
@@ -184,20 +189,28 @@ async fn exercise_backend(kind: BackendKind) {
         assert_eq!(planned[0].target_kind.as_deref(), Some("ByTag"));
         assert_eq!(planned[0].authoritative_evidence_count, None);
 
-        assert!(tickr_conductor::signal_cancels::materialize(
-            materialization_repository.as_ref(),
-            signal_id,
-            7,
-        )
-        .await
-        .expect("persist materialization"));
-        assert!(!tickr_conductor::signal_cancels::materialize(
-            materialization_repository.as_ref(),
-            signal_id,
-            99,
-        )
-        .await
-        .expect("duplicate materialization converges"));
+        let applied = sp::SignalApplied {
+            signal_id: signal_id.to_string(),
+            matched_count: 7,
+        };
+        assert_eq!(
+            tickr_conductor::relay::persist_signal_applied_evidence(
+                materialization_repository.as_ref(),
+                &applied,
+            )
+            .await
+            .expect("persist authoritative SignalApplied evidence"),
+            signal_id
+        );
+        assert_eq!(
+            tickr_conductor::relay::persist_signal_applied_evidence(
+                materialization_repository.as_ref(),
+                &applied,
+            )
+            .await
+            .expect("duplicate SignalApplied evidence converges"),
+            signal_id
+        );
         signal_id
     });
 
@@ -212,7 +225,9 @@ async fn exercise_backend(kind: BackendKind) {
         })
         .await
         .unwrap_or_else(|error| panic!("{kind:?} cancel failed: {error}"));
-    let signal_id = materialize.await.expect("materialization worker");
+    let signal_id = persist_evidence
+        .await
+        .expect("SignalApplied evidence worker");
 
     match outcome {
         CancelOutcome::ByTag {
@@ -251,10 +266,128 @@ async fn exercise_backend(kind: BackendKind) {
         .expect("read evidenced Cancel effect");
     assert_eq!(effects.len(), 1);
     assert_eq!(effects[0].authoritative_evidence_count, Some(7));
+    assert_authoritative_settlement_without_legacy_row(&backend, 0).await;
+    assert_authoritative_settlement_without_legacy_row(&backend, 11).await;
+}
+
+async fn assert_authoritative_settlement_without_legacy_row(
+    backend: &LawBackend,
+    matched_count: u32,
+) {
+    let signal_id = Uuid::new_v4();
+    let writer = backend.writer();
+    let reader = backend.reader();
+    let effects = [PlannedActivityEffectInput {
+        signal_id,
+        kind: ActivityEffectKind::Cancel,
+        target_kind: Some(ActivityEffectTargetKind::ByTag),
+        target_id: None,
+        workflow_id: None,
+        workflow_instance_id: None,
+        edge_id: None,
+    }];
+    writer
+        .record_standalone_activity_signal(
+            &StandaloneActivitySignalInput {
+                signal_id,
+                minted_at: chrono::Utc::now(),
+                variant: "Cancel",
+                source_kind: "OperatorCommand",
+            },
+            &effects,
+        )
+        .await
+        .expect("record standalone ByTag Cancel Activity");
+    assert!(writer
+        .mark_activity_signal_dispatching(signal_id)
+        .await
+        .expect("mark ByTag Cancel Activity Dispatching"));
+
+    assert_eq!(
+        tickr_conductor::signal_cancels::materialized_count(writer.as_ref(), signal_id)
+            .await
+            .expect("confirm legacy Signal Cancel is absent"),
+        None
+    );
+    let planned_signal = reader
+        .activity_signal(signal_id)
+        .await
+        .expect("read planned ByTag Cancel Activity")
+        .expect("planned ByTag Cancel Activity exists");
+    assert_eq!(planned_signal.state, "Dispatching");
+    assert_eq!(planned_signal.result, None);
+    assert_eq!(planned_signal.expected_effect_count, Some(1));
+    let planned_effects = reader
+        .activity_effects(signal_id)
+        .await
+        .expect("read planned ByTag Cancel effect");
+    assert_eq!(planned_effects.len(), 1);
+    assert_eq!(planned_effects[0].signal_id, signal_id);
+    assert_eq!(planned_effects[0].kind, "Cancel");
+    assert_eq!(planned_effects[0].target_kind.as_deref(), Some("ByTag"));
+    assert_eq!(planned_effects[0].authoritative_evidence_count, None);
+    let planned_signal_seq = planned_signal.seq;
+    let planned_effect_observed_at = planned_effects[0].observed_at;
+
+    let applied = sp::SignalApplied {
+        signal_id: signal_id.to_string(),
+        matched_count,
+    };
+    let persisted_signal_id =
+        tickr_conductor::relay::persist_signal_applied_evidence(writer.as_ref(), &applied)
+            .await
+            .expect("persist authoritative Activity evidence without legacy row");
+    let duplicate_signal_id =
+        tickr_conductor::relay::persist_signal_applied_evidence(writer.as_ref(), &applied)
+            .await
+            .expect("duplicate authoritative Activity evidence converges");
+    assert_eq!(persisted_signal_id, signal_id);
+    assert_eq!(duplicate_signal_id, signal_id);
+    assert_eq!(
+        tickr_conductor::signal_cancels::materialized_count(writer.as_ref(), signal_id)
+            .await
+            .expect("legacy Signal Cancel remains absent"),
+        None
+    );
+
+    let settled_signal = reader
+        .activity_signal(signal_id)
+        .await
+        .expect("read settled ByTag Cancel Activity")
+        .expect("settled ByTag Cancel Activity remains durable");
+    assert_eq!(settled_signal.seq, planned_signal_seq);
+    assert_eq!(settled_signal.signal_id, signal_id);
+    assert_eq!(settled_signal.state, "Settled");
+    assert_eq!(
+        settled_signal.result.as_deref(),
+        Some(if matched_count == 0 {
+            "NoEffect"
+        } else {
+            "Applied"
+        })
+    );
+    assert_eq!(settled_signal.expected_effect_count, Some(1));
+    assert_eq!(
+        settled_signal.applied_effect_count,
+        if matched_count == 0 { 0 } else { 1 }
+    );
+    let settled_effects = reader
+        .activity_effects(signal_id)
+        .await
+        .expect("read settled ByTag Cancel effect");
+    assert_eq!(settled_effects.len(), 1);
+    assert_eq!(settled_effects[0].signal_id, signal_id);
+    assert_eq!(settled_effects[0].kind, "Cancel");
+    assert_eq!(settled_effects[0].target_kind.as_deref(), Some("ByTag"));
+    assert_eq!(
+        settled_effects[0].authoritative_evidence_count,
+        Some(i64::from(matched_count))
+    );
+    assert_eq!(settled_effects[0].observed_at, planned_effect_observed_at);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn suppressed_notifications_reconcile_from_durable_signal_state_for_every_backend() {
+async fn signal_applied_evidence_and_suppressed_notifications_obey_every_backend() {
     for kind in [BackendKind::AllNats, BackendKind::Lite] {
         exercise_backend(kind).await;
     }

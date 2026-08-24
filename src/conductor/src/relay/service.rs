@@ -352,6 +352,30 @@ pub async fn send_signal(signal: &sp::Signal) -> Result<()> {
     }
 }
 
+/// Persist authoritative evidence that a relayed Signal was applied.
+///
+/// The legacy `signal_cancels` projection is updated first when its staged row
+/// exists. Activity settlement does not depend on that update affecting a row,
+/// so externally-originated ByTag Cancel roots cannot remain Dispatching when
+/// the legacy projection is absent.
+pub async fn persist_signal_applied_evidence(
+    repository: &tickr_migrations::backend::WriterRepositoryBundle,
+    applied: &sp::SignalApplied,
+) -> Result<Uuid> {
+    let signal_id = Uuid::parse_str(&applied.signal_id)?;
+    let _ = crate::signal_cancels::materialize(repository, signal_id, applied.matched_count)
+        .await
+        .with_context(|| format!("persist SignalApplied materialization for {signal_id}"))?;
+    let _ = repository
+        .settle_activity_signal_from_authoritative_count(
+            signal_id,
+            i64::from(applied.matched_count),
+        )
+        .await
+        .with_context(|| format!("settle SignalApplied Activity for {signal_id}"))?;
+    Ok(signal_id)
+}
+
 /// Emit a `GateOutcome` envelope onto the relay. The server's
 /// `GateOutcome` handler transitions the matching dispatched gate
 /// to `Satisfied { signal_id }` and runs `next_tasks` so downstream
@@ -2151,33 +2175,30 @@ async fn try_run_streaming(
                                 }
                             },
                             Ok(EntityType::SignalApplied) => {
-                                // Persist materialization before emitting the
-                                // optional latency hint. A hint failure cannot
+                                // Persist authoritative evidence before emitting
+                                // the optional latency hint. A hint failure cannot
                                 // erase or acknowledge durable Signal state.
                                 match sp::SignalApplied::decode(&msg.payload[..]) {
-                                    Ok(applied) => match Uuid::parse_str(&applied.signal_id) {
-                                        Ok(signal_id) => {
-                                            crate::signal_cancels::materialize(
-                                                definition_repository.as_ref(),
-                                                signal_id,
-                                                applied.matched_count,
-                                            )
-                                            .await
-                                            .with_context(|| {
-                                                format!(
-                                                    "persist SignalApplied materialization for {signal_id}"
-                                                )
-                                            })?;
-
-                                            signal_applied_notifier
-                                                .notify_bytag_cancel_materialized(signal_id);
+                                    Ok(applied) => {
+                                        match persist_signal_applied_evidence(
+                                            definition_repository.as_ref(),
+                                            &applied,
+                                        )
+                                        .await
+                                        {
+                                            Ok(signal_id) => signal_applied_notifier
+                                                .notify_bytag_cancel_materialized(signal_id),
+                                            Err(error) => {
+                                                if error.downcast_ref::<uuid::Error>().is_some() {
+                                                    eprintln!(
+                                                        "SignalApplied carries invalid signal_id: {error}"
+                                                    );
+                                                } else {
+                                                    return Err(error);
+                                                }
+                                            }
                                         }
-                                        Err(error) => {
-                                            eprintln!(
-                                                "SignalApplied carries invalid signal_id: {error}"
-                                            );
-                                        }
-                                    },
+                                    }
                                     Err(error) => {
                                         eprintln!("Failed to deserialize SignalApplied: {error}");
                                     }
@@ -2477,16 +2498,11 @@ async fn try_run_streaming_lite(
                     }
                     Ok(EntityType::SignalApplied) => {
                         let applied = sp::SignalApplied::decode(&message.payload[..])?;
-                        let signal_id = Uuid::parse_str(&applied.signal_id)?;
-                        crate::signal_cancels::materialize(
+                        let signal_id = persist_signal_applied_evidence(
                             definition_repository.as_ref(),
-                            signal_id,
-                            applied.matched_count,
+                            &applied,
                         )
-                        .await
-                        .with_context(|| {
-                            format!("persist SignalApplied materialization for {signal_id}")
-                        })?;
+                        .await?;
                         roles.signal_applied(signal_id);
                     }
                     Ok(EntityType::PatchOutcome) => {

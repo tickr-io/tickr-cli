@@ -1537,11 +1537,12 @@ async fn real_event_consumer_records_one_match_wakeup_root_and_exact_effect() {
     signal_subscription_index().unregister(workflow_id);
 }
 
-/// External ByTag Cancel is one authoritative root operation: fan-out remains
-/// downstream of the conductor, so the Activity ledger closes over one ByTag
-/// effect and the relay receives exactly one Cancel with the persisted root id.
+/// External ByTag Cancels remain one authoritative root operation when
+/// downstream fan-out reports either no matches or a positive match count.
+/// SignalApplied evidence closes the one persisted ByTag effect, and duplicate
+/// evidence plus terminal source redelivery cannot expand any cardinality.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn real_event_consumer_records_one_external_bytag_cancel_root() {
+async fn real_event_consumer_settles_external_bytag_roots_from_authoritative_evidence() {
     use std::collections::HashMap;
 
     let Some((_pg_container, pool)) = start_postgres_with_migrations().await else {
@@ -1559,109 +1560,225 @@ async fn real_event_consumer_records_one_external_bytag_cancel_root() {
     let (relay_tx, mut relay_rx) = mpsc::channel::<sp::Signal>(8);
     let (shutdown, consumer) = spawn_real_nats_event_consumer(
         &nats,
-        repositories,
+        repositories.clone(),
         Arc::new(CapturingActivityRelaySender { tx: relay_tx }),
     )
     .await;
     let js = jetstream::new(nats.clone());
-
-    let idempotency_key = format!("nats-cancel-bytag-{}", Uuid::new_v4());
     let expected_filter = HashMap::from([
         ("environment".to_string(), "production".to_string()),
         ("team".to_string(), "payments".to_string()),
     ]);
-    let envelope = json!({
-        "version": 1,
-        "variant": "Cancel",
-        "idempotency_key": idempotency_key,
-        "target": { "ByTag": { "filter": expected_filter } },
-        "reason": { "External": { "source": "incident-commander" } },
-        "note": "cancel matching runs",
-    });
-    let bytes = serde_json::to_vec(&envelope).expect("encode ByTag Cancel");
-    js.publish(nats_ingress::SUBJECT, bytes.clone().into())
-        .await
-        .expect("publish ByTag Cancel")
-        .await
-        .expect("persist ByTag Cancel");
+    let mut roots = Vec::new();
 
-    let relay_signal = tokio::time::timeout(Duration::from_secs(10), relay_rx.recv())
-        .await
-        .expect("ByTag Cancel reaches relay")
-        .expect("relay remains open");
-    let root_signal_id =
-        Uuid::parse_str(&relay_signal.signal_id).expect("stable Cancel Activity Signal id");
-    assert_eq!(
-        relay_signal.idempotency_key.as_deref(),
-        Some(idempotency_key.as_str())
-    );
-    match relay_signal.variant {
-        Some(sp::signal::Variant::Cancel(cancel)) => {
-            match cancel.target.and_then(|target| target.addressing) {
-                Some(sp::target::Addressing::ByTag(target)) => {
-                    assert_eq!(target.filter, expected_filter);
+    for (label, matched_count) in [("zero", 0_u32), ("positive", 7_u32)] {
+        let idempotency_key = format!("nats-cancel-bytag-{label}-{}", Uuid::new_v4());
+        let envelope = json!({
+            "version": 1,
+            "variant": "Cancel",
+            "idempotency_key": idempotency_key,
+            "target": { "ByTag": { "filter": expected_filter.clone() } },
+            "reason": { "External": { "source": "incident-commander" } },
+            "note": "cancel matching runs",
+        });
+        let bytes = serde_json::to_vec(&envelope).expect("encode ByTag Cancel");
+        js.publish(nats_ingress::SUBJECT, bytes.clone().into())
+            .await
+            .expect("publish ByTag Cancel")
+            .await
+            .expect("persist ByTag Cancel");
+
+        let relay_signal = tokio::time::timeout(Duration::from_secs(10), relay_rx.recv())
+            .await
+            .expect("ByTag Cancel reaches relay")
+            .expect("relay remains open");
+        let root_signal_id =
+            Uuid::parse_str(&relay_signal.signal_id).expect("stable Cancel Activity Signal id");
+        assert_eq!(
+            relay_signal.idempotency_key.as_deref(),
+            Some(idempotency_key.as_str())
+        );
+        match relay_signal.variant {
+            Some(sp::signal::Variant::Cancel(cancel)) => {
+                match cancel.target.and_then(|target| target.addressing) {
+                    Some(sp::target::Addressing::ByTag(target)) => {
+                        assert_eq!(target.filter, expected_filter);
+                    }
+                    other => panic!("expected exact ByTag Cancel target, got {other:?}"),
                 }
-                other => panic!("expected exact ByTag Cancel target, got {other:?}"),
-            }
-            match cancel.reason.and_then(|reason| reason.reason) {
-                Some(sp::cancel_reason::Reason::External(reason)) => {
-                    assert_eq!(reason.source, "incident-commander");
+                match cancel.reason.and_then(|reason| reason.reason) {
+                    Some(sp::cancel_reason::Reason::External(reason)) => {
+                        assert_eq!(reason.source, "incident-commander");
+                    }
+                    other => panic!("expected External Cancel reason, got {other:?}"),
                 }
-                other => panic!("expected External Cancel reason, got {other:?}"),
+                assert_eq!(cancel.note.as_deref(), Some("cancel matching runs"));
             }
-            assert_eq!(cancel.note.as_deref(), Some("cancel matching runs"));
+            other => panic!("expected root Cancel Signal, got {other:?}"),
         }
-        other => panic!("expected root Cancel Signal, got {other:?}"),
+
+        let event_id = wait_for_settled_activity_event(&reader, &idempotency_key).await;
+        wait_until_ingress_delivery_is_acked(&js).await;
+        roots.push((
+            idempotency_key,
+            bytes,
+            event_id,
+            root_signal_id,
+            matched_count,
+        ));
     }
 
-    let event_id = wait_for_settled_activity_event(&reader, &idempotency_key).await;
-    wait_until_ingress_delivery_is_acked(&js).await;
+    assert!(
+        matches!(relay_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+        "two external Cancels must emit exactly two root relay Signals"
+    );
 
-    // A terminal producer redelivery must not expand relay or Activity
-    // cardinality and must retain the authoritative root identity.
-    js.publish(nats_ingress::SUBJECT, bytes.into())
-        .await
-        .expect("publish terminal ByTag redelivery")
-        .await
-        .expect("persist terminal ByTag redelivery");
+    for (_, _, _, signal_id, matched_count) in &roots {
+        let applied = sp::SignalApplied {
+            signal_id: signal_id.to_string(),
+            matched_count: *matched_count,
+        };
+        assert_eq!(
+            tickr_conductor::relay::persist_signal_applied_evidence(
+                repositories.as_ref(),
+                &applied,
+            )
+            .await
+            .expect("persist authoritative SignalApplied evidence"),
+            *signal_id
+        );
+    }
+
+    let mut settled_snapshots = Vec::new();
+
+    for (_, _, event_id, signal_id, matched_count) in &roots {
+        let children = reader
+            .activity_signals_for_event(*event_id)
+            .await
+            .expect("read Cancel roots");
+        assert_eq!(children.len(), 1, "one authoritative Cancel root");
+        assert_eq!(children[0].signal_id, *signal_id);
+
+        let root = reader
+            .activity_signal(*signal_id)
+            .await
+            .expect("read settled Cancel root")
+            .expect("settled Cancel root");
+        assert_eq!(root.state, "Settled");
+        assert_eq!(
+            root.result.as_deref(),
+            Some(if *matched_count == 0 {
+                "NoEffect"
+            } else {
+                "Applied"
+            })
+        );
+        assert_eq!(root.expected_effect_count, Some(1));
+        assert_eq!(
+            root.applied_effect_count,
+            if *matched_count == 0 { 0 } else { 1 }
+        );
+
+        let effects = reader
+            .activity_effects(*signal_id)
+            .await
+            .expect("read closed ByTag effect");
+        assert_eq!(effects.len(), 1, "one closed ByTag effect");
+        let effect = &effects[0];
+        assert_eq!(effect.signal_id, *signal_id);
+        assert_eq!(effect.kind, "Cancel");
+        assert_eq!(effect.target_kind.as_deref(), Some("ByTag"));
+        assert_eq!(effect.target_id, None);
+        assert_eq!(effect.workflow_id, None);
+        assert_eq!(effect.workflow_instance_id, None);
+        assert_eq!(effect.edge_id, None);
+        assert_eq!(effect.server_event_id, None);
+        assert_eq!(effect.server_event_occurred_at, None);
+        assert_eq!(
+            effect.authoritative_evidence_count,
+            Some(i64::from(*matched_count))
+        );
+        settled_snapshots.push((*signal_id, root, effects));
+    }
+
+    // Relay-back redelivery must be an idempotent observation of the same
+    // authoritative outcome, not a second application or a reminted root.
+    for (_, _, _, signal_id, matched_count) in &roots {
+        let duplicate = sp::SignalApplied {
+            signal_id: signal_id.to_string(),
+            matched_count: *matched_count,
+        };
+        assert_eq!(
+            tickr_conductor::relay::persist_signal_applied_evidence(
+                repositories.as_ref(),
+                &duplicate,
+            )
+            .await
+            .expect("persist duplicate SignalApplied evidence"),
+            *signal_id
+        );
+    }
+
+    for (_, bytes, _, _, _) in &roots {
+        js.publish(nats_ingress::SUBJECT, bytes.clone().into())
+            .await
+            .expect("publish terminal ByTag redelivery")
+            .await
+            .expect("persist terminal ByTag redelivery");
+    }
     wait_until_ingress_delivery_is_acked(&js).await;
     assert!(
         matches!(relay_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
-        "ByTag fan-out must not mint or relay per-target Signals"
+        "terminal ByTag redelivery must remain relay-silent"
     );
 
     let events = reader.activity_events_page(None, None, 10).await.unwrap();
-    assert_eq!(events.matching_count, 1);
-    assert_eq!(events.items[0].event_id, event_id);
-    assert_eq!(events.items[0].transport, "Nats");
-    assert_eq!(events.items[0].state, "Settled");
-    assert_eq!(events.items[0].result.as_deref(), Some("Translated"));
-    assert_eq!(events.items[0].rejection_reason, None);
+    assert_eq!(events.matching_count, 2);
     let signals = reader.activity_signals_page(None, None, 10).await.unwrap();
-    assert_eq!(signals.matching_count, 1);
-    let children = reader.activity_signals_for_event(event_id).await.unwrap();
-    assert_eq!(children.len(), 1, "one authoritative Cancel root");
-    let root = &children[0];
-    assert_eq!(root.signal_id, root_signal_id);
-    assert_eq!(root.variant, "Cancel");
-    assert_eq!(root.source_kind, "ExternalEvent");
-    assert_eq!(root.state, "Dispatching");
-    assert_eq!(root.result, None);
-    assert_eq!(root.expected_effect_count, Some(1));
-    assert_eq!(root.applied_effect_count, 0);
-    let effects = reader.activity_effects(root.signal_id).await.unwrap();
-    assert_eq!(effects.len(), 1);
-    let effect = &effects[0];
-    assert_eq!(effect.signal_id, root.signal_id);
-    assert_eq!(effect.kind, "Cancel");
-    assert_eq!(effect.target_kind.as_deref(), Some("ByTag"));
-    assert_eq!(effect.target_id, None);
-    assert_eq!(effect.workflow_id, None);
-    assert_eq!(effect.workflow_instance_id, None);
-    assert_eq!(effect.edge_id, None);
-    assert_eq!(effect.server_event_id, None);
-    assert_eq!(effect.server_event_occurred_at, None);
-    assert_eq!(effect.authoritative_evidence_count, None);
+    assert_eq!(
+        signals.matching_count, 2,
+        "redelivery must not mint per-target or replacement Signals"
+    );
+
+    for (idempotency_key, _, event_id, signal_id, _) in &roots {
+        let event = reader
+            .activity_event(*event_id)
+            .await
+            .expect("read terminal Activity Event")
+            .expect("terminal Activity Event");
+        assert_eq!(event.event_id, *event_id);
+        assert_eq!(
+            event.idempotency_key.as_deref(),
+            Some(idempotency_key.as_str())
+        );
+        assert_eq!(event.transport, "Nats");
+        assert_eq!(event.state, "Settled");
+        assert_eq!(event.result.as_deref(), Some("Translated"));
+        assert_eq!(event.rejection_reason, None);
+
+        let children = reader
+            .activity_signals_for_event(*event_id)
+            .await
+            .expect("read roots after duplicate delivery");
+        assert_eq!(children.len(), 1);
+        let (_, expected_root, expected_effects) = settled_snapshots
+            .iter()
+            .find(|(settled_signal_id, _, _)| settled_signal_id == signal_id)
+            .expect("settled snapshot for root");
+        assert_eq!(
+            &children[0], expected_root,
+            "duplicate evidence and terminal ingress redelivery must preserve the root"
+        );
+
+        let effects = reader
+            .activity_effects(*signal_id)
+            .await
+            .expect("read effect after duplicate delivery");
+        assert_eq!(
+            &effects, expected_effects,
+            "duplicate evidence and terminal ingress redelivery must preserve the effect row"
+        );
+    }
 
     shutdown.cancel();
     consumer

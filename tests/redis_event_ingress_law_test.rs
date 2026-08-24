@@ -1052,11 +1052,29 @@ async fn real_redis_handler_records_wakeup_zero_one_many_edge_and_cancel_effects
             }),
         ),
         (
-            "producer:cancel-by-tag",
+            "producer:cancel-by-tag-zero",
             serde_json::json!({
                 "version": 1,
                 "variant": "Cancel",
-                "idempotency_key": "producer:cancel-by-tag",
+                "idempotency_key": "producer:cancel-by-tag-zero",
+                "target": {
+                    "ByTag": {
+                        "filter": {
+                            "environment": "staging",
+                            "region": "us-east",
+                        }
+                    }
+                },
+                "reason": { "External": { "source": "matrix" } },
+                "note": "matrix zero-match ByTag cancel",
+            }),
+        ),
+        (
+            "producer:cancel-by-tag-positive",
+            serde_json::json!({
+                "version": 1,
+                "variant": "Cancel",
+                "idempotency_key": "producer:cancel-by-tag-positive",
                 "target": {
                     "ByTag": {
                         "filter": {
@@ -1066,7 +1084,7 @@ async fn real_redis_handler_records_wakeup_zero_one_many_edge_and_cancel_effects
                     }
                 },
                 "reason": { "External": { "source": "matrix" } },
-                "note": "matrix ByTag cancel",
+                "note": "matrix positive-match ByTag cancel",
             }),
         ),
     ];
@@ -1097,7 +1115,7 @@ async fn real_redis_handler_records_wakeup_zero_one_many_edge_and_cancel_effects
             if event_ingress
                 .quota_state()
                 .await
-                .is_ok_and(|quota| quota.pending_deliveries == 0 && quota.accepted_deliveries == 5)
+                .is_ok_and(|quota| quota.pending_deliveries == 0 && quota.accepted_deliveries == 6)
             {
                 break;
             }
@@ -1109,13 +1127,13 @@ async fn real_redis_handler_records_wakeup_zero_one_many_edge_and_cancel_effects
     shutdown.cancel();
     consumer.await.unwrap().unwrap();
 
-    assert_eq!(relay.sent.load(Ordering::SeqCst), 2);
+    assert_eq!(relay.sent.load(Ordering::SeqCst), 3);
     assert_eq!(relay.wakeup_signals.load(Ordering::SeqCst), 3);
     assert_eq!(relay.gate_outcomes.load(Ordering::SeqCst), 1);
     let events = reader.activity_events_page(None, None, 10).await.unwrap();
     let signals = reader.activity_signals_page(None, None, 10).await.unwrap();
-    assert_eq!(events.matching_count, 5);
-    assert_eq!(signals.matching_count, 5);
+    assert_eq!(events.matching_count, 6);
+    assert_eq!(signals.matching_count, 6);
     assert!(events.items.iter().all(|event| {
         event.transport == "Redis"
             && event.state == "Settled"
@@ -1127,7 +1145,8 @@ async fn real_redis_handler_records_wakeup_zero_one_many_edge_and_cancel_effects
     expected_counts.insert("producer:wakeup-one", ("Wakeup", 1));
     expected_counts.insert("producer:wakeup-many", ("Wakeup", 3));
     expected_counts.insert("producer:cancel", ("Cancel", 1));
-    expected_counts.insert("producer:cancel-by-tag", ("Cancel", 1));
+    expected_counts.insert("producer:cancel-by-tag-zero", ("Cancel", 1));
+    expected_counts.insert("producer:cancel-by-tag-positive", ("Cancel", 1));
     let mut root_signal_ids = HashMap::new();
     for event in &events.items {
         let producer_key = event.idempotency_key.as_deref().unwrap();
@@ -1165,7 +1184,8 @@ async fn real_redis_handler_records_wakeup_zero_one_many_edge_and_cancel_effects
         cancel_signal_ids,
         vec![
             root_signal_ids["producer:cancel"],
-            root_signal_ids["producer:cancel-by-tag"],
+            root_signal_ids["producer:cancel-by-tag-zero"],
+            root_signal_ids["producer:cancel-by-tag-positive"],
         ],
         "each Cancel delivery must relay exactly its persisted root Activity Signal UUID"
     );
@@ -1219,76 +1239,171 @@ async fn real_redis_handler_records_wakeup_zero_one_many_edge_and_cancel_effects
         Some(gate_workflow_instance_id)
     );
     assert_eq!(edge_effect.edge_id, Some(gate_edge_id));
-    let by_tag_event = events
-        .items
-        .iter()
-        .find(|event| event.idempotency_key.as_deref() == Some("producer:cancel-by-tag"))
-        .unwrap();
-    let by_tag_event_id = by_tag_event.event_id;
-    let by_tag_signal_id = root_signal_ids["producer:cancel-by-tag"];
-    let by_tag_children = reader
-        .activity_signals_for_event(by_tag_event_id)
-        .await
-        .unwrap();
-    assert_eq!(by_tag_children.len(), 1);
-    assert_eq!(by_tag_children[0].signal_id, by_tag_signal_id);
-    assert_eq!(by_tag_children[0].variant, "Cancel");
-    assert_eq!(by_tag_children[0].source_kind, "ExternalEvent");
-    assert_eq!(by_tag_children[0].state, "Dispatching");
-    assert_eq!(by_tag_children[0].result, None);
-    assert_eq!(by_tag_children[0].expected_effect_count, Some(1));
-    assert_eq!(by_tag_children[0].applied_effect_count, 0);
-    let initial_by_tag_effects = reader.activity_effects(by_tag_signal_id).await.unwrap();
-    assert_eq!(initial_by_tag_effects.len(), 1);
-    let initial_by_tag_effect = &initial_by_tag_effects[0];
-    assert_eq!(initial_by_tag_effect.signal_id, by_tag_signal_id);
-    assert_eq!(initial_by_tag_effect.kind, "Cancel");
-    assert_eq!(initial_by_tag_effect.target_kind.as_deref(), Some("ByTag"));
-    assert_eq!(initial_by_tag_effect.target_id, None);
-    assert_eq!(initial_by_tag_effect.workflow_instance_id, None);
-    assert_eq!(initial_by_tag_effect.workflow_id, None);
-    assert_eq!(initial_by_tag_effect.edge_id, None);
-    assert_eq!(initial_by_tag_effect.server_event_id, None);
-    assert_eq!(initial_by_tag_effect.server_event_occurred_at, None);
-    assert_eq!(initial_by_tag_effect.authoritative_evidence_count, None);
+    let by_tag_cases = [
+        (
+            "producer:cancel-by-tag-zero",
+            4,
+            0_u32,
+            HashMap::from([
+                ("environment".to_owned(), "staging".to_owned()),
+                ("region".to_owned(), "us-east".to_owned()),
+            ]),
+        ),
+        (
+            "producer:cancel-by-tag-positive",
+            5,
+            7_u32,
+            HashMap::from([
+                ("environment".to_owned(), "production".to_owned()),
+                ("region".to_owned(), "eu-west".to_owned()),
+            ]),
+        ),
+    ];
+    let mut by_tag_event_ids = HashMap::new();
+    let mut initial_by_tag_effects = HashMap::new();
+    for (producer_key, _, _, expected_filter) in &by_tag_cases {
+        let by_tag_event = events
+            .items
+            .iter()
+            .find(|event| event.idempotency_key.as_deref() == Some(*producer_key))
+            .unwrap();
+        let by_tag_event_id = by_tag_event.event_id;
+        let by_tag_signal_id = root_signal_ids[*producer_key];
+        by_tag_event_ids.insert(*producer_key, by_tag_event_id);
+        let by_tag_children = reader
+            .activity_signals_for_event(by_tag_event_id)
+            .await
+            .unwrap();
+        assert_eq!(by_tag_children.len(), 1);
+        assert_eq!(by_tag_children[0].signal_id, by_tag_signal_id);
+        assert_eq!(by_tag_children[0].variant, "Cancel");
+        assert_eq!(by_tag_children[0].source_kind, "ExternalEvent");
+        assert_eq!(by_tag_children[0].state, "Dispatching");
+        assert_eq!(by_tag_children[0].result, None);
+        assert_eq!(by_tag_children[0].expected_effect_count, Some(1));
+        assert_eq!(by_tag_children[0].applied_effect_count, 0);
+        let effects = reader.activity_effects(by_tag_signal_id).await.unwrap();
+        assert_eq!(effects.len(), 1);
+        let effect = &effects[0];
+        assert_eq!(effect.signal_id, by_tag_signal_id);
+        assert_eq!(effect.kind, "Cancel");
+        assert_eq!(effect.target_kind.as_deref(), Some("ByTag"));
+        assert_eq!(effect.target_id, None);
+        assert_eq!(effect.workflow_instance_id, None);
+        assert_eq!(effect.workflow_id, None);
+        assert_eq!(effect.edge_id, None);
+        assert_eq!(effect.server_event_id, None);
+        assert_eq!(effect.server_event_occurred_at, None);
+        assert_eq!(effect.authoritative_evidence_count, None);
+        initial_by_tag_effects.insert(*producer_key, effects);
 
-    let relayed_by_tag_signal = lock(&relay.signals)
-        .iter()
-        .find(|signal| signal.signal_id == by_tag_signal_id.to_string())
-        .cloned()
-        .expect("ByTag root Signal was not relayed");
-    assert_eq!(
-        relayed_by_tag_signal.idempotency_key.as_deref(),
-        Some("producer:cancel-by-tag")
-    );
-    let by_tag_filter = match relayed_by_tag_signal.variant {
-        Some(sp::signal::Variant::Cancel(cancel)) => {
-            match cancel.target.and_then(|target| target.addressing) {
-                Some(sp::target::Addressing::ByTag(by_tag)) => by_tag.filter,
-                _ => panic!("ByTag Cancel relay lost its closed target"),
+        let relayed_by_tag_signal = lock(&relay.signals)
+            .iter()
+            .find(|signal| signal.signal_id == by_tag_signal_id.to_string())
+            .cloned()
+            .expect("ByTag root Signal was not relayed");
+        assert_eq!(
+            relayed_by_tag_signal.idempotency_key.as_deref(),
+            Some(*producer_key)
+        );
+        let by_tag_filter = match relayed_by_tag_signal.variant {
+            Some(sp::signal::Variant::Cancel(cancel)) => {
+                match cancel.target.and_then(|target| target.addressing) {
+                    Some(sp::target::Addressing::ByTag(by_tag)) => by_tag.filter,
+                    _ => panic!("ByTag Cancel relay lost its closed target"),
+                }
             }
-        }
-        _ => panic!("ByTag Cancel relay reminted a non-Cancel Signal"),
-    };
-    assert_eq!(
-        by_tag_filter,
-        HashMap::from([
-            ("environment".to_owned(), "production".to_owned()),
-            ("region".to_owned(), "eu-west".to_owned()),
-        ])
-    );
+            _ => panic!("ByTag Cancel relay reminted a non-Cancel Signal"),
+        };
+        assert_eq!(&by_tag_filter, expected_filter);
+    }
 
     let relay_cardinality = relay.sent.load(Ordering::SeqCst);
-    let redelivery_payload = serde_json::to_vec(&envelopes[4].1).unwrap();
-    let (redelivery_acceptance, _) = event_ingress
-        .append(
-            "matrix:cancel-by-tag:redelivery",
-            "producer:cancel-by-tag",
-            redelivery_payload,
-        )
-        .await
-        .unwrap();
-    assert_eq!(redelivery_acceptance, RedisEventIngressAcceptance::Appended);
+    let signal_cardinality = signals.matching_count;
+    let mut effect_cardinality = 0;
+    for signal in &signals.items {
+        effect_cardinality += reader
+            .activity_effects(signal.signal_id)
+            .await
+            .unwrap()
+            .len();
+    }
+    assert_eq!(effect_cardinality, 7);
+
+    let mut settled_by_tag_signals = HashMap::new();
+    let mut settled_by_tag_effects = HashMap::new();
+    for (producer_key, _, matched_count, _) in &by_tag_cases {
+        let signal_id = root_signal_ids[*producer_key];
+        let applied = sp::SignalApplied {
+            signal_id: signal_id.to_string(),
+            matched_count: *matched_count,
+        };
+        for _ in 0..2 {
+            assert_eq!(
+                tickr_conductor::relay::persist_signal_applied_evidence(
+                    repositories.as_ref(),
+                    &applied,
+                )
+                .await
+                .unwrap(),
+                signal_id
+            );
+        }
+
+        let settled_signal = reader.activity_signal(signal_id).await.unwrap().unwrap();
+        assert_eq!(settled_signal.signal_id, signal_id);
+        assert_eq!(
+            settled_signal.event_id,
+            Some(by_tag_event_ids[*producer_key])
+        );
+        assert_eq!(settled_signal.state, "Settled");
+        assert_eq!(
+            settled_signal.result.as_deref(),
+            Some(if *matched_count == 0 {
+                "NoEffect"
+            } else {
+                "Applied"
+            })
+        );
+        assert_eq!(settled_signal.expected_effect_count, Some(1));
+        assert_eq!(
+            settled_signal.applied_effect_count,
+            if *matched_count == 0 { 0 } else { 1 }
+        );
+
+        let settled_effects = reader.activity_effects(signal_id).await.unwrap();
+        let mut expected_effects = initial_by_tag_effects[*producer_key].clone();
+        expected_effects[0].authoritative_evidence_count = Some(i64::from(*matched_count));
+        assert_eq!(settled_effects, expected_effects);
+        settled_by_tag_signals.insert(*producer_key, settled_signal);
+        settled_by_tag_effects.insert(*producer_key, settled_effects);
+    }
+    assert_eq!(relay.sent.load(Ordering::SeqCst), relay_cardinality);
+    assert_eq!(lock(&relay.signal_ids).len(), 3);
+    let evidenced_signals = reader.activity_signals_page(None, None, 10).await.unwrap();
+    assert_eq!(evidenced_signals.matching_count, signal_cardinality);
+    let mut evidenced_effect_cardinality = 0;
+    for signal in &evidenced_signals.items {
+        evidenced_effect_cardinality += reader
+            .activity_effects(signal.signal_id)
+            .await
+            .unwrap()
+            .len();
+    }
+    assert_eq!(evidenced_effect_cardinality, effect_cardinality);
+
+    for (producer_key, envelope_index, _, _) in &by_tag_cases {
+        let payload = serde_json::to_vec(&envelopes[*envelope_index].1).unwrap();
+        let (acceptance, _) = event_ingress
+            .append(
+                &format!("matrix:{producer_key}:redelivery"),
+                producer_key,
+                payload,
+            )
+            .await
+            .unwrap();
+        assert_eq!(acceptance, RedisEventIngressAcceptance::Appended);
+    }
     let redelivery_shutdown = CancellationToken::new();
     let redelivery_consumer = tokio::spawn(run_event_consumer(
         event_ingress.clone(),
@@ -1303,7 +1418,7 @@ async fn real_redis_handler_records_wakeup_zero_one_many_edge_and_cancel_effects
             if event_ingress
                 .quota_state()
                 .await
-                .is_ok_and(|quota| quota.pending_deliveries == 0 && quota.accepted_deliveries == 6)
+                .is_ok_and(|quota| quota.pending_deliveries == 0 && quota.accepted_deliveries == 8)
             {
                 break;
             }
@@ -1311,46 +1426,58 @@ async fn real_redis_handler_records_wakeup_zero_one_many_edge_and_cancel_effects
         }
     })
     .await
-    .expect("production consumer did not acknowledge terminal ByTag redelivery");
+    .expect("production consumer did not acknowledge terminal ByTag redeliveries");
     redelivery_shutdown.cancel();
     redelivery_consumer.await.unwrap().unwrap();
 
     let redelivery_quota = event_ingress.quota_state().await.unwrap();
     assert_eq!(redelivery_quota.pending_deliveries, 0);
-    assert_eq!(redelivery_quota.accepted_deliveries, 6);
+    assert_eq!(redelivery_quota.accepted_deliveries, 8);
     assert_eq!(relay.sent.load(Ordering::SeqCst), relay_cardinality);
-    assert_eq!(lock(&relay.signal_ids).len(), 2);
+    assert_eq!(lock(&relay.signal_ids).len(), 3);
     let redelivered_events = reader.activity_events_page(None, None, 10).await.unwrap();
     let redelivered_signals = reader.activity_signals_page(None, None, 10).await.unwrap();
-    assert_eq!(redelivered_events.matching_count, 5);
-    assert_eq!(redelivered_signals.matching_count, 5);
-    let redelivered_by_tag_event = redelivered_events
-        .items
-        .iter()
-        .find(|event| event.idempotency_key.as_deref() == Some("producer:cancel-by-tag"))
-        .unwrap();
-    assert_eq!(redelivered_by_tag_event.event_id, by_tag_event_id);
-    let redelivered_by_tag_children = reader
-        .activity_signals_for_event(by_tag_event_id)
-        .await
-        .unwrap();
-    assert_eq!(redelivered_by_tag_children.len(), 1);
-    assert_eq!(redelivered_by_tag_children[0].signal_id, by_tag_signal_id);
-    assert_eq!(redelivered_by_tag_children[0], by_tag_children[0]);
-    assert_eq!(
-        reader.activity_effects(by_tag_signal_id).await.unwrap(),
-        initial_by_tag_effects
-    );
-    match producer_store
-        .reserve("producer:cancel-by-tag", &hashes["producer:cancel-by-tag"])
-        .await
-        .unwrap()
-    {
-        RedisIngressReservationOutcome::Complete(proof) => {
-            assert_eq!(proof.event_id(), Some(by_tag_event_id));
-            assert_eq!(proof.signal_id(), by_tag_signal_id);
+    assert_eq!(redelivered_events.matching_count, 6);
+    assert_eq!(redelivered_signals.matching_count, signal_cardinality);
+    let mut redelivered_effect_cardinality = 0;
+    for signal in &redelivered_signals.items {
+        redelivered_effect_cardinality += reader
+            .activity_effects(signal.signal_id)
+            .await
+            .unwrap()
+            .len();
+    }
+    assert_eq!(redelivered_effect_cardinality, effect_cardinality);
+    for (producer_key, _, _, _) in &by_tag_cases {
+        let event_id = by_tag_event_ids[*producer_key];
+        let signal_id = root_signal_ids[*producer_key];
+        let redelivered_event = redelivered_events
+            .items
+            .iter()
+            .find(|event| event.idempotency_key.as_deref() == Some(*producer_key))
+            .unwrap();
+        assert_eq!(redelivered_event.event_id, event_id);
+        let redelivered_children = reader.activity_signals_for_event(event_id).await.unwrap();
+        assert_eq!(redelivered_children.len(), 1);
+        assert_eq!(
+            redelivered_children[0],
+            settled_by_tag_signals[*producer_key]
+        );
+        assert_eq!(
+            reader.activity_effects(signal_id).await.unwrap(),
+            settled_by_tag_effects[*producer_key]
+        );
+        match producer_store
+            .reserve(producer_key, &hashes[*producer_key])
+            .await
+            .unwrap()
+        {
+            RedisIngressReservationOutcome::Complete(proof) => {
+                assert_eq!(proof.event_id(), Some(event_id));
+                assert_eq!(proof.signal_id(), signal_id);
+            }
+            _ => panic!("terminal ByTag redelivery reminted its Activity identity"),
         }
-        _ => panic!("terminal ByTag redelivery reminted its Activity identity"),
     }
 
     for workflow_id in workflow_ids {
