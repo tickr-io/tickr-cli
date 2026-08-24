@@ -15,7 +15,7 @@
 #[path = "../../../tests/support/attempt_outcome_laws.rs"]
 mod attempt_outcome_laws;
 
-use async_nats::jetstream;
+use async_nats::jetstream::{self, kv};
 use chrono::Utc;
 use futures::StreamExt;
 use prost::Message;
@@ -44,6 +44,9 @@ use tickr_executor::task_liveness::ensure_liveness_bucket;
 use tickr_executor::wire::{
     encode_cancel_ack, encode_task_event, encode_unhealthy_task_event, CancelRequest, EmitKind,
     KillOutcome,
+};
+use tickr_proto::coord::all_nats::{
+    LivenessArmState, SourceAckState, TaskPickupRecord, TASK_PICKUP_ACTIVE_BUCKET,
 };
 use tickr_proto::coord::{
     component_liveness_key, liveness_key, ComponentLivenessValue, TaskEventWriter,
@@ -85,6 +88,18 @@ async fn start_nats() -> Option<(
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     Some((container, client.expect("nats connect")))
+}
+async fn open_pickup_stores(nats: &async_nats::Client) -> kv::Store {
+    jetstream::new(nats.clone())
+        .create_key_value(kv::Config {
+            bucket: TASK_PICKUP_ACTIVE_BUCKET.to_owned(),
+            history: 1,
+            storage: jetstream::stream::StorageType::File,
+            ..Default::default()
+        })
+        .await
+        .expect("active pickup bucket");
+    open_pickup_bucket(nats).await.expect("pickup bucket")
 }
 
 /// A minimal dispatch on the published `TaskDispatch` contract — enough valid
@@ -399,7 +414,7 @@ async fn all_nats_pickup_proves_handoff_and_fences_stale_mutations() {
     ensure_task_event_stream(&nats)
         .await
         .expect("task event stream");
-    let pickup = open_pickup_bucket(&nats).await.expect("pickup bucket");
+    let pickup = open_pickup_stores(&nats).await;
     let liveness = ensure_liveness_bucket(&nats)
         .await
         .expect("liveness bucket");
@@ -497,7 +512,7 @@ async fn all_nats_poison_is_durably_rejected_before_claim_or_launch() {
     ensure_task_event_stream(&nats)
         .await
         .expect("task event stream");
-    let pickup = open_pickup_bucket(&nats).await.expect("pickup bucket");
+    let pickup = open_pickup_stores(&nats).await;
     let liveness = ensure_liveness_bucket(&nats)
         .await
         .expect("liveness bucket");
@@ -547,7 +562,7 @@ async fn all_nats_poison_is_durably_rejected_before_claim_or_launch() {
 }
 
 #[tokio::test]
-async fn ambiguous_source_ack_recovers_by_stable_identity_without_second_launch() {
+async fn prepared_source_ack_redelivery_completes_without_second_launch() {
     let Some((_nats_c, nats)) = start_nats().await else {
         return;
     };
@@ -555,11 +570,13 @@ async fn ambiguous_source_ack_recovers_by_stable_identity_without_second_launch(
     ensure_task_event_stream(&nats)
         .await
         .expect("task event stream");
-    let pickup = open_pickup_bucket(&nats).await.expect("pickup bucket");
+    let pickup = open_pickup_stores(&nats).await;
     let liveness = ensure_liveness_bucket(&nats)
         .await
         .expect("liveness bucket");
-    publish_dispatch(&nats, &fresh_dispatch_item()).await;
+    let dispatch = fresh_dispatch_item();
+    let payload = dispatch.encode_to_vec();
+    publish_dispatch(&nats, &dispatch).await;
 
     let delivery = pull_one(&consumer).await;
     let redelivery_control = delivery.clone();
@@ -581,15 +598,54 @@ async fn ambiguous_source_ack_recovers_by_stable_identity_without_second_launch(
         1,
         "the interrupted operation staged exactly one Assigned event"
     );
+    let mut keys = pickup.keys().await.expect("open pickup keys");
+    let mut prepared_key = None;
+    while let Some(key) = keys.next().await {
+        let key = key.expect("valid pickup key");
+        let Some(bytes) = pickup.get(&key).await.expect("read pickup candidate") else {
+            continue;
+        };
+        let candidate: TaskPickupRecord =
+            serde_json::from_slice(&bytes).expect("decode pickup candidate");
+        if candidate.payload == payload {
+            prepared_key = Some(key);
+            break;
+        }
+    }
+    drop(keys);
+    let prepared_key = prepared_key.expect("claimed pickup key");
+    let entry = pickup
+        .entry(&prepared_key)
+        .await
+        .expect("read source-ack revision")
+        .expect("claimed pickup remains");
+    let mut prepared: TaskPickupRecord =
+        serde_json::from_slice(&entry.value).expect("decode claimed pickup");
+    assert_eq!(prepared.source_completed, SourceAckState::Pending);
+    prepared.source_completed = SourceAckState::Prepared;
+    pickup
+        .update(
+            &prepared_key,
+            serde_json::to_vec(&prepared)
+                .expect("encode prepared source acknowledgement")
+                .into(),
+            entry.revision,
+        )
+        .await
+        .expect("persist source acknowledgement preparation");
 
     redelivery_control
         .ack_with(jetstream::AckKind::Nak(None))
         .await
         .expect("request redelivery after simulated crash");
-    let recovered =
-        NatsPickupHandoff::from_message(&nats, pickup, Some(liveness), pull_one(&consumer).await)
-            .await
-            .expect("recovered handoff");
+    let recovered = NatsPickupHandoff::from_message(
+        &nats,
+        pickup.clone(),
+        Some(liveness),
+        pull_one(&consumer).await,
+    )
+    .await
+    .expect("recovered handoff");
     let outcome = prepare_pickup(
         &recovered,
         &NoopPickupCheckpoint,
@@ -609,6 +665,152 @@ async fn ambiguous_source_ack_recovers_by_stable_identity_without_second_launch(
         1,
         "redelivery cannot stage a second Assigned event"
     );
+    let completed: TaskPickupRecord = serde_json::from_slice(
+        &pickup
+            .get(&prepared_key)
+            .await
+            .expect("read completed source acknowledgement")
+            .expect("pickup evidence remains"),
+    )
+    .expect("decode completed source acknowledgement");
+    assert_eq!(completed.source_completed, SourceAckState::Completed);
+}
+
+#[tokio::test]
+async fn preparing_first_arm_recovers_with_and_without_prior_index_put() {
+    let Some((_nats_c, nats)) = start_nats().await else {
+        return;
+    };
+    let consumer = dispatch_consumer(&nats).await.expect("dispatch consumer");
+    ensure_task_event_stream(&nats)
+        .await
+        .expect("task event stream");
+    let pickup = open_pickup_stores(&nats).await;
+    let active = jetstream::new(nats.clone())
+        .get_key_value(TASK_PICKUP_ACTIVE_BUCKET)
+        .await
+        .expect("active pickup bucket");
+    let liveness = ensure_liveness_bucket(&nats)
+        .await
+        .expect("liveness bucket");
+
+    for index_before_redelivery in [false, true] {
+        let dispatch = fresh_dispatch_item();
+        let payload = dispatch.encode_to_vec();
+        publish_dispatch(&nats, &dispatch).await;
+        let delivery = pull_one(&consumer).await;
+        let redelivery_control = delivery.clone();
+        let handoff = NatsPickupHandoff::from_message(
+            &nats,
+            pickup.clone(),
+            Some(liveness.clone()),
+            delivery,
+        )
+        .await
+        .expect("first-arm handoff");
+        let interrupted = prepare_pickup(
+            &handoff,
+            &FailAt(PickupBoundary::AfterAssignedStaging),
+            "executor-one",
+            Uuid::new_v4(),
+            chrono::Duration::seconds(30),
+        )
+        .await;
+        assert!(interrupted.is_err());
+
+        let mut keys = pickup.keys().await.expect("open pickup keys");
+        let mut matching = None;
+        while let Some(key) = keys.next().await {
+            let key = key.expect("valid pickup key");
+            let Some(bytes) = pickup.get(&key).await.expect("read pickup candidate") else {
+                continue;
+            };
+            let candidate: TaskPickupRecord =
+                serde_json::from_slice(&bytes).expect("decode pickup candidate");
+            if candidate.payload == payload {
+                matching = Some((key, candidate));
+                break;
+            }
+        }
+        drop(keys);
+        let (key, mut record) = matching.expect("interrupted pickup record");
+        assert_eq!(record.liveness_armed, LivenessArmState::Unarmed);
+        let entry = pickup
+            .entry(&key)
+            .await
+            .expect("read interrupted revision")
+            .expect("interrupted pickup remains");
+        record.liveness_armed = LivenessArmState::Preparing;
+        pickup
+            .update(
+                &key,
+                serde_json::to_vec(&record)
+                    .expect("encode preparing pickup")
+                    .into(),
+                entry.revision,
+            )
+            .await
+            .expect("persist first-arm preparation");
+        if index_before_redelivery {
+            active
+                .put(&key, record.pickup_generation.to_string().into())
+                .await
+                .expect("simulate completed active-index put");
+        } else {
+            assert!(
+                active
+                    .get(&key)
+                    .await
+                    .expect("read absent active index")
+                    .is_none(),
+                "the pre-put crash leaves no index entry"
+            );
+        }
+
+        redelivery_control
+            .ack_with(jetstream::AckKind::Nak(None))
+            .await
+            .expect("request TaskDispatch redelivery");
+        let recovered = NatsPickupHandoff::from_message(
+            &nats,
+            pickup.clone(),
+            Some(liveness.clone()),
+            pull_one(&consumer).await,
+        )
+        .await
+        .expect("redelivered first-arm handoff");
+        assert!(matches!(
+            prepare_pickup(
+                &recovered,
+                &NoopPickupCheckpoint,
+                "executor-two",
+                Uuid::new_v4(),
+                chrono::Duration::seconds(30),
+            )
+            .await
+            .expect("resume first arm"),
+            PickupPreparation::NoWork
+        ));
+        let recovered: TaskPickupRecord = serde_json::from_slice(
+            &pickup
+                .get(&key)
+                .await
+                .expect("read recovered pickup")
+                .expect("recovered pickup remains"),
+        )
+        .expect("decode recovered pickup");
+        assert_eq!(recovered.liveness_armed, LivenessArmState::Armed);
+        assert_eq!(recovered.source_completed, SourceAckState::Completed);
+        assert_eq!(
+            active
+                .get(&key)
+                .await
+                .expect("read recovered active index")
+                .as_deref(),
+            Some(recovered.pickup_generation.to_string().as_bytes())
+        );
+    }
+    assert!(await_queue_depth(&nats, 0).await);
 }
 
 #[tokio::test]
@@ -620,7 +822,7 @@ async fn real_process_exit_wins_one_durable_outcome_election() {
     ensure_task_event_stream(&nats)
         .await
         .expect("task event stream");
-    let pickup = open_pickup_bucket(&nats).await.expect("pickup bucket");
+    let pickup = open_pickup_stores(&nats).await;
     let liveness = ensure_liveness_bucket(&nats)
         .await
         .expect("liveness bucket");
@@ -705,7 +907,7 @@ async fn all_nats_adapter_satisfies_backend_neutral_attempt_outcome_law() {
     ensure_task_event_stream(&nats)
         .await
         .expect("task event stream");
-    let pickup = open_pickup_bucket(&nats).await.expect("pickup bucket");
+    let pickup = open_pickup_stores(&nats).await;
     let liveness = ensure_liveness_bucket(&nats)
         .await
         .expect("liveness bucket");
@@ -752,7 +954,7 @@ async fn real_process_setup_failure_can_settle_before_started() {
     ensure_task_event_stream(&nats)
         .await
         .expect("task event stream");
-    let pickup = open_pickup_bucket(&nats).await.expect("pickup bucket");
+    let pickup = open_pickup_stores(&nats).await;
     let liveness = ensure_liveness_bucket(&nats)
         .await
         .expect("liveness bucket");
@@ -821,7 +1023,7 @@ async fn real_process_cancellation_restarts_every_durable_boundary_and_replays_o
     ensure_task_cancel_ack_stream(&nats)
         .await
         .expect("cancel acknowledgement stream");
-    let pickup = open_pickup_bucket(&nats).await.expect("pickup bucket");
+    let pickup = open_pickup_stores(&nats).await;
     let liveness = ensure_liveness_bucket(&nats)
         .await
         .expect("liveness bucket");
@@ -989,7 +1191,7 @@ async fn queued_cancellation_and_owner_death_converge_without_launch_or_second_t
     ensure_task_cancel_ack_stream(&nats)
         .await
         .expect("cancel acknowledgement stream");
-    let pickup = open_pickup_bucket(&nats).await.expect("pickup bucket");
+    let pickup = open_pickup_stores(&nats).await;
     let liveness = ensure_liveness_bucket(&nats)
         .await
         .expect("liveness bucket");
@@ -1090,14 +1292,19 @@ async fn queued_cancellation_and_owner_death_converge_without_launch_or_second_t
         .register_liveness_failure(&active_prepared.claim, Utc::now())
         .await
         .expect("persist owner-death liveness evidence"));
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    assert!(matches!(
+    let unhealthy = encode_unhealthy_task_event(&active_prepared.task);
+    assert_eq!(
         outcomes
-            .sweep_one_due()
+            .elect_terminal(
+                &active_prepared.claim,
+                LocalAttemptOutcome::LivenessExpired,
+                &unhealthy,
+                Utc::now(),
+            )
             .await
-            .expect("reconcile dead owner"),
-        Some((_, TerminalElection::Won))
-    ));
+            .expect("settle dead owner"),
+        TerminalElection::Won
+    );
 
     let cancellation = NatsCancellationFence::new(&nats, pickup);
     let recovered = cancellation

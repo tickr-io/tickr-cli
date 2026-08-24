@@ -12,7 +12,7 @@ use tickr_executor::log_stream::{
     ensure_all_nats_log_stream, AllNatsLogStream, LogStream, LogStreamRoute,
 };
 use tickr_proto::coord::all_nats;
-use tickr_proto::coord::log_stream::{AcceptOutcome, ReplayedLogRecord};
+use tickr_proto::coord::log_stream::{AcceptOutcome, LogExit, LogTerminal, ReplayedLogRecord};
 use uuid::Uuid;
 
 async fn start_nats() -> Option<(
@@ -130,5 +130,37 @@ async fn all_nats_adapter_satisfies_log_stream_laws_and_ambiguous_retry() -> Res
             .count(),
         1
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn controlled_liveness_error_replays_as_one_line_end_of_stream() -> Result<()> {
+    let Some((_container, nats)) = start_nats().await else {
+        return Ok(());
+    };
+    ensure_all_nats_log_stream(&nats).await?;
+    let js = Arc::new(jetstream::new(nats));
+    let identity = log_stream_laws::identity(Uuid::new_v4(), 1);
+    let route = LogStreamRoute {
+        workflow_id: Uuid::new_v4(),
+        workflow_instance_id: Uuid::new_v4(),
+        task_instance_id: identity.task_instance_id,
+    };
+    let mut stream = AllNatsLogStream::open(js, route, identity, Duration::from_secs(2)).await?;
+    stream
+        .finish_cleanly(LogExit::Error(
+            "first liveness renewal failed: transport\nclosed".to_owned(),
+        ))
+        .await?;
+    let replay = stream.replay().await?;
+    assert!(matches!(
+        replay.last(),
+        Some(ReplayedLogRecord::Terminal {
+            terminal: LogTerminal::EndOfStream {
+                exit: LogExit::Error(reason)
+            },
+            ..
+        }) if reason == "first liveness renewal failed: transport closed"
+    ));
     Ok(())
 }

@@ -8,7 +8,8 @@ use sha2::{Digest, Sha256};
 use tickr_executor::local_pickup::{
     CancellationReconciliation, ClaimLocalPickup, ClaimWriteError, DueLocalPickup,
     LocalAttemptOutcome, LocalCancellationFence, LocalPickupClaim, PendingLocalDispatch,
-    SafeAttemptOutcomeHandoff, SafeCancellationFence, SafePickupWriter, TerminalElection,
+    SafeAttemptOutcomeHandoff, SafeCancellationFence, SafeLivenessDeadlineSource, SafePickupWriter,
+    TerminalElection,
 };
 use tickr_executor::wire::{decode_dispatch, CancelRequest};
 use tickr_migrations::backend::WriterRepositoryBundle;
@@ -792,16 +793,6 @@ impl SafePickupWriter for LocalTaskPickupWriterClient {
 
 #[async_trait::async_trait]
 impl SafeAttemptOutcomeHandoff for LocalTaskPickupWriterClient {
-    async fn select_due_liveness(
-        &self,
-        now: PickupTimestamp,
-    ) -> WriterResult<Option<DueLocalPickup>> {
-        let (response, receive) = oneshot::channel();
-        self.send(Request::SelectDueLiveness { now, response })
-            .await?;
-        receive.await.map_err(|_| writer_stopped())?
-    }
-
     async fn register_liveness_failure(
         &self,
         claim: &LocalPickupClaim,
@@ -833,6 +824,18 @@ impl SafeAttemptOutcomeHandoff for LocalTaskPickupWriterClient {
             response,
         })
         .await?;
+        receive.await.map_err(|_| writer_stopped())?
+    }
+}
+#[async_trait::async_trait]
+impl SafeLivenessDeadlineSource for LocalTaskPickupWriterClient {
+    async fn select_due_liveness(
+        &self,
+        now: PickupTimestamp,
+    ) -> WriterResult<Option<DueLocalPickup>> {
+        let (response, receive) = oneshot::channel();
+        self.send(Request::SelectDueLiveness { now, response })
+            .await?;
         receive.await.map_err(|_| writer_stopped())?
     }
 }

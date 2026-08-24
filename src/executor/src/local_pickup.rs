@@ -166,11 +166,6 @@ impl<T> SafePickupHandoff for T where T: SafePickupWriter {}
 /// claimed pickup generation.
 #[async_trait::async_trait]
 pub trait SafeAttemptOutcomeHandoff: Clone + Send + Sync + 'static {
-    async fn select_due_liveness(
-        &self,
-        now: DateTime<Utc>,
-    ) -> Result<Option<DueLocalPickup>, String>;
-
     /// Persist failure evidence for a claimed generation before formation-wide
     /// cancellation. Recovery, not the dying process, elects any later outcome.
     async fn register_liveness_failure(
@@ -221,11 +216,6 @@ pub trait SafeLivenessWatchdog: Send + Sync + 'static {
         now: DateTime<Utc>,
     ) -> Result<bool, String>;
 
-    async fn select_due_liveness(
-        &self,
-        now: DateTime<Utc>,
-    ) -> Result<Option<DueLocalPickup>, String>;
-
     async fn register_liveness_failure(
         &self,
         claim: &LocalPickupClaim,
@@ -273,13 +263,6 @@ where
         (**self).renew_liveness(claim, deadline, now).await
     }
 
-    async fn select_due_liveness(
-        &self,
-        now: DateTime<Utc>,
-    ) -> Result<Option<DueLocalPickup>, String> {
-        (**self).select_due_liveness(now).await
-    }
-
     async fn register_liveness_failure(
         &self,
         claim: &LocalPickupClaim,
@@ -300,6 +283,26 @@ where
             .await
     }
 }
+#[async_trait::async_trait]
+pub trait SafeLivenessDeadlineSource: Send + Sync + 'static {
+    async fn select_due_liveness(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Option<DueLocalPickup>, String>;
+}
+
+#[async_trait::async_trait]
+impl<T> SafeLivenessDeadlineSource for Arc<T>
+where
+    T: SafeLivenessDeadlineSource + ?Sized,
+{
+    async fn select_due_liveness(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Option<DueLocalPickup>, String> {
+        (**self).select_due_liveness(now).await
+    }
+}
 
 /// Formation-neutral competing deadline sweep used by the Conductor process.
 ///
@@ -312,7 +315,7 @@ pub struct LivenessDeadlineSweeper<L> {
 
 impl<L> LivenessDeadlineSweeper<L>
 where
-    L: SafeLivenessWatchdog,
+    L: SafeLivenessWatchdog + SafeLivenessDeadlineSource,
 {
     pub fn new(liveness: L) -> Self {
         Self { liveness }
@@ -394,7 +397,7 @@ impl<D, L> SafeHandoffCoordinator<D, L> {
     ) -> Result<Option<(LocalPickupClaim, TerminalElection)>, String>
     where
         D: SafePickupWriter + SafeAttemptOutcomeHandoff,
-        L: SafeLivenessWatchdog + Clone,
+        L: SafeLivenessWatchdog + SafeLivenessDeadlineSource + Clone,
     {
         let Some((claim, elected)) = LivenessDeadlineSweeper::new(self.liveness.clone())
             .sweep_one_due()
@@ -427,7 +430,7 @@ impl<D, L> SafeHandoffCoordinator<D, L> {
 impl<D, L> SafeLivenessDeadlineSweeper for SafeHandoffCoordinator<D, L>
 where
     D: SafePickupWriter + SafeAttemptOutcomeHandoff,
-    L: SafeLivenessWatchdog + Clone,
+    L: SafeLivenessWatchdog + SafeLivenessDeadlineSource + Clone,
 {
     async fn sweep_one_due(&self) -> Result<Option<(LocalPickupClaim, TerminalElection)>, String> {
         SafeHandoffCoordinator::sweep_one_due(self).await
@@ -561,13 +564,6 @@ where
     D: SafePickupWriter + SafeAttemptOutcomeHandoff,
     L: SafeLivenessWatchdog + Clone,
 {
-    async fn select_due_liveness(
-        &self,
-        now: DateTime<Utc>,
-    ) -> Result<Option<DueLocalPickup>, String> {
-        self.liveness.select_due_liveness(now).await
-    }
-
     async fn register_liveness_failure(
         &self,
         claim: &LocalPickupClaim,
@@ -1597,7 +1593,10 @@ where
     pub async fn reconcile_one_due_liveness(
         &self,
         now: DateTime<Utc>,
-    ) -> Result<Option<(LocalPickupClaim, TerminalElection)>, SafePickupError> {
+    ) -> Result<Option<(LocalPickupClaim, TerminalElection)>, SafePickupError>
+    where
+        W: SafeLivenessDeadlineSource,
+    {
         let Some(due) = self
             .writer
             .select_due_liveness(now)

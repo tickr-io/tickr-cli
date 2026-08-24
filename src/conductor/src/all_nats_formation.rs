@@ -79,6 +79,12 @@ async fn admit_and_provision_inner(nats: &Client) -> Result<()> {
         KvSpec::new(names::LIVENESS_BUCKET).marker_ttl(LIVENESS_MARKER_TTL),
     )
     .await?;
+    ensure_kv(
+        &js,
+        KvSpec::new(names::TASK_PICKUP_ACTIVE_BUCKET)
+            .marker_ttl(names::TASK_PICKUP_ACTIVE_MARKER_TTL),
+    )
+    .await?;
     ensure_kv(&js, KvSpec::new(names::TASK_PICKUP_BUCKET)).await?;
     ensure_kv(&js, KvSpec::new(names::COMPACTION_STAGING_BUCKET)).await?;
     ensure_kv(
@@ -242,6 +248,7 @@ async fn fresh_state_is_nonempty(js: &jetstream::Context, scope_bucket: &str) ->
         names::INGRESS_IDEMPOTENCY_BUCKET,
         names::LIVENESS_BUCKET,
         names::TASK_PICKUP_BUCKET,
+        names::TASK_PICKUP_ACTIVE_BUCKET,
         names::COMPONENT_LIVENESS_BUCKET,
         names::COMPACTION_STAGING_BUCKET,
     ]);
@@ -263,11 +270,14 @@ async fn fresh_state_is_nonempty(js: &jetstream::Context, scope_bucket: &str) ->
 }
 
 async fn ensure_work_queue(js: &jetstream::Context, name: &str, subject: &str) -> Result<()> {
+    let duplicate_window =
+        (name == names::TASK_EVENT_STREAM).then_some(names::TASK_EVENT_DEDUP_WINDOW);
     let mut stream = js
         .get_or_create_stream(stream::Config {
             name: name.to_owned(),
             subjects: vec![subject.to_owned()],
             retention: stream::RetentionPolicy::WorkQueue,
+            duplicate_window: duplicate_window.unwrap_or_default(),
             storage: stream::StorageType::File,
             ..Default::default()
         })
@@ -281,6 +291,7 @@ async fn ensure_work_queue(js: &jetstream::Context, name: &str, subject: &str) -
     if config.name != name
         || config.subjects != [subject]
         || config.retention != stream::RetentionPolicy::WorkQueue
+        || duplicate_window.is_some_and(|expected| config.duplicate_window != expected)
         || config.storage != stream::StorageType::File
     {
         return Err(anyhow!(

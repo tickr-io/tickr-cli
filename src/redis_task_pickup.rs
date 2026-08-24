@@ -16,7 +16,8 @@ use sha2::{Digest, Sha256};
 use tickr_executor::{
     local_pickup::{
         ClaimLocalPickup, ClaimWriteError, DueLocalPickup, LocalAttemptOutcome, LocalPickupClaim,
-        PendingLocalDispatch, SafeAttemptOutcomeHandoff, SafePickupWriter, TerminalElection,
+        PendingLocalDispatch, SafeAttemptOutcomeHandoff, SafeLivenessDeadlineSource,
+        SafePickupWriter, TerminalElection,
     },
     wire::{decode_dispatch, encode_unhealthy_task_event, CancelRequest},
 };
@@ -1630,49 +1631,6 @@ impl RedisTaskDispatch {
 
 #[async_trait::async_trait]
 impl SafeAttemptOutcomeHandoff for RedisTaskDispatch {
-    async fn select_due_liveness(
-        &self,
-        _now: DateTime<Utc>,
-    ) -> Result<Option<DueLocalPickup>, String> {
-        // Redis server time is the only clock admitted to arbitrate deadlines.
-        let server_time = self
-            .server_time()
-            .await
-            .map_err(|error| error.to_string())?;
-        let mut connection = self.connection.clone();
-        let keys: Vec<String> = redis::cmd("ZRANGEBYSCORE")
-            .arg(&self.keys.deadline_index)
-            .arg("-inf")
-            .arg(server_time.timestamp_millis())
-            .arg("LIMIT")
-            .arg(0)
-            .arg(1)
-            .query_async(&mut connection)
-            .await
-            .map_err(|error| self.redis_error(error).to_string())?;
-        let Some(dispatch_key) = keys.into_iter().next() else {
-            return Ok(None);
-        };
-        let Some(record) = self
-            .load_record(&dispatch_key)
-            .await
-            .map_err(|error| error.to_string())?
-        else {
-            return Err(self.missing_identity().to_string());
-        };
-        if !record.liveness_armed
-            || !record.source_completed
-            || record.terminal_outcome.is_some()
-            || record.claim.liveness_deadline > server_time
-        {
-            return Ok(None);
-        }
-        Ok(Some(DueLocalPickup {
-            claim: record.claim,
-            payload: record.payload,
-        }))
-    }
-
     async fn register_liveness_failure(
         &self,
         claim: &LocalPickupClaim,
@@ -1732,6 +1690,50 @@ impl SafeAttemptOutcomeHandoff for RedisTaskDispatch {
             "fenced" => Err(RedisTaskDispatchError::CapacityFenced.to_string()),
             _ => Err(self.accounting_failure().to_string()),
         }
+    }
+}
+#[async_trait::async_trait]
+impl SafeLivenessDeadlineSource for RedisTaskDispatch {
+    async fn select_due_liveness(
+        &self,
+        _now: DateTime<Utc>,
+    ) -> Result<Option<DueLocalPickup>, String> {
+        let server_time = self
+            .server_time()
+            .await
+            .map_err(|error| error.to_string())?;
+        let mut connection = self.connection.clone();
+        let keys: Vec<String> = redis::cmd("ZRANGEBYSCORE")
+            .arg(&self.keys.deadline_index)
+            .arg("-inf")
+            .arg(server_time.timestamp_millis())
+            .arg("LIMIT")
+            .arg(0)
+            .arg(1)
+            .query_async(&mut connection)
+            .await
+            .map_err(|error| self.redis_error(error).to_string())?;
+        let Some(dispatch_key) = keys.into_iter().next() else {
+            return Ok(None);
+        };
+        let Some(record) = self
+            .load_record(&dispatch_key)
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            return Err(self.missing_identity().to_string());
+        };
+        if !record.liveness_armed
+            || !record.source_completed
+            || record.terminal_outcome.is_some()
+            || record.claim.liveness_deadline > server_time
+        {
+            return Ok(None);
+        }
+        Ok(Some(DueLocalPickup {
+            claim: record.claim,
+            payload: record.payload,
+        }))
     }
 }
 

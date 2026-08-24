@@ -42,7 +42,7 @@ use tickr_executor::local_pickup::{
     prepare_pickup, LocalAttemptOutcome, NoopPickupCheckpoint, PickupBoundary, PickupCheckpoint,
     PickupPreparation, SafeAttemptOutcomeHandoff, TerminalElection,
 };
-use tickr_executor::nats_pickup::{open_pickup_bucket, NatsOutcomeElection, NatsPickupHandoff};
+use tickr_executor::nats_pickup::{open_pickup_bucket, NatsPickupHandoff};
 use tickr_executor::task_handler::dispatch_consumer;
 use tickr_executor::task_liveness::ensure_liveness_bucket;
 use tickr_executor::wire::{encode_task_event, EmitKind};
@@ -506,6 +506,13 @@ async fn executor_process_helper() {
                 .await
                 .expect("launch real Task process");
             assert!(status.success());
+            for _ in 0..100 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                assert!(handoff
+                    .renew(&prepared.claim, chrono::Duration::seconds(2))
+                    .await
+                    .expect("renew all-NATS pickup generation"));
+            }
             let completed = encode_task_event(&prepared.task, Uuid::new_v4(), EmitKind::Completed);
             assert_eq!(
                 handoff
@@ -548,18 +555,6 @@ async fn executor_process_helper() {
                 matches!(outcome, PickupPreparation::NoWork),
                 "recovery may complete the source but cannot authorize another launch"
             );
-            let election = NatsOutcomeElection::new(pickup);
-            let terminal = tokio::time::timeout(Duration::from_secs(10), async {
-                loop {
-                    if let Some(value) = election.sweep_one_due().await.expect("sweep due pickup") {
-                        break value;
-                    }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            })
-            .await
-            .expect("liveness recovery did not elect a terminal event");
-            assert_eq!(terminal.1, TerminalElection::Won);
             std::fs::write(
                 std::env::var("TICKR_PARITY_BOUNDARY_PATH").expect("recovery marker"),
                 b"recovered",
@@ -766,6 +761,7 @@ async fn conductor_process_helper() {
         outcome_cancel.clone(),
     ));
     let (relay_tx, mut relay_rx) = mpsc::channel::<ConductorRelayMessage>(16);
+    init_relay_tx(relay_tx.clone()).await;
     let event_cancel = CancellationToken::new();
     let event_handle = tokio::spawn(drain_task_events(
         task_event_consumer(&nats)

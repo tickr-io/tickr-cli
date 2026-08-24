@@ -907,14 +907,10 @@ async fn real_tls_acl_matrix_proves_complete_probe_commit_and_recovery() {
             ..
         } if original_signal_id == signal_id
     ));
-    let executor_liveness = role_bundle
-        .executor_liveness_watchdog()
-        .expect("admitted Executor liveness role");
-    assert!(executor_liveness
-        .select_due_liveness(chrono::Utc::now())
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        role_bundle.executor_liveness_watchdog().is_some(),
+        "admitted Executor liveness role"
+    );
     let conductor_sweeper = role_bundle
         .conductor_liveness_sweeper()
         .expect("admitted Conductor liveness role");
@@ -995,10 +991,7 @@ async fn real_tls_acl_matrix_proves_complete_probe_commit_and_recovery() {
         capability_generation > 0,
         "required-grant loss must advance the common generation fence"
     );
-    assert!(executor_liveness
-        .select_due_liveness(chrono::Utc::now())
-        .await
-        .is_err());
+    assert!(conductor_sweeper.sweep_one_due().await.is_err());
 
     redis::cmd("ACL")
         .arg("SETUSER")
@@ -1014,11 +1007,7 @@ async fn real_tls_acl_matrix_proves_complete_probe_commit_and_recovery() {
         original_fingerprint
     );
     assert_complete_reconstruction(&monitor, &policy_candidate, &original_fingerprint);
-    assert!(executor_liveness
-        .select_due_liveness(chrono::Utc::now())
-        .await
-        .unwrap()
-        .is_none());
+    assert!(conductor_sweeper.sweep_one_due().await.unwrap().is_none());
     assert_eq!(
         inspect_redis_namespace(&mut connection, &candidate(namespace))
             .await

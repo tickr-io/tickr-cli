@@ -10,10 +10,12 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use tickr_api::app::{open_api_repositories, run_api, run_api_with_runtime_readiness};
 use tickr_conductor::app::{open_conductor_repositories, run_conductor, run_conductor_with_roles};
+use tickr_conductor::relay::LivenessDeadlineSelection;
 use tickr_executor::app::{run_executor, run_executor_with_formation_roles};
 use tokio_util::sync::CancellationToken;
 
 use tickr::all_redis_formation::AllRedisProcessAdmission;
+use tickr::formation::{CoordinationRole, ResolvedFormationDescriptor, RoleImplementation};
 use tickr::migrate_cmd::{self, MigrationFormation};
 use tickr::redis_acl_admission::{
     compose_and_reconstruct_all_redis, DistributedCoordinationBundle,
@@ -67,6 +69,24 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = MigrationFormation::Distributed)]
         formation: MigrationFormation,
     },
+}
+
+fn project_liveness_deadlines(
+    formation: ResolvedFormationDescriptor,
+) -> Result<LivenessDeadlineSelection> {
+    match formation
+        .roles
+        .get(CoordinationRole::LivenessWatchdog)
+        .implementation
+    {
+        RoleImplementation::NatsJetStream => Ok(LivenessDeadlineSelection::AllNatsPickupDeadlines),
+        RoleImplementation::Redis | RoleImplementation::LocalSqlite => {
+            Ok(LivenessDeadlineSelection::RoleOwned)
+        }
+        implementation => bail!(
+            "formation admitted incompatible LivenessWatchdog implementation {implementation:?}"
+        ),
+    }
 }
 
 async fn admitted_all_redis_bundle(
@@ -164,7 +184,10 @@ async fn run_all_redis_api(shutdown: CancellationToken) -> Result<()> {
     result
 }
 
-async fn run_all_redis_conductor(shutdown: CancellationToken) -> Result<()> {
+async fn run_all_redis_conductor(
+    shutdown: CancellationToken,
+    liveness_deadlines: LivenessDeadlineSelection,
+) -> Result<()> {
     // The external Redis class is proved before the SQL writer is constructed.
     let admitted = AllRedisProcessAdmission::from_environment()?
         .admit()
@@ -255,6 +278,7 @@ async fn run_all_redis_conductor(shutdown: CancellationToken) -> Result<()> {
             ingress,
             signal_applied,
             lifecycle_work,
+            liveness_deadlines,
         ),
     )
     .await;
@@ -396,8 +420,8 @@ async fn main() -> Result<()> {
         &cli.command,
         Commands::Conductor | Commands::Api | Commands::Executor
     );
-    if distributed_root {
-        tickr::formation::resolve_formation(&selection)?;
+    let resolved_formation = if distributed_root {
+        let formation = tickr::formation::resolve_formation(&selection)?;
         if matches!(&cli.command, Commands::Conductor | Commands::Api) {
             tickr_proto::config::data_plane_sql()
                 .context("validating data-plane SQL configuration before substrate admission")?;
@@ -409,12 +433,21 @@ async fn main() -> Result<()> {
             .await
             .context("admitting all-NATS formation before component startup")?;
         }
-    }
+        Some(formation)
+    } else {
+        None
+    };
+    let liveness_deadlines = resolved_formation
+        .map(project_liveness_deadlines)
+        .transpose()?;
 
     let shutdown = CancellationToken::new();
     let future: Pin<Box<dyn Future<Output = Result<()>>>> = match cli.command {
         Commands::Conductor if cli.distributed_formation == DistributedFormation::AllRedis => {
-            Box::pin(run_all_redis_conductor(shutdown.clone()))
+            Box::pin(run_all_redis_conductor(
+                shutdown.clone(),
+                liveness_deadlines.expect("distributed Conductor resolved liveness role"),
+            ))
         }
         Commands::Api if cli.distributed_formation == DistributedFormation::AllRedis => {
             Box::pin(run_all_redis_api(shutdown.clone()))
@@ -422,7 +455,10 @@ async fn main() -> Result<()> {
         Commands::Executor if cli.distributed_formation == DistributedFormation::AllRedis => {
             Box::pin(run_all_redis_executor(shutdown.clone()))
         }
-        Commands::Conductor => Box::pin(run_conductor(shutdown.clone())),
+        Commands::Conductor => Box::pin(run_conductor(
+            shutdown.clone(),
+            liveness_deadlines.expect("distributed Conductor resolved liveness role"),
+        )),
         Commands::Api => Box::pin(run_api(shutdown.clone())),
         Commands::Executor => Box::pin(run_executor()),
         Commands::Tenant { command } => Box::pin(tenant_cmd::run(command)),
@@ -460,8 +496,10 @@ async fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cli, Commands, DistributedFormation};
+    use super::{project_liveness_deadlines, Cli, Commands, DistributedFormation};
     use clap::Parser as _;
+    use tickr::formation::{resolve_formation, FormationSelection};
+    use tickr_conductor::relay::LivenessDeadlineSelection;
 
     #[test]
     fn distributed_roots_accept_explicit_all_redis_selection() {
@@ -480,5 +518,29 @@ mod tests {
     fn omitted_distributed_selection_remains_all_nats() {
         let cli = Cli::try_parse_from(["tickr-cli", "api"]).expect("default API command");
         assert_eq!(cli.distributed_formation, DistributedFormation::AllNats);
+    }
+
+    #[test]
+    fn admitted_liveness_role_projects_exactly_one_runtime_selection() {
+        for (formation, expected) in [
+            (
+                FormationSelection::all_nats(),
+                LivenessDeadlineSelection::AllNatsPickupDeadlines,
+            ),
+            (
+                FormationSelection::all_redis(),
+                LivenessDeadlineSelection::RoleOwned,
+            ),
+            (
+                FormationSelection::lite_local(),
+                LivenessDeadlineSelection::RoleOwned,
+            ),
+        ] {
+            let admitted = resolve_formation(&formation).expect("formation admits");
+            assert_eq!(
+                project_liveness_deadlines(admitted).expect("liveness role projects"),
+                expected
+            );
+        }
     }
 }

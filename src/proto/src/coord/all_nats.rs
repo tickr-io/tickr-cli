@@ -8,7 +8,7 @@ use crate::coord::log_stream::{
     content_digest, LogExit, LogRecordIdentity, LogStreamIdentity, LogTerminal, PreAcceptanceGap,
     ReplayedLogRecord,
 };
-use serde::{Deserialize, Serialize};
+use serde::{de::Error as _, Deserialize, Deserializer, Serialize};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -56,6 +56,75 @@ pub struct TaskCancellationRecord {
     pub acknowledgement: Option<Vec<u8>>,
     pub acknowledgement_enqueued: bool,
 }
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LivenessArmState {
+    Unarmed,
+    Preparing,
+    Armed,
+}
+
+impl<'de> Deserialize<'de> for LivenessArmState {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Legacy(bool),
+            Current(String),
+        }
+
+        match Repr::deserialize(deserializer)? {
+            Repr::Legacy(false) => Ok(Self::Unarmed),
+            Repr::Legacy(true) => Ok(Self::Armed),
+            Repr::Current(value) => match value.as_str() {
+                "unarmed" => Ok(Self::Unarmed),
+                "preparing" => Ok(Self::Preparing),
+                "armed" => Ok(Self::Armed),
+                _ => Err(D::Error::custom(format!(
+                    "unknown liveness arm state `{value}`"
+                ))),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceAckState {
+    Pending,
+    Prepared,
+    Completed,
+}
+
+impl<'de> Deserialize<'de> for SourceAckState {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Legacy(bool),
+            Current(String),
+        }
+
+        match Repr::deserialize(deserializer)? {
+            Repr::Legacy(false) => Ok(Self::Pending),
+            Repr::Legacy(true) => Ok(Self::Completed),
+            Repr::Current(value) => match value.as_str() {
+                "pending" => Ok(Self::Pending),
+                "prepared" => Ok(Self::Prepared),
+                "completed" => Ok(Self::Completed),
+                _ => Err(D::Error::custom(format!(
+                    "unknown source acknowledgement state `{value}`"
+                ))),
+            },
+        }
+    }
+}
 
 /// Durable all-NATS pickup, liveness, and outcome evidence.
 ///
@@ -71,8 +140,8 @@ pub struct TaskPickupRecord {
     pub liveness_deadline_ms: i64,
     pub assigned_event: Vec<u8>,
     pub assigned_staged: bool,
-    pub liveness_armed: bool,
-    pub source_completed: bool,
+    pub liveness_armed: LivenessArmState,
+    pub source_completed: SourceAckState,
     pub started_event: Option<Vec<u8>>,
     pub terminal: Option<ElectedAttemptOutcome>,
     pub rejected_reason: Option<String>,
@@ -95,8 +164,19 @@ impl TaskPickupRecord {
             && self.terminal.is_none()
     }
 
+    pub fn needs_active_reconciliation(&self) -> bool {
+        self.rejected_reason.is_none()
+            && match &self.terminal {
+                None => matches!(
+                    self.liveness_armed,
+                    LivenessArmState::Preparing | LivenessArmState::Armed
+                ),
+                Some(terminal) => !terminal.event_enqueued,
+            }
+    }
+
     pub fn liveness_is_due(&self, server_time_ms: i64) -> bool {
-        self.liveness_armed
+        self.liveness_armed == LivenessArmState::Armed
             && self.rejected_reason.is_none()
             && self.terminal.is_none()
             && self.liveness_deadline_ms <= server_time_ms
@@ -167,10 +247,15 @@ pub const TASK_DISPATCH_STREAM: &str = "TICKR_ALL_NATS_V2_TASK_DISPATCH";
 pub const TASK_DISPATCH_SUBJECT: &str = "tickr.all_nats.v2.task_dispatch.work";
 pub const TASK_DISPATCH_CONSUMER: &str = "tickr-all-nats-v2-task-dispatch";
 pub const TASK_PICKUP_BUCKET: &str = "TICKR_ALL_NATS_V2_TASK_PICKUP_HANDOFF";
+pub const TASK_PICKUP_ACTIVE_BUCKET: &str = "TICKR_ALL_NATS_V2_TASK_PICKUP_ACTIVE";
+pub const TASK_PICKUP_ACTIVE_BOOTSTRAP_KEY: &str = "active-index-v1";
+pub const TASK_PICKUP_CLOCK_KEY: &str = "watchdog.clock";
+pub const TASK_PICKUP_ACTIVE_MARKER_TTL: Duration = Duration::from_secs(30);
 
 pub const TASK_EVENT_STREAM: &str = "TICKR_ALL_NATS_V2_TASK_EVENTS";
 pub const TASK_EVENT_SUBJECT: &str = "tickr.all_nats.v2.task_events.work";
 pub const TASK_EVENT_CONSUMER: &str = "tickr-all-nats-v2-task-events";
+pub const TASK_EVENT_DEDUP_WINDOW: Duration = Duration::from_secs(120);
 
 pub const TASK_CANCEL_STREAM: &str = "TICKR_ALL_NATS_V2_TASK_CANCELLATION";
 pub const TASK_CANCEL_SUBJECT: &str = "tickr.all_nats.v2.task_cancellation.requests";
@@ -346,12 +431,110 @@ pub const CONSUMER_NAMES: [&str; 7] = [
 ];
 
 /// Static KV buckets admitted before any all-NATS runtime claim or listener.
-pub const KV_BUCKET_NAMES: [&str; 7] = [
+pub const KV_BUCKET_NAMES: [&str; 8] = [
     FORMATION_IDENTITY_BUCKET,
     DEFAULT_SCOPE_BUCKET,
     INGRESS_IDEMPOTENCY_BUCKET,
     LIVENESS_BUCKET,
     TASK_PICKUP_BUCKET,
+    TASK_PICKUP_ACTIVE_BUCKET,
     COMPACTION_STAGING_BUCKET,
     COMPONENT_LIVENESS_BUCKET,
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        AttemptOutcome, ElectedAttemptOutcome, LivenessArmState, SourceAckState, TaskPickupRecord,
+    };
+
+    fn record(arm: LivenessArmState) -> TaskPickupRecord {
+        TaskPickupRecord {
+            dispatch_key: "dispatch.1".to_owned(),
+            payload: vec![1],
+            pickup_generation: 1,
+            owner: "executor".to_owned(),
+            liveness_deadline_ms: 1,
+            assigned_event: vec![2],
+            assigned_staged: true,
+            liveness_armed: arm,
+            source_completed: SourceAckState::Completed,
+            started_event: Some(vec![3]),
+            terminal: None,
+            rejected_reason: None,
+        }
+    }
+
+    #[test]
+    fn legacy_boolean_states_decode_at_the_same_fields() {
+        let mut value = serde_json::to_value(record(LivenessArmState::Unarmed)).unwrap();
+        value["liveness_armed"] = serde_json::json!(true);
+        value["source_completed"] = serde_json::json!(false);
+        let decoded: TaskPickupRecord = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.liveness_armed, LivenessArmState::Armed);
+        assert_eq!(decoded.source_completed, SourceAckState::Pending);
+
+        let mut value = serde_json::to_value(record(LivenessArmState::Armed)).unwrap();
+        value["liveness_armed"] = serde_json::json!(false);
+        value["source_completed"] = serde_json::json!(true);
+        let decoded: TaskPickupRecord = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.liveness_armed, LivenessArmState::Unarmed);
+        assert_eq!(decoded.source_completed, SourceAckState::Completed);
+    }
+
+    #[test]
+    fn active_reconciliation_predicate_has_one_truth_table() {
+        let mut cases = vec![
+            ("unarmed live", record(LivenessArmState::Unarmed), false),
+            ("preparing live", record(LivenessArmState::Preparing), true),
+            ("armed live", record(LivenessArmState::Armed), true),
+        ];
+
+        let mut rejected = record(LivenessArmState::Armed);
+        rejected.rejected_reason = Some("poison".to_owned());
+        cases.push(("rejected", rejected, false));
+
+        for outcome in [
+            AttemptOutcome::ProcessExitedSuccess,
+            AttemptOutcome::ProcessExitedFailure,
+            AttemptOutcome::ProcessSetupFailed,
+            AttemptOutcome::LivenessExpired,
+        ] {
+            for event_enqueued in [false, true] {
+                let mut terminal = record(LivenessArmState::Armed);
+                terminal.terminal = Some(ElectedAttemptOutcome {
+                    outcome,
+                    event: vec![4],
+                    event_enqueued,
+                });
+                cases.push((
+                    if event_enqueued {
+                        "staged required terminal"
+                    } else {
+                        "unstaged required terminal"
+                    },
+                    terminal,
+                    !event_enqueued,
+                ));
+            }
+        }
+
+        for outcome in [
+            AttemptOutcome::CancellationKilled,
+            AttemptOutcome::CancellationAlreadyExited,
+            AttemptOutcome::CancellationNoProcess,
+        ] {
+            let mut terminal = record(LivenessArmState::Armed);
+            terminal.terminal = Some(ElectedAttemptOutcome {
+                outcome,
+                event: Vec::new(),
+                event_enqueued: true,
+            });
+            cases.push(("cancellation terminal", terminal, false));
+        }
+
+        for (name, record, expected) in cases {
+            assert_eq!(record.needs_active_reconciliation(), expected, "{name}");
+        }
+    }
+}

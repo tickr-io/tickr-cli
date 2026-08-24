@@ -9,14 +9,14 @@ use chrono::{DateTime, Duration, Utc};
 use futures::StreamExt;
 use tickr_proto::coord::all_nats::{
     AttemptOutcome as NatsAttemptOutcome, ElectedAttemptOutcome as NatsElectedAttemptOutcome,
-    ElectionDecision, TaskCancellationReconciliation, TaskCancellationRecord, TaskPickupRecord,
+    ElectionDecision, LivenessArmState, SourceAckState, TaskCancellationReconciliation,
+    TaskCancellationRecord, TaskPickupRecord, TASK_PICKUP_ACTIVE_BUCKET,
 };
 use tickr_proto::coord::{
     liveness_key, TaskEventFuture, TaskEventWriter, LIVENESS_BUCKET, TASK_CANCEL_ACK_SUBJECT,
     TASK_EVENT_STREAM, TASK_EVENT_SUBJECT,
 };
 use tokio::sync::Mutex;
-use uuid::Uuid;
 
 use crate::local_pickup::{
     CancellationReconciliation, ClaimLocalPickup, ClaimWriteError, ElectedAttemptOutcome,
@@ -24,7 +24,7 @@ use crate::local_pickup::{
     SafeAttemptOutcomeHandoff, SafeCancellationFence, SafeCancellationRole, SafeLivenessWatchdog,
     SafePickupWriter, TerminalElection,
 };
-use crate::wire::{decode_dispatch, encode_unhealthy_task_event, CancelRequest};
+use crate::wire::{decode_dispatch, CancelRequest};
 
 const MESSAGE_ID_HEADER: &str = "Nats-Msg-Id";
 const PICKUP_BUCKET: &str = tickr_proto::coord::all_nats::TASK_PICKUP_BUCKET;
@@ -109,6 +109,7 @@ pub struct NatsPickupHandoff {
     js: jetstream::Context,
     task_events: Arc<dyn TaskEventWriter>,
     pickup: kv::Store,
+    active: kv::Store,
     liveness: Option<kv::Store>,
     source: Arc<Mutex<jetstream::Message>>,
     dispatch_key: String,
@@ -145,10 +146,16 @@ impl NatsPickupHandoff {
             .map_err(|error| format!("read TaskDispatch delivery identity: {error}"))?;
         let dispatch_key = format!("dispatch.{}", info.stream_sequence);
         let payload = message.payload.to_vec();
+        let js = jetstream::new(nats.clone());
+        let active = js
+            .get_key_value(TASK_PICKUP_ACTIVE_BUCKET)
+            .await
+            .map_err(|error| format!("open all-NATS active pickup index: {error}"))?;
         Ok(Self {
-            js: jetstream::new(nats.clone()),
+            js,
             task_events,
             pickup,
+            active,
             liveness,
             source: Arc::new(Mutex::new(message)),
             dispatch_key,
@@ -214,8 +221,8 @@ impl NatsPickupHandoff {
             liveness_deadline_ms: 0,
             assigned_event: Vec::new(),
             assigned_staged: false,
-            liveness_armed: false,
-            source_completed: false,
+            liveness_armed: LivenessArmState::Unarmed,
+            source_completed: SourceAckState::Pending,
             started_event: None,
             terminal: Some(NatsElectedAttemptOutcome {
                 outcome: NatsAttemptOutcome::CancellationNoProcess,
@@ -244,13 +251,7 @@ impl NatsPickupHandoff {
                 )
                 .await;
         }
-        if !pickup.source_completed {
-            self.acknowledge_source().await?;
-            if let Some((mut current, revision, _)) = self.load().await? {
-                current.source_completed = true;
-                self.update_record(&current, revision).await?;
-            }
-        }
+        self.complete_source_ack().await?;
         Ok(true)
     }
 
@@ -273,6 +274,75 @@ impl NatsPickupHandoff {
             .await
             .map(|_| ())
             .map_err(|error| format!("update pickup operation `{}`: {error}", self.dispatch_key))
+    }
+    async fn ensure_active(&self, record: &TaskPickupRecord) -> Result<(), String> {
+        if !record.needs_active_reconciliation() {
+            return Err("pickup record does not require active reconciliation".to_owned());
+        }
+        self.active
+            .put(
+                &self.dispatch_key,
+                record.pickup_generation.to_string().into(),
+            )
+            .await
+            .map(|_| ())
+            .map_err(|error| format!("index active pickup `{}`: {error}", self.dispatch_key))
+    }
+
+    async fn complete_source_ack(&self) -> Result<(), String> {
+        let mut prepared = false;
+        for _ in 0..OUTCOME_ELECTION_RETRIES {
+            let Some((mut record, revision, _)) = self.load().await? else {
+                return Err(format!(
+                    "pickup operation `{}` is missing",
+                    self.dispatch_key
+                ));
+            };
+            match record.source_completed {
+                SourceAckState::Completed => return Ok(()),
+                SourceAckState::Prepared => {
+                    prepared = true;
+                    break;
+                }
+                SourceAckState::Pending => {
+                    record.source_completed = SourceAckState::Prepared;
+                    if self.update_record(&record, revision).await.is_ok() {
+                        prepared = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !prepared {
+            return Err(format!(
+                "TaskDispatch source preparation kept losing pickup CAS for `{}`",
+                self.dispatch_key
+            ));
+        }
+
+        self.acknowledge_source().await?;
+        for _ in 0..OUTCOME_ELECTION_RETRIES {
+            let Some((mut record, revision, _)) = self.load().await? else {
+                return Ok(());
+            };
+            match record.source_completed {
+                SourceAckState::Completed => return Ok(()),
+                SourceAckState::Prepared => {
+                    record.source_completed = SourceAckState::Completed;
+                    if self.update_record(&record, revision).await.is_ok() {
+                        return Ok(());
+                    }
+                }
+                SourceAckState::Pending => {
+                    return Err("TaskDispatch source acknowledgement lost prepared evidence".into());
+                }
+            }
+        }
+        eprintln!(
+            "TaskDispatch source acknowledged with Prepared evidence retained for `{}`",
+            self.dispatch_key
+        );
+        Ok(())
     }
 
     async fn publish_event(&self, kind: &str, payload: &[u8]) -> Result<(), String> {
@@ -305,23 +375,52 @@ impl NatsPickupHandoff {
         timeout: Duration,
         arm: bool,
     ) -> Result<Option<LocalPickupClaim>, String> {
-        let Some((mut record, revision, server_time)) = self.load().await? else {
-            return Ok(None);
-        };
-        if !record.matches(claim) || !record.assigned_staged {
-            return Ok(None);
-        }
-        record.liveness_deadline_ms = (server_time + timeout).timestamp_millis();
-        record.liveness_armed |= arm;
-        self.update_record(&record, revision).await?;
+        for _ in 0..OUTCOME_ELECTION_RETRIES {
+            let Some((mut record, revision, server_time)) = self.load().await? else {
+                return Ok(None);
+            };
+            if !record.matches(claim) || (arm && !record.assigned_staged) {
+                return Ok(None);
+            }
+            if !arm {
+                record.liveness_deadline_ms = (server_time + timeout).timestamp_millis();
+                if self.update_record(&record, revision).await.is_ok() {
+                    return Ok(Some(record.claim()));
+                }
+                continue;
+            }
 
-        let Some((record, _, _)) = self.load().await? else {
-            return Ok(None);
-        };
-        if !record.matches(claim) {
-            return Ok(None);
-        }
-        if arm {
+            match record.liveness_armed {
+                LivenessArmState::Unarmed => {
+                    record.liveness_deadline_ms = (server_time + timeout).timestamp_millis();
+                    record.liveness_armed = LivenessArmState::Preparing;
+                    if self.update_record(&record, revision).await.is_err() {
+                        continue;
+                    }
+                    continue;
+                }
+                LivenessArmState::Preparing => {
+                    self.ensure_active(&record).await?;
+                    record.liveness_armed = LivenessArmState::Armed;
+                    if self.update_record(&record, revision).await.is_err() {
+                        continue;
+                    }
+                }
+                LivenessArmState::Armed => {
+                    self.ensure_active(&record).await?;
+                    record.liveness_deadline_ms = (server_time + timeout).timestamp_millis();
+                    if self.update_record(&record, revision).await.is_err() {
+                        continue;
+                    }
+                }
+            }
+
+            let Some((record, _, _)) = self.load().await? else {
+                return Ok(None);
+            };
+            if !record.matches(claim) || record.liveness_armed != LivenessArmState::Armed {
+                return Ok(None);
+            }
             if self.liveness.is_some() {
                 let task = decode_dispatch(&record.payload).map_err(|error| {
                     format!("decode claimed TaskDispatch for liveness: {error}")
@@ -352,8 +451,12 @@ impl NatsPickupHandoff {
                     eprintln!("{error}; durable pickup deadline remains authoritative");
                 }
             }
+            return Ok(Some(record.claim()));
         }
-        Ok(Some(record.claim()))
+        Err(format!(
+            "pickup deadline update kept losing generation CAS for `{}`",
+            self.dispatch_key
+        ))
     }
 
     async fn acknowledge_source(&self) -> Result<(), String> {
@@ -370,18 +473,12 @@ impl NatsPickupHandoff {
             if record.terminal.is_none() {
                 return Err("cancellation fence is awaiting terminal reconciliation".to_owned());
             }
-            self.acknowledge_source().await?;
-            if !record.source_completed {
-                if let Some((mut current, revision, _)) = self.load().await? {
-                    current.source_completed = true;
-                    self.update_record(&current, revision).await?;
-                }
-            }
+            self.complete_source_ack().await?;
             return Ok(());
         }
         if record.rejected_reason.is_none() {
             let record = self.ensure_assigned_staged().await?;
-            if !record.liveness_armed {
+            if record.liveness_armed != LivenessArmState::Armed {
                 let claim = record.claim();
                 let timeout = Duration::milliseconds(
                     (record.liveness_deadline_ms - Utc::now().timestamp_millis()).max(1),
@@ -389,12 +486,7 @@ impl NatsPickupHandoff {
                 let _ = self.set_server_deadline(&claim, timeout, true).await?;
             }
         }
-        self.acknowledge_source().await?;
-        if let Some((mut current, revision, _)) = self.load().await? {
-            current.source_completed = true;
-            let _ = self.update_record(&current, revision).await;
-        }
-        Ok(())
+        self.complete_source_ack().await
     }
 
     pub async fn stage_started(
@@ -407,8 +499,8 @@ impl NatsPickupHandoff {
         };
         if !record.matches(claim)
             || !record.assigned_staged
-            || !record.liveness_armed
-            || !record.source_completed
+            || record.liveness_armed != LivenessArmState::Armed
+            || record.source_completed != SourceAckState::Completed
         {
             return Ok(false);
         }
@@ -472,7 +564,6 @@ impl NatsPickupHandoff {
 }
 
 const OUTCOME_ELECTION_RETRIES: usize = 8;
-const OUTCOME_SWEEP_SCAN_LIMIT: usize = 64;
 
 #[derive(Clone)]
 pub struct NatsOutcomeElection {
@@ -519,46 +610,6 @@ impl NatsOutcomeElection {
             .map(|_| ())
             .map_err(|error| format!("update pickup outcome `{key}`: {error}"))
     }
-
-    pub async fn server_time(&self) -> Result<DateTime<Utc>, String> {
-        let key = format!("watchdog.clock.{}", Uuid::new_v4().simple());
-        self.pickup
-            .put(&key, Vec::new().into())
-            .await
-            .map_err(|error| format!("write NATS server-time probe: {error}"))?;
-        let entry = self
-            .pickup
-            .entry(&key)
-            .await
-            .map_err(|error| format!("read NATS server-time probe: {error}"))?
-            .ok_or_else(|| "NATS server-time probe disappeared".to_owned())?;
-        let _ = self.pickup.delete(&key).await;
-        let millis = i64::try_from(entry.created.unix_timestamp_nanos() / 1_000_000)
-            .map_err(|_| "NATS server time does not fit DateTime<Utc>".to_owned())?;
-        DateTime::from_timestamp_millis(millis)
-            .ok_or_else(|| "NATS server time does not fit DateTime<Utc>".to_owned())
-    }
-
-    pub async fn sweep_one_due(
-        &self,
-    ) -> Result<Option<(LocalPickupClaim, TerminalElection)>, String> {
-        let server_time = self.server_time().await?;
-        let Some(due) = self.select_due_liveness(server_time).await? else {
-            return Ok(None);
-        };
-        let task = decode_dispatch(&due.payload)
-            .map_err(|error| format!("decode due claimed TaskDispatch: {error}"))?;
-        let event = encode_unhealthy_task_event(&task);
-        let election = self
-            .elect_terminal(
-                &due.claim,
-                LocalAttemptOutcome::LivenessExpired,
-                &event,
-                server_time,
-            )
-            .await?;
-        Ok(Some((due.claim, election)))
-    }
 }
 
 fn to_nats_outcome(outcome: LocalAttemptOutcome) -> NatsAttemptOutcome {
@@ -591,38 +642,6 @@ fn from_nats_outcome(outcome: NatsAttemptOutcome) -> LocalAttemptOutcome {
 
 #[async_trait::async_trait]
 impl SafeAttemptOutcomeHandoff for NatsOutcomeElection {
-    async fn select_due_liveness(
-        &self,
-        now: DateTime<Utc>,
-    ) -> Result<Option<crate::local_pickup::DueLocalPickup>, String> {
-        let mut keys = self
-            .pickup
-            .keys()
-            .await
-            .map_err(|error| format!("list all-NATS pickup deadlines: {error}"))?;
-        let mut scanned = 0;
-        while scanned < OUTCOME_SWEEP_SCAN_LIMIT {
-            let Some(key) = keys.next().await else {
-                break;
-            };
-            let key = key.map_err(|error| format!("scan all-NATS pickup deadline: {error}"))?;
-            if !key.starts_with("dispatch.") {
-                continue;
-            }
-            scanned += 1;
-            let Some((record, _, _)) = self.load(&key).await? else {
-                continue;
-            };
-            if record.liveness_is_due(now.timestamp_millis()) {
-                return Ok(Some(crate::local_pickup::DueLocalPickup {
-                    claim: record.claim(),
-                    payload: record.payload,
-                }));
-            }
-        }
-        Ok(None)
-    }
-
     async fn register_liveness_failure(
         &self,
         claim: &LocalPickupClaim,
@@ -731,18 +750,14 @@ impl SafePickupWriter for NatsPickupHandoff {
             liveness_deadline_ms: 0,
             assigned_event: Vec::new(),
             assigned_staged: false,
-            liveness_armed: false,
-            source_completed: false,
+            liveness_armed: LivenessArmState::Unarmed,
+            source_completed: SourceAckState::Pending,
             started_event: None,
             terminal: None,
             rejected_reason: Some(reason.to_owned()),
         };
         self.create_record(&record).await?;
-        self.acknowledge_source().await?;
-        if let Some((mut current, revision, _)) = self.load().await? {
-            current.source_completed = true;
-            let _ = self.update_record(&current, revision).await;
-        }
+        self.complete_source_ack().await?;
         Ok(true)
     }
 
@@ -776,8 +791,8 @@ impl SafePickupWriter for NatsPickupHandoff {
             liveness_deadline_ms: input.liveness_deadline.timestamp_millis(),
             assigned_event: input.assigned_event.to_vec(),
             assigned_staged: false,
-            liveness_armed: false,
-            source_completed: false,
+            liveness_armed: LivenessArmState::Unarmed,
+            source_completed: SourceAckState::Pending,
             started_event: None,
             terminal: None,
             rejected_reason: None,
@@ -847,7 +862,7 @@ impl SafePickupWriter for NatsPickupHandoff {
         Ok(record.matches(claim)
             && record.assigned_event == assigned_event
             && record.assigned_staged
-            && record.liveness_armed)
+            && record.liveness_armed == LivenessArmState::Armed)
     }
 
     async fn complete_source(&self, claim: &LocalPickupClaim) -> Result<bool, String> {
@@ -857,16 +872,13 @@ impl SafePickupWriter for NatsPickupHandoff {
         let Some((record, _, _)) = self.load().await? else {
             return Ok(false);
         };
-        if !record.matches(claim) || !record.assigned_staged || !record.liveness_armed {
+        if !record.matches(claim)
+            || !record.assigned_staged
+            || record.liveness_armed != LivenessArmState::Armed
+        {
             return Ok(false);
         }
-        self.acknowledge_source().await?;
-        if let Some((mut current, revision, _)) = self.load().await? {
-            if current.matches(claim) {
-                current.source_completed = true;
-                self.update_record(&current, revision).await?;
-            }
-        }
+        self.complete_source_ack().await?;
         Ok(true)
     }
 
@@ -895,13 +907,6 @@ impl SafePickupWriter for NatsPickupHandoff {
 
 #[async_trait::async_trait]
 impl SafeAttemptOutcomeHandoff for NatsPickupHandoff {
-    async fn select_due_liveness(
-        &self,
-        now: DateTime<Utc>,
-    ) -> Result<Option<crate::local_pickup::DueLocalPickup>, String> {
-        self.outcome_election().select_due_liveness(now).await
-    }
-
     async fn register_liveness_failure(
         &self,
         claim: &LocalPickupClaim,
@@ -941,7 +946,9 @@ impl SafeLivenessWatchdog for NatsPickupHandoff {
         Ok(self
             .load()
             .await?
-            .map(|(record, _, _)| record.matches(claim) && record.liveness_armed)
+            .map(|(record, _, _)| {
+                record.matches(claim) && record.liveness_armed == LivenessArmState::Armed
+            })
             .unwrap_or(false))
     }
 
@@ -956,13 +963,6 @@ impl SafeLivenessWatchdog for NatsPickupHandoff {
         now: DateTime<Utc>,
     ) -> Result<bool, String> {
         SafePickupWriter::renew_liveness(self, claim, deadline, now).await
-    }
-
-    async fn select_due_liveness(
-        &self,
-        now: DateTime<Utc>,
-    ) -> Result<Option<crate::local_pickup::DueLocalPickup>, String> {
-        SafeAttemptOutcomeHandoff::select_due_liveness(self, now).await
     }
 
     async fn register_liveness_failure(

@@ -33,8 +33,9 @@ use tickr::{
 use tickr_executor::local_pickup::{
     prepare_pickup, LocalAttemptOutcome, LocalExecutorCapacity, LocalPickupClaim,
     NoopPickupCheckpoint, PickupBoundary, PickupCheckpoint, PickupOutcome, PickupPreparation,
-    SafeAttemptOutcomeHandoff, SafeHandoffCoordinator, SafeLivenessWatchdog, SafePickupExecutor,
-    SafePickupWriter, TaskProcessLauncher, TerminalElection,
+    SafeAttemptOutcomeHandoff, SafeHandoffCoordinator, SafeLivenessDeadlineSource,
+    SafeLivenessWatchdog, SafePickupExecutor, SafePickupWriter, TaskProcessLauncher,
+    TerminalElection,
 };
 use tickr_proto::{coord::TaskDispatchPublisher, task as tc};
 use tokio::process::{Child, Command};

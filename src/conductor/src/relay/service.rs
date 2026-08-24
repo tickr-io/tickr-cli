@@ -15,11 +15,17 @@ use async_nats::HeaderMap;
 use async_stream;
 use futures::{Stream, StreamExt};
 use prost::Message;
+use std::collections::{BTreeMap, Bound};
 use std::error::Error as StdError;
+use std::future::Future;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tickr_proto::codec::compaction::decode_envelope;
-use tickr_proto::coord::all_nats::{ElectionDecision, TaskPickupRecord, TASK_PICKUP_BUCKET};
+use tickr_proto::coord::all_nats::{
+    ElectionDecision, TaskPickupRecord, FORMATION_IDENTITY_BUCKET,
+    TASK_PICKUP_ACTIVE_BOOTSTRAP_KEY, TASK_PICKUP_ACTIVE_BUCKET, TASK_PICKUP_BUCKET,
+    TASK_PICKUP_CLOCK_KEY,
+};
 use tickr_proto::coord::{
     CompactionStaging, TaskCancellationAckConsumer, TaskCancellationAckDelivery,
     TaskCancellationFuture, TaskCancellationPublisher, TaskDispatchFuture, TaskDispatchPublisher,
@@ -50,6 +56,22 @@ const LOOKUP_INTEGRITY_RETRY_DELAY: Duration = Duration::from_secs(5);
 const OUTCOME_SWEEP_BATCH: usize = 64;
 const OUTCOME_ELECTION_RETRIES: usize = 8;
 const MESSAGE_ID_HEADER: &str = "Nats-Msg-Id";
+const RECONCILIATION_TIMEOUT_ENV: &str = "TICKR_NATS_RECONCILIATION_TIMEOUT_MS";
+const DEFAULT_RECONCILIATION_TIMEOUT_MS: u64 = 5_000;
+const RECONCILIATION_WAKE_INTERVAL: Duration = Duration::from_millis(50);
+const RECONCILIATION_SAFETY_INTERVAL: Duration = Duration::from_secs(1);
+const ACTIVE_INDEX_WATCHER_INACTIVE_THRESHOLD: Duration = Duration::from_secs(30);
+const KV_OPERATION_HEADER: &str = "KV-Operation";
+
+static RECONCILIATION_TIMEOUT: LazyLock<Duration> = LazyLock::new(|| {
+    Duration::from_millis(
+        std::env::var(RECONCILIATION_TIMEOUT_ENV)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(DEFAULT_RECONCILIATION_TIMEOUT_MS),
+    )
+});
 
 #[derive(Debug, thiserror::Error, Clone, Copy, PartialEq, Eq)]
 enum RelayEstablishmentError {
@@ -1356,18 +1378,34 @@ pub async fn liveness_marker_consumer(
     Ok(consumer)
 }
 
+async fn reconciliation_nats<T, E, F>(operation: &str, future: F) -> Result<T>
+where
+    F: Future<Output = std::result::Result<T, E>>,
+    E: std::fmt::Display,
+{
+    tokio::time::timeout(*RECONCILIATION_TIMEOUT, future)
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "reconciliation timed out: {operation} after {:?}",
+                *RECONCILIATION_TIMEOUT
+            )
+        })?
+        .map_err(|error| anyhow::anyhow!("{operation}: {error}"))
+}
+
 async fn pickup_server_time(pickup: &jetstream::kv::Store) -> Result<i64> {
-    let key = format!("watchdog.clock.{}", Uuid::new_v4().simple());
-    pickup
-        .put(&key, Vec::new().into())
-        .await
-        .map_err(|error| anyhow::anyhow!("write NATS server-time probe: {error}"))?;
-    let entry = pickup
-        .entry(&key)
-        .await
-        .map_err(|error| anyhow::anyhow!("read NATS server-time probe: {error}"))?
-        .ok_or_else(|| anyhow::anyhow!("NATS server-time probe disappeared"))?;
-    let _ = pickup.delete(&key).await;
+    reconciliation_nats(
+        "write stable all-NATS pickup clock",
+        pickup.put(TASK_PICKUP_CLOCK_KEY, Vec::new().into()),
+    )
+    .await?;
+    let entry = reconciliation_nats(
+        "read stable all-NATS pickup clock",
+        pickup.entry(TASK_PICKUP_CLOCK_KEY),
+    )
+    .await?
+    .ok_or_else(|| anyhow::anyhow!("stable all-NATS pickup clock disappeared"))?;
     i64::try_from(entry.created.unix_timestamp_nanos() / 1_000_000)
         .map_err(|_| anyhow::anyhow!("NATS server time does not fit milliseconds"))
 }
@@ -1376,10 +1414,7 @@ async fn load_pickup_record(
     pickup: &jetstream::kv::Store,
     key: &str,
 ) -> Result<Option<(TaskPickupRecord, u64)>> {
-    let Some(entry) = pickup
-        .entry(key)
-        .await
-        .map_err(|error| anyhow::anyhow!("read pickup outcome `{key}`: {error}"))?
+    let Some(entry) = reconciliation_nats("load all-NATS pickup record", pickup.entry(key)).await?
     else {
         return Ok(None);
     };
@@ -1396,11 +1431,52 @@ async fn update_pickup_record(
 ) -> Result<()> {
     let bytes = serde_json::to_vec(record)
         .map_err(|error| anyhow::anyhow!("encode pickup outcome `{key}`: {error}"))?;
-    pickup
-        .update(key, bytes.into(), revision)
-        .await
-        .map(|_| ())
-        .map_err(|error| anyhow::anyhow!("update pickup outcome `{key}`: {error}"))
+    reconciliation_nats(
+        "conditionally update all-NATS pickup record",
+        pickup.update(key, bytes.into(), revision),
+    )
+    .await
+    .map(|_| ())
+}
+
+async fn put_active_generation(
+    active: &jetstream::kv::Store,
+    key: &str,
+    generation: i64,
+) -> Result<()> {
+    reconciliation_nats(
+        "put all-NATS active pickup generation",
+        active.put(key, generation.to_string().into()),
+    )
+    .await
+    .map(|_| ())
+}
+
+async fn delete_active_generation(
+    active: &jetstream::kv::Store,
+    key: &str,
+    generation: i64,
+) -> Result<()> {
+    let Some(entry) = reconciliation_nats(
+        "read all-NATS active pickup generation before cleanup",
+        active.entry(key),
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+    if std::str::from_utf8(&entry.value)
+        .ok()
+        .and_then(|value| value.parse::<i64>().ok())
+        != Some(generation)
+    {
+        return Ok(());
+    }
+    reconciliation_nats(
+        "delete settled all-NATS active pickup generation",
+        active.delete(key),
+    )
+    .await
 }
 
 fn unhealthy_event(record: &TaskPickupRecord) -> Result<Vec<u8>> {
@@ -1422,43 +1498,57 @@ fn unhealthy_event(record: &TaskPickupRecord) -> Result<Vec<u8>> {
 async fn reconcile_pickup_outcome(
     task_events: &dyn TaskEventWriter,
     pickup: &jetstream::kv::Store,
+    active: &jetstream::kv::Store,
     key: &str,
+    generation: i64,
     server_time_ms: i64,
-) -> Result<()> {
+) -> Result<bool> {
     let Some((mut record, revision)) = load_pickup_record(pickup, key).await? else {
-        return Ok(());
+        delete_active_generation(active, key, generation).await?;
+        return Ok(false);
     };
+    if record.pickup_generation != generation {
+        delete_active_generation(active, key, generation).await?;
+        return Ok(false);
+    }
+    if !record.needs_active_reconciliation() {
+        delete_active_generation(active, key, generation).await?;
+        return Ok(false);
+    }
     if record.liveness_is_due(server_time_ms) {
         let event = unhealthy_event(&record)?;
-        match record.elect_due_liveness(server_time_ms, &event) {
-            ElectionDecision::Won => {
-                if update_pickup_record(pickup, key, &record, revision)
-                    .await
-                    .is_err()
-                {
-                    return Ok(());
-                }
-            }
-            ElectionDecision::Settled(_) | ElectionDecision::Rejected => {}
+        if record.elect_due_liveness(server_time_ms, &event) == ElectionDecision::Won
+            && update_pickup_record(pickup, key, &record, revision)
+                .await
+                .is_err()
+        {
+            return Ok(true);
         }
     }
 
     for _ in 0..OUTCOME_ELECTION_RETRIES {
         let Some((mut record, revision)) = load_pickup_record(pickup, key).await? else {
-            return Ok(());
+            delete_active_generation(active, key, generation).await?;
+            return Ok(false);
         };
-        let Some(elected) = record.terminal.as_mut() else {
-            return Ok(());
-        };
-        if elected.event_enqueued {
-            return Ok(());
+        if record.pickup_generation != generation {
+            delete_active_generation(active, key, generation).await?;
+            return Ok(false);
         }
+        if !record.needs_active_reconciliation() {
+            delete_active_generation(active, key, generation).await?;
+            return Ok(false);
+        }
+        let Some(elected) = record.terminal.as_mut() else {
+            return Ok(true);
+        };
         let event = elected.event.clone();
         let identity = format!("{}.terminal", record.dispatch_key);
-        task_events
-            .stage(&identity, &event)
-            .await
-            .map_err(|error| anyhow::anyhow!("stage elected terminal TaskEvent: {error}"))?;
+        reconciliation_nats(
+            "stage elected all-NATS terminal TaskEvent",
+            task_events.stage(&identity, &event),
+        )
+        .await?;
         record
             .terminal
             .as_mut()
@@ -1468,7 +1558,8 @@ async fn reconcile_pickup_outcome(
             .await
             .is_ok()
         {
-            return Ok(());
+            delete_active_generation(active, key, generation).await?;
+            return Ok(false);
         }
     }
     Err(anyhow::anyhow!(
@@ -1476,38 +1567,648 @@ async fn reconcile_pickup_outcome(
     ))
 }
 
-async fn sweep_attempt_outcomes_once(
-    task_events: &dyn TaskEventWriter,
-    pickup: &jetstream::kv::Store,
-    keys: &mut jetstream::kv::Keys,
-) -> Result<bool> {
-    let server_time_ms = pickup_server_time(pickup).await?;
-    let mut scanned = 0;
-    while scanned < OUTCOME_SWEEP_BATCH {
-        let Some(key) = keys.next().await else {
-            return Ok(true);
-        };
-        let key = key.map_err(|error| anyhow::anyhow!("scan all-NATS pickup deadline: {error}"))?;
-        if !key.starts_with("dispatch.") {
-            continue;
-        }
-        scanned += 1;
-        if let Err(error) =
-            reconcile_pickup_outcome(task_events, pickup, &key, server_time_ms).await
-        {
-            eprintln!("all-NATS outcome reconciliation failed for `{key}`: {error}");
-        }
+async fn bootstrap_active_index(
+    js: &jetstream::Context,
+    active: &jetstream::kv::Store,
+) -> Result<()> {
+    let identity = reconciliation_nats(
+        "open all-NATS formation identity bucket for active-index bootstrap",
+        js.get_key_value(FORMATION_IDENTITY_BUCKET),
+    )
+    .await?;
+    if reconciliation_nats(
+        "read all-NATS active-index bootstrap marker",
+        identity.get(TASK_PICKUP_ACTIVE_BOOTSTRAP_KEY),
+    )
+    .await?
+    .is_some()
+    {
+        return Ok(());
     }
-    Ok(false)
+
+    let stream = reconciliation_nats(
+        "open all-NATS pickup stream for filtered bootstrap",
+        js.get_stream(format!("KV_{TASK_PICKUP_BUCKET}")),
+    )
+    .await?;
+    let consumer = reconciliation_nats(
+        "create filtered all-NATS active-index bootstrap consumer",
+        stream.create_consumer(jetstream::consumer::push::OrderedConfig {
+            deliver_subject: js.client().new_inbox(),
+            description: Some("all-NATS active-index-v1 bootstrap".to_owned()),
+            filter_subject: format!("$KV.{TASK_PICKUP_BUCKET}.dispatch.>"),
+            deliver_policy: jetstream::consumer::DeliverPolicy::LastPerSubject,
+            ..Default::default()
+        }),
+    )
+    .await?;
+    let pending = consumer.cached_info().num_pending;
+    let consumer_name = consumer.cached_info().name.clone();
+    let mut messages = reconciliation_nats(
+        "open filtered active-index bootstrap delivery",
+        consumer.messages(),
+    )
+    .await?;
+    let scan_result = async {
+        for _ in 0..pending {
+            let message = tokio::time::timeout(*RECONCILIATION_TIMEOUT, messages.next())
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "read filtered active-index bootstrap snapshot exceeded {:?}",
+                        *RECONCILIATION_TIMEOUT
+                    )
+                })?
+                .ok_or_else(|| {
+                    anyhow::anyhow!("filtered active-index bootstrap ended before snapshot barrier")
+                })?
+                .map_err(|error| anyhow::anyhow!("read active-index bootstrap: {error}"))?;
+            if message
+                .headers
+                .as_ref()
+                .and_then(|headers| headers.get(KV_OPERATION_HEADER))
+                .is_some_and(|operation| matches!(operation.as_str(), "DEL" | "PURGE"))
+            {
+                continue;
+            }
+            let record: TaskPickupRecord = serde_json::from_slice(&message.payload)
+                .map_err(|error| anyhow::anyhow!("decode bootstrap pickup record: {error}"))?;
+            if record.needs_active_reconciliation() {
+                put_active_generation(active, &record.dispatch_key, record.pickup_generation)
+                    .await?;
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    let delete_result = reconciliation_nats(
+        "delete filtered all-NATS active-index bootstrap consumer",
+        stream.delete_consumer(&consumer_name),
+    )
+    .await
+    .map(|_| ());
+    scan_result?;
+    delete_result?;
+    reconciliation_nats(
+        "write all-NATS active-index bootstrap completion marker",
+        identity.put(
+            TASK_PICKUP_ACTIVE_BOOTSTRAP_KEY,
+            b"complete".to_vec().into(),
+        ),
+    )
+    .await?;
+    Ok(())
 }
 
-/// Periodically reconcile durable pickup deadlines and enqueue elected terminal
-/// TaskEvents. Per-key TTL markers only accelerate this scan; their identity and
-/// timing never author a verdict. The TaskEvent work queue remains authoritative
-/// until `drain_task_events` acknowledges relay-channel forwarding.
+#[derive(Debug)]
+enum ActiveIndexUpdate {
+    Put(String, i64),
+    Delete(String),
+}
+
+struct ActiveIndexWatcher {
+    stream: jetstream::stream::Stream,
+    consumer_name: String,
+    messages: jetstream::consumer::push::Ordered,
+    prefix: String,
+    initial_pending: u64,
+}
+
+impl ActiveIndexWatcher {
+    async fn create(js: &jetstream::Context) -> Result<Self> {
+        Self::create_with_inactive_threshold(js, ACTIVE_INDEX_WATCHER_INACTIVE_THRESHOLD).await
+    }
+
+    async fn create_with_inactive_threshold(
+        js: &jetstream::Context,
+        inactive_threshold: Duration,
+    ) -> Result<Self> {
+        let stream = reconciliation_nats(
+            "open all-NATS active-index stream for watcher",
+            js.get_stream(format!("KV_{TASK_PICKUP_ACTIVE_BUCKET}")),
+        )
+        .await?;
+        let prefix = format!("$KV.{TASK_PICKUP_ACTIVE_BUCKET}.");
+        let consumer = reconciliation_nats(
+            "create all-NATS active-index watcher",
+            stream.create_consumer(jetstream::consumer::push::OrderedConfig {
+                deliver_subject: js.client().new_inbox(),
+                description: Some("all-NATS active pickup deadline watcher".to_owned()),
+                filter_subject: format!("{prefix}dispatch.>"),
+                deliver_policy: jetstream::consumer::DeliverPolicy::LastPerSubject,
+                ..Default::default()
+            }),
+        )
+        .await?;
+        if inactive_threshold != ACTIVE_INDEX_WATCHER_INACTIVE_THRESHOLD {
+            let mut config = consumer.cached_info().config.clone();
+            config.name = Some(consumer.cached_info().name.clone());
+            config.inactive_threshold = inactive_threshold;
+            reconciliation_nats(
+                "configure all-NATS active-index watcher inactivity",
+                stream.update_consumer(config),
+            )
+            .await?;
+        }
+        let initial_pending = consumer.cached_info().num_pending;
+        let consumer_name = consumer.cached_info().name.clone();
+        let messages = reconciliation_nats(
+            "open all-NATS active-index watcher delivery",
+            consumer.messages(),
+        )
+        .await?;
+        Ok(Self {
+            stream,
+            consumer_name,
+            messages,
+            prefix,
+            initial_pending,
+        })
+    }
+
+    async fn next(&mut self) -> Result<Option<ActiveIndexUpdate>> {
+        let Some(message) = self.messages.next().await else {
+            return Ok(None);
+        };
+        let message = message
+            .map_err(|error| anyhow::anyhow!("read all-NATS active-index watcher: {error}"))?;
+        let key = message
+            .subject
+            .as_str()
+            .strip_prefix(&self.prefix)
+            .ok_or_else(|| anyhow::anyhow!("active-index watcher delivered an alien subject"))?
+            .to_owned();
+        let deleted = message
+            .headers
+            .as_ref()
+            .and_then(|headers| headers.get(KV_OPERATION_HEADER))
+            .is_some_and(|operation| matches!(operation.as_str(), "DEL" | "PURGE"));
+        if deleted {
+            return Ok(Some(ActiveIndexUpdate::Delete(key)));
+        }
+        let generation = std::str::from_utf8(&message.payload)
+            .ok()
+            .and_then(|value| value.parse::<i64>().ok())
+            .ok_or_else(|| anyhow::anyhow!("active-index generation is not a signed integer"))?;
+        Ok(Some(ActiveIndexUpdate::Put(key, generation)))
+    }
+
+    async fn delete(self) -> Result<()> {
+        reconciliation_nats(
+            "delete all-NATS active-index watcher",
+            self.stream.delete_consumer(&self.consumer_name),
+        )
+        .await
+        .map(|_| ())
+    }
+}
+
+fn active_batch(active: &BTreeMap<String, i64>, cursor: &Option<String>) -> Vec<(String, i64)> {
+    if active.is_empty() {
+        return Vec::new();
+    }
+    let mut batch = Vec::with_capacity(OUTCOME_SWEEP_BATCH.min(active.len()));
+    if let Some(cursor) = cursor {
+        batch.extend(
+            active
+                .range((Bound::Excluded(cursor.clone()), Bound::Unbounded))
+                .take(OUTCOME_SWEEP_BATCH)
+                .map(|(key, generation)| (key.clone(), *generation)),
+        );
+    } else {
+        batch.extend(
+            active
+                .iter()
+                .take(OUTCOME_SWEEP_BATCH)
+                .map(|(key, generation)| (key.clone(), *generation)),
+        );
+    }
+    if batch.len() < OUTCOME_SWEEP_BATCH {
+        let remaining = OUTCOME_SWEEP_BATCH - batch.len();
+        let upper = cursor
+            .as_ref()
+            .map_or(Bound::Unbounded, |cursor| Bound::Included(cursor.clone()));
+        batch.extend(
+            active
+                .range((Bound::Unbounded, upper))
+                .take(remaining)
+                .map(|(key, generation)| (key.clone(), *generation)),
+        );
+    }
+    batch
+}
+
+#[cfg(test)]
+mod active_reconciliation_tests {
+    use super::{
+        active_batch, bootstrap_active_index, pickup_server_time, ActiveIndexWatcher, BTreeMap,
+        TaskPickupRecord, ACTIVE_INDEX_WATCHER_INACTIVE_THRESHOLD,
+        DEFAULT_RECONCILIATION_TIMEOUT_MS, OUTCOME_SWEEP_BATCH, TASK_PICKUP_ACTIVE_BUCKET,
+        TASK_PICKUP_BUCKET, TASK_PICKUP_CLOCK_KEY,
+    };
+    use async_nats::jetstream;
+    use futures::{stream, StreamExt};
+    use std::time::{Duration, Instant};
+    use testcontainers_modules::nats::{Nats, NatsServerCmd};
+    use testcontainers_modules::testcontainers::runners::AsyncRunner;
+    use testcontainers_modules::testcontainers::{ContainerAsync, ImageExt};
+    use tickr_proto::coord::all_nats::{LivenessArmState, SourceAckState};
+
+    async fn start_nats() -> Option<(ContainerAsync<Nats>, async_nats::Client)> {
+        let cmd = NatsServerCmd::default().with_jetstream();
+        let container = Nats::default()
+            .with_cmd(&cmd)
+            .with_tag("2.14.2")
+            .start()
+            .await
+            .ok()?;
+        let port = container.get_host_port_ipv4(4222).await.ok()?;
+        let url = format!("nats://127.0.0.1:{port}");
+        for _ in 0..50 {
+            if let Ok(client) = async_nats::connect(&url).await {
+                return Some((container, client));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        None
+    }
+
+    fn pickup_record(key: &str, arm: LivenessArmState) -> TaskPickupRecord {
+        TaskPickupRecord {
+            dispatch_key: key.to_owned(),
+            payload: vec![1],
+            pickup_generation: 7,
+            owner: "executor".to_owned(),
+            liveness_deadline_ms: i64::MAX,
+            assigned_event: vec![2],
+            assigned_staged: true,
+            liveness_armed: arm,
+            source_completed: SourceAckState::Completed,
+            started_event: Some(vec![3]),
+            terminal: None,
+            rejected_reason: None,
+        }
+    }
+
+    #[test]
+    fn active_batches_are_bounded_and_advance_then_wrap() {
+        let active = (0..(OUTCOME_SWEEP_BATCH + 2))
+            .map(|index| (format!("dispatch.{index:03}"), 1))
+            .collect::<BTreeMap<_, _>>();
+        let first = active_batch(&active, &None);
+        assert_eq!(first.len(), OUTCOME_SWEEP_BATCH);
+        let cursor = first.last().map(|(key, _)| key.clone());
+        let second = active_batch(&active, &cursor);
+        assert_eq!(second[0].0, format!("dispatch.{OUTCOME_SWEEP_BATCH:03}"));
+        assert_eq!(
+            second[1].0,
+            format!("dispatch.{:03}", OUTCOME_SWEEP_BATCH + 1)
+        );
+        assert_eq!(second.len(), OUTCOME_SWEEP_BATCH);
+    }
+
+    #[test]
+    fn reconciliation_timeout_default_is_five_seconds() {
+        assert_eq!(DEFAULT_RECONCILIATION_TIMEOUT_MS, 5_000);
+    }
+
+    #[tokio::test]
+    async fn stable_server_clock_retains_one_bounded_subject() {
+        let Some((_container, nats)) = start_nats().await else {
+            return;
+        };
+        crate::all_nats_formation::admit_and_provision(&nats)
+            .await
+            .expect("all-NATS formation");
+        let js = jetstream::new(nats);
+        let pickup = js
+            .get_key_value(TASK_PICKUP_BUCKET)
+            .await
+            .expect("pickup bucket");
+        let mut stream = js
+            .get_stream(format!("KV_{TASK_PICKUP_BUCKET}"))
+            .await
+            .expect("pickup stream");
+        let baseline = stream
+            .info()
+            .await
+            .expect("baseline stream info")
+            .state
+            .clone();
+
+        let mut last = i64::MIN;
+        for _ in 0..10_000 {
+            let current = pickup_server_time(&pickup).await.expect("NATS clock");
+            assert!(current >= last);
+            last = current;
+        }
+
+        let clock = pickup
+            .entry(TASK_PICKUP_CLOCK_KEY)
+            .await
+            .expect("read clock")
+            .expect("clock remains current");
+        assert_eq!(
+            last,
+            i64::try_from(clock.created.unix_timestamp_nanos() / 1_000_000)
+                .expect("clock timestamp fits")
+        );
+        let state = stream
+            .info()
+            .await
+            .expect("final stream info")
+            .state
+            .clone();
+        assert_eq!(state.messages, 1);
+        assert_eq!(state.subjects_count, 1);
+        assert!(state.bytes <= baseline.bytes + 4 * 1024);
+    }
+
+    #[tokio::test]
+    async fn active_watchers_reap_stale_consumers_and_delete_cleanly() {
+        let Some((_container, nats)) = start_nats().await else {
+            return;
+        };
+        crate::all_nats_formation::admit_and_provision(&nats)
+            .await
+            .expect("all-NATS formation");
+        let js = jetstream::new(nats);
+        let mut stream = js
+            .get_stream(format!("KV_{TASK_PICKUP_ACTIVE_BUCKET}"))
+            .await
+            .expect("active-index stream");
+
+        let stale =
+            ActiveIndexWatcher::create_with_inactive_threshold(&js, Duration::from_millis(100))
+                .await
+                .expect("short-lived active watcher");
+        let stale_info = stream
+            .consumer_info(&stale.consumer_name)
+            .await
+            .expect("short-lived watcher info");
+        assert_eq!(
+            stale_info.config.inactive_threshold,
+            Duration::from_millis(100)
+        );
+        let replacement = ActiveIndexWatcher::create(&js)
+            .await
+            .expect("replacement active watcher");
+        let replacement_info = stream
+            .consumer_info(&replacement.consumer_name)
+            .await
+            .expect("replacement watcher info");
+        assert_eq!(
+            replacement_info.config.inactive_threshold,
+            ACTIVE_INDEX_WATCHER_INACTIVE_THRESHOLD
+        );
+        assert_eq!(
+            stream
+                .info()
+                .await
+                .expect("two watcher state")
+                .state
+                .consumer_count,
+            2
+        );
+
+        drop(stale);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if stream
+                    .info()
+                    .await
+                    .expect("watcher reap state")
+                    .state
+                    .consumer_count
+                    == 1
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("stale watcher is reaped");
+        replacement.delete().await.expect("delete live watcher");
+        assert_eq!(
+            stream
+                .info()
+                .await
+                .expect("deleted watcher state")
+                .state
+                .consumer_count,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn filtered_bootstrap_ignores_one_hundred_thousand_clock_subjects() {
+        let Some((_container, nats)) = start_nats().await else {
+            return;
+        };
+        crate::all_nats_formation::admit_and_provision(&nats)
+            .await
+            .expect("all-NATS formation");
+        let js = jetstream::new(nats);
+        stream::iter(0..100_000_u32)
+            .for_each_concurrent(Some(512), |index| {
+                let js = js.clone();
+                async move {
+                    js.publish(
+                        format!("$KV.{TASK_PICKUP_BUCKET}.watchdog.clock.{index}"),
+                        Vec::new().into(),
+                    )
+                    .await
+                    .expect("publish historical clock debris")
+                    .await
+                    .expect("store historical clock debris");
+                }
+            })
+            .await;
+        let pickup = js
+            .get_key_value(TASK_PICKUP_BUCKET)
+            .await
+            .expect("pickup bucket");
+        for (key, arm) in [
+            ("dispatch.preparing", LivenessArmState::Preparing),
+            ("dispatch.armed", LivenessArmState::Armed),
+        ] {
+            pickup
+                .put(
+                    key,
+                    serde_json::to_vec(&pickup_record(key, arm))
+                        .expect("encode bootstrap pickup")
+                        .into(),
+                )
+                .await
+                .expect("seed bootstrap pickup");
+        }
+        let active = js
+            .get_key_value(TASK_PICKUP_ACTIVE_BUCKET)
+            .await
+            .expect("active-index bucket");
+        let started = Instant::now();
+        bootstrap_active_index(&js, &active)
+            .await
+            .expect("filtered bootstrap");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "filtered bootstrap exceeded five seconds"
+        );
+        assert_eq!(
+            active
+                .get("dispatch.preparing")
+                .await
+                .expect("read preparing bootstrap"),
+            Some(b"7".to_vec().into())
+        );
+        assert_eq!(
+            active
+                .get("dispatch.armed")
+                .await
+                .expect("read armed bootstrap"),
+            Some(b"7".to_vec().into())
+        );
+        let mut pickup_stream = js
+            .get_stream(format!("KV_{TASK_PICKUP_BUCKET}"))
+            .await
+            .expect("pickup stream");
+        assert_eq!(
+            pickup_stream
+                .info()
+                .await
+                .expect("post-bootstrap pickup stream")
+                .state
+                .consumer_count,
+            0
+        );
+    }
+}
+
+async fn run_all_nats_pickup_deadlines(
+    nats: async_nats::Client,
+    task_events: Arc<dyn TaskEventWriter>,
+    token: CancellationToken,
+) -> Result<()> {
+    let js = jetstream::new(nats.clone());
+    let pickup = reconciliation_nats(
+        "open all-NATS pickup store for deadline reconciliation",
+        js.get_key_value(TASK_PICKUP_BUCKET),
+    )
+    .await?;
+    let active = reconciliation_nats(
+        "open all-NATS active-index store for deadline reconciliation",
+        js.get_key_value(TASK_PICKUP_ACTIVE_BUCKET),
+    )
+    .await?;
+    bootstrap_active_index(&js, &active).await?;
+
+    let mut watcher = ActiveIndexWatcher::create(&js).await?;
+    let mut active_set = BTreeMap::new();
+    for _ in 0..watcher.initial_pending {
+        match tokio::time::timeout(*RECONCILIATION_TIMEOUT, watcher.next())
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "active-index watcher snapshot barrier exceeded {:?}",
+                    *RECONCILIATION_TIMEOUT
+                )
+            })??
+            .ok_or_else(|| anyhow::anyhow!("active-index watcher ended before snapshot barrier"))?
+        {
+            ActiveIndexUpdate::Put(key, generation) => {
+                active_set.insert(key, generation);
+            }
+            ActiveIndexUpdate::Delete(key) => {
+                active_set.remove(&key);
+            }
+        }
+    }
+
+    let marker_consumer = reconciliation_nats(
+        "create all-NATS advisory liveness marker consumer",
+        liveness_marker_consumer(&nats),
+    )
+    .await?;
+    let mut markers = reconciliation_nats(
+        "open all-NATS advisory liveness marker delivery",
+        marker_consumer
+            .stream()
+            .max_messages_per_batch(OUTCOME_SWEEP_BATCH)
+            .messages(),
+    )
+    .await?;
+    let mut wake = tokio::time::interval(RECONCILIATION_WAKE_INTERVAL);
+    let mut safety = tokio::time::interval(RECONCILIATION_SAFETY_INTERVAL);
+    let mut reconciliation_pending = !active_set.is_empty();
+    let mut cursor = None;
+
+    let result = loop {
+        tokio::select! {
+            _ = token.cancelled() => break Ok(()),
+            update = watcher.next() => {
+                match update? {
+                    Some(ActiveIndexUpdate::Put(key, generation)) => {
+                        active_set.insert(key, generation);
+                        reconciliation_pending = true;
+                    }
+                    Some(ActiveIndexUpdate::Delete(key)) => {
+                        active_set.remove(&key);
+                    }
+                    None => break Err(anyhow::anyhow!("all-NATS active-index watcher ended")),
+                }
+            }
+            marker = markers.next() => {
+                match marker {
+                    Some(Ok(marker)) => {
+                        reconciliation_nats(
+                            "acknowledge all-NATS advisory liveness marker",
+                            marker.ack(),
+                        )
+                        .await?;
+                        reconciliation_pending = true;
+                    }
+                    Some(Err(error)) => {
+                        break Err(anyhow::anyhow!("read advisory liveness marker: {error}"));
+                    }
+                    None => break Err(anyhow::anyhow!("advisory liveness marker delivery ended")),
+                }
+            }
+            _ = safety.tick(), if !active_set.is_empty() => {
+                reconciliation_pending = true;
+            }
+            _ = wake.tick(), if reconciliation_pending => {
+                reconciliation_pending = false;
+                let batch = active_batch(&active_set, &cursor);
+                if !batch.is_empty() {
+                    let server_time_ms = pickup_server_time(&pickup).await?;
+                    for (key, generation) in batch {
+                        cursor = Some(key.clone());
+                        if !reconcile_pickup_outcome(
+                            task_events.as_ref(),
+                            &pickup,
+                            &active,
+                            &key,
+                            generation,
+                            server_time_ms,
+                        )
+                        .await?
+                        {
+                            active_set.remove(&key);
+                        }
+                    }
+                }
+            }
+        }
+    };
+    let delete_result = watcher.delete().await;
+    result?;
+    delete_result
+}
+
 pub async fn drain_attempt_outcomes(
     nats: async_nats::Client,
-    consumer: Option<jetstream::consumer::PullConsumer>,
+    _consumer: Option<jetstream::consumer::PullConsumer>,
     token: CancellationToken,
 ) {
     let task_events = Arc::new(NatsTaskEventWriter::new(&nats));
@@ -1515,81 +2216,19 @@ pub async fn drain_attempt_outcomes(
         eprintln!("prepare all-NATS TaskEvents writer: {error}");
         return;
     }
-    drain_attempt_outcomes_with_writer(nats, consumer, task_events, token).await;
+    if let Err(error) = run_all_nats_pickup_deadlines(nats, task_events, token).await {
+        eprintln!("all-NATS pickup deadline reconciliation failed: {error}");
+    }
 }
 
 pub async fn drain_attempt_outcomes_with_writer(
     nats: async_nats::Client,
-    consumer: Option<jetstream::consumer::PullConsumer>,
+    _consumer: Option<jetstream::consumer::PullConsumer>,
     task_events: Arc<dyn TaskEventWriter>,
     token: CancellationToken,
 ) {
-    let js = jetstream::new(nats);
-    let pickup = match js.get_key_value(TASK_PICKUP_BUCKET).await {
-        Ok(pickup) => pickup,
-        Err(error) => {
-            eprintln!("open all-NATS pickup outcome store: {error}");
-            return;
-        }
-    };
-    let mut markers = match consumer {
-        Some(consumer) => match consumer
-            .stream()
-            .max_messages_per_batch(OUTCOME_SWEEP_BATCH)
-            .messages()
-            .await
-        {
-            Ok(markers) => Some(markers),
-            Err(error) => {
-                eprintln!("optional liveness wakeup stream unavailable: {error}");
-                None
-            }
-        },
-        None => None,
-    };
-    let mut cadence = tokio::time::interval(Duration::from_secs(1));
-    let mut outcome_keys = None;
-    loop {
-        tokio::select! {
-            _ = token.cancelled() => break,
-            _ = cadence.tick() => {}
-            marker = async {
-                markers
-                    .as_mut()
-                    .expect("marker branch is disabled without a stream")
-                    .next()
-                    .await
-            }, if markers.is_some() => {
-                match marker {
-                    Some(Ok(marker)) => {
-                        let _ = marker.ack().await;
-                    }
-                    Some(Err(error)) => {
-                        eprintln!("optional liveness wakeup pull failed: {error}");
-                    }
-                    None => markers = None,
-                }
-            }
-        }
-        if outcome_keys.is_none() {
-            outcome_keys = match pickup.keys().await {
-                Ok(keys) => Some(keys),
-                Err(error) => {
-                    eprintln!("list all-NATS pickup deadlines: {error}");
-                    None
-                }
-            };
-        }
-        if let Some(keys) = outcome_keys.as_mut() {
-            match sweep_attempt_outcomes_once(task_events.as_ref(), &pickup, keys).await {
-                Ok(true) => outcome_keys = None,
-                Ok(false) => {}
-                Err(error) => {
-                    eprintln!("all-NATS outcome sweep failed: {error}");
-                    outcome_keys = None;
-                }
-            }
-        }
+    if let Err(error) = run_all_nats_pickup_deadlines(nats, task_events, token).await {
+        eprintln!("all-NATS pickup deadline reconciliation failed: {error}");
     }
 }
 
@@ -1651,6 +2290,12 @@ async fn rebuild_gate_index_for_reconnect(client: &DispatchGatesClient, tenant: 
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LivenessDeadlineSelection {
+    AllNatsPickupDeadlines,
+    RoleOwned,
+}
+
 pub async fn run_streaming(
     shutdown_token: CancellationToken,
     relay_config: ControlPlaneRelayConfig,
@@ -1658,6 +2303,7 @@ pub async fn run_streaming(
     signal_applied_notifier: Arc<dyn SignalAppliedNotifier>,
     gate_snapshot_client: DispatchGatesClient,
     tenant: TenantId,
+    liveness_deadlines: LivenessDeadlineSelection,
 ) -> Result<()> {
     run_streaming_with_role_selection(
         shutdown_token,
@@ -1666,6 +2312,7 @@ pub async fn run_streaming(
         signal_applied_notifier,
         gate_snapshot_client,
         tenant,
+        liveness_deadlines,
         TaskEventRoles::AllNats,
         TaskDispatchRole::AllNats,
         TaskCancellationRoles::AllNats,
@@ -1683,6 +2330,7 @@ pub async fn run_streaming_with_task_events(
     signal_applied_notifier: Arc<dyn SignalAppliedNotifier>,
     gate_snapshot_client: DispatchGatesClient,
     tenant: TenantId,
+    liveness_deadlines: LivenessDeadlineSelection,
 ) -> Result<()> {
     run_streaming_with_role_selection(
         shutdown_token,
@@ -1691,6 +2339,7 @@ pub async fn run_streaming_with_task_events(
         signal_applied_notifier,
         gate_snapshot_client,
         tenant,
+        liveness_deadlines,
         TaskEventRoles::Selected {
             consumer: task_event_consumer,
             writer: task_event_writer,
@@ -1714,6 +2363,7 @@ pub async fn run_streaming_with_roles(
     signal_applied_notifier: Arc<dyn SignalAppliedNotifier>,
     gate_snapshot_client: DispatchGatesClient,
     tenant: TenantId,
+    liveness_deadlines: LivenessDeadlineSelection,
 ) -> Result<()> {
     run_streaming_with_role_selection(
         shutdown_token,
@@ -1722,6 +2372,7 @@ pub async fn run_streaming_with_roles(
         signal_applied_notifier,
         gate_snapshot_client,
         tenant,
+        liveness_deadlines,
         TaskEventRoles::Selected {
             consumer: task_event_consumer,
             writer: task_event_writer,
@@ -1743,6 +2394,7 @@ async fn run_streaming_with_role_selection(
     signal_applied_notifier: Arc<dyn SignalAppliedNotifier>,
     gate_snapshot_client: DispatchGatesClient,
     tenant: TenantId,
+    liveness_deadlines: LivenessDeadlineSelection,
     task_events: TaskEventRoles,
     task_dispatch: TaskDispatchRole,
     task_cancellation: TaskCancellationRoles,
@@ -1769,6 +2421,7 @@ async fn run_streaming_with_role_selection(
             &relay_config,
             Arc::clone(&definition_repository),
             Arc::clone(&signal_applied_notifier),
+            liveness_deadlines,
             task_events.clone(),
             task_dispatch.clone(),
             task_cancellation.clone(),
@@ -1811,6 +2464,7 @@ async fn try_run_streaming(
     relay_config: &ControlPlaneRelayConfig,
     definition_repository: Arc<tickr_migrations::backend::WriterRepositoryBundle>,
     signal_applied_notifier: Arc<dyn SignalAppliedNotifier>,
+    liveness_deadlines: LivenessDeadlineSelection,
     task_events: TaskEventRoles,
     task_dispatch: TaskDispatchRole,
     task_cancellation: TaskCancellationRoles,
@@ -1900,24 +2554,19 @@ async fn try_run_streaming(
         forwarder_token,
     ));
 
-    // Durable pickup deadlines are authoritative. Per-key TTL markers are only
-    // optional wakeups for the bounded competing sweep; marker loss or consumer
-    // setup failure cannot erase or author a verdict.
-    let liveness_consumer = match liveness_marker_consumer(&nats).await {
-        Ok(consumer) => Some(consumer),
-        Err(error) => {
-            eprintln!("optional liveness wakeup consumer unavailable: {error}");
-            None
+    let deadline_token = cycle_token.clone();
+    let mut deadline_handle = match liveness_deadlines {
+        LivenessDeadlineSelection::AllNatsPickupDeadlines => {
+            let deadline_nats = nats.clone();
+            let deadline_events = Arc::clone(&task_event_writer);
+            Some(tokio::spawn(run_all_nats_pickup_deadlines(
+                deadline_nats,
+                deadline_events,
+                deadline_token,
+            )))
         }
+        LivenessDeadlineSelection::RoleOwned => None,
     };
-    let outcome_nats = nats.clone();
-    let outcome_token = cycle_token.clone();
-    let _outcome_handle = tokio::spawn(drain_attempt_outcomes_with_writer(
-        outcome_nats,
-        liveness_consumer,
-        task_event_writer,
-        outcome_token,
-    ));
 
     // The selected acknowledgement source remains pending until the exact
     // retained bytes cross the Conductor relay forwarding boundary.
@@ -2265,9 +2914,40 @@ async fn try_run_streaming(
                 eprintln!("Stream error: {}", e);
             }
         }
+        deadline = async {
+            deadline_handle
+                .as_mut()
+                .expect("deadline branch is disabled without an all-NATS watcher")
+                .await
+        }, if deadline_handle.is_some() => {
+            cycle_token.cancel();
+            match deadline {
+                Ok(Ok(())) => {
+                    return Err(anyhow::anyhow!(
+                        "all-NATS pickup deadline watcher ended before relay-cycle shutdown"
+                    ));
+                }
+                Ok(Err(error)) => {
+                    return Err(error.context(
+                        "all-NATS pickup deadline watcher failed; restarting relay cycle"
+                    ));
+                }
+                Err(error) => {
+                    return Err(anyhow::anyhow!(
+                        "all-NATS pickup deadline watcher task failed: {error}"
+                    ));
+                }
+            }
+        }
         _ = shutdown_token.cancelled() => {
             println!("Stream shutting down...");
         }
+    }
+    cycle_token.cancel();
+    if let Some(handle) = deadline_handle {
+        handle
+            .await
+            .context("joining all-NATS pickup deadline watcher")??;
     }
 
     println!("Streaming session completed.");

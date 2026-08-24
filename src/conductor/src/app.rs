@@ -38,7 +38,10 @@ pub async fn open_conductor_repositories(
     Ok(repositories)
 }
 
-pub async fn run_conductor(shutdown_token: CancellationToken) -> Result<()> {
+pub async fn run_conductor(
+    shutdown_token: CancellationToken,
+    liveness_deadlines: relay::LivenessDeadlineSelection,
+) -> Result<()> {
     let repositories = open_conductor_repositories().await?;
     let command_bus = Arc::new(
         crate::api_commands_consumer::NatsCommandBusConsumer::connect(
@@ -46,13 +49,20 @@ pub async fn run_conductor(shutdown_token: CancellationToken) -> Result<()> {
         )
         .await?,
     );
-    run_conductor_with_repositories(shutdown_token, repositories, command_bus).await
+    run_conductor_with_repositories(
+        shutdown_token,
+        repositories,
+        command_bus,
+        liveness_deadlines,
+    )
+    .await
 }
 
 pub async fn run_conductor_with_repositories(
     shutdown_token: CancellationToken,
     definition_repository: Arc<tickr_migrations::backend::WriterRepositoryBundle>,
     command_bus: Arc<dyn crate::api_commands_consumer::CommandBusConsumer>,
+    liveness_deadlines: relay::LivenessDeadlineSelection,
 ) -> Result<()> {
     run_conductor_composed(
         shutdown_token,
@@ -65,6 +75,7 @@ pub async fn run_conductor_with_repositories(
         None,
         None,
         None,
+        liveness_deadlines,
     )
     .await
 }
@@ -75,6 +86,7 @@ pub async fn run_conductor_with_task_events(
     command_bus: Arc<dyn crate::api_commands_consumer::CommandBusConsumer>,
     task_event_consumer: Arc<dyn TaskEventConsumer>,
     task_event_writer: Arc<dyn TaskEventWriter>,
+    liveness_deadlines: relay::LivenessDeadlineSelection,
 ) -> Result<()> {
     run_conductor_composed(
         shutdown_token,
@@ -87,6 +99,7 @@ pub async fn run_conductor_with_task_events(
         None,
         None,
         None,
+        liveness_deadlines,
     )
     .await
 }
@@ -107,6 +120,7 @@ pub async fn run_conductor_with_roles(
     ingress_coordinator: IngressCoordinator,
     signal_applied: SignalAppliedNotificationRoles,
     lifecycle_work: LifecycleWork,
+    liveness_deadlines: relay::LivenessDeadlineSelection,
 ) -> Result<()> {
     run_conductor_composed(
         shutdown_token,
@@ -119,6 +133,7 @@ pub async fn run_conductor_with_roles(
         Some((event_ingress, ingress_coordinator)),
         Some(signal_applied),
         Some(lifecycle_work),
+        liveness_deadlines,
     )
     .await
 }
@@ -141,6 +156,7 @@ async fn run_conductor_composed(
     event_ingress: Option<(Arc<dyn nats_ingress::EventIngress>, IngressCoordinator)>,
     signal_applied: Option<SignalAppliedNotificationRoles>,
     lifecycle_work: Option<LifecycleWork>,
+    liveness_deadlines: relay::LivenessDeadlineSelection,
 ) -> Result<()> {
     println!("Starting conductor client...");
     let control_plane_http_url = tickr_proto::config::ctrl_http_url();
@@ -238,6 +254,7 @@ async fn run_conductor_composed(
                     stream_signal_applied_notifier,
                     gate_snapshot_client.clone(),
                     stream_tenant,
+                    liveness_deadlines,
                 )
                 .await
             }
@@ -251,6 +268,7 @@ async fn run_conductor_composed(
                     stream_signal_applied_notifier,
                     gate_snapshot_client.clone(),
                     stream_tenant,
+                    liveness_deadlines,
                 )
                 .await
             }
@@ -262,6 +280,7 @@ async fn run_conductor_composed(
                     stream_signal_applied_notifier,
                     gate_snapshot_client,
                     stream_tenant,
+                    liveness_deadlines,
                 )
                 .await
             }

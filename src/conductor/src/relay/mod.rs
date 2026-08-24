@@ -28,6 +28,7 @@ pub(crate) use service::stage_compaction;
 pub use service::task_event_consumer;
 pub use service::try_send_gate_outcome;
 pub use service::try_send_signal;
+pub use service::LivenessDeadlineSelection;
 pub use service::NatsTaskDispatchPublisher;
 pub use service::TrySendOutcome;
 pub use service::{run_streaming_lite, LiteRelayRoles};

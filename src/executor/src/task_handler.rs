@@ -23,11 +23,22 @@ use uuid::Uuid;
 /// runs at once. Unpulled dispatch waits durably in the work queue, so a burst
 /// of dispatch can't overrun an executor.
 const DEFAULT_DISPATCH_CONCURRENCY: usize = 10;
-const OUTCOME_SWEEP_BATCH: usize = 16;
 
 /// Env override for the per-executor concurrency cap. A non-numeric or
 /// zero value falls back to the default — a zero cap would wedge the puller.
 const DISPATCH_CONCURRENCY_ENV: &str = "TICKR_EXECUTOR_CONCURRENCY";
+const FIRST_LIVENESS_REJECTION: &str =
+    "first liveness renewal rejected the proved pickup generation";
+const RECURRING_LIVENESS_REJECTION: &str =
+    "liveness renewal rejected stale or non-owner pickup generation";
+
+fn first_liveness_error(error: &str) -> String {
+    format!("first liveness renewal failed: {error}")
+}
+
+fn recurring_liveness_error(error: &str) -> String {
+    format!("liveness renewal failed: {error}")
+}
 
 /// Resolve the concurrency cap from the environment, defaulting to
 /// [`DEFAULT_DISPATCH_CONCURRENCY`].
@@ -50,7 +61,7 @@ use crate::local_pickup::{
 use crate::log_stream::{AllNatsLogStreamProvider, LogStream, LogStreamProvider};
 use crate::nats_pickup::{
     cancellation_acknowledgement_identity, cancellation_owner_subject, open_pickup_bucket,
-    NatsCancellationFence, NatsOutcomeElection, NatsPickupHandoff, NatsTaskEventWriter,
+    NatsCancellationFence, NatsPickupHandoff, NatsTaskEventWriter,
 };
 use crate::task_liveness::{ensure_liveness_bucket, LivenessConfig};
 use crate::task_log_shipper::{LogIdentity, ShipperConfig, TaskExit, TaskLogShipper};
@@ -750,10 +761,6 @@ where
             .await
             .map_err(anyhow::Error::msg)?;
         self.pickup_kv = Some(pickup.clone());
-        let outcome_election = self
-            .liveness_watchdog
-            .is_none()
-            .then(|| NatsOutcomeElection::new(pickup.clone()));
         let cancellation = NatsCancellationFence::new(self.nats(), pickup);
         println!("Safe pickup and cancellation handoff stores ready");
 
@@ -762,34 +769,6 @@ where
 
         // Adopt the shared shutdown token so spawned handlers observe it.
         self.shutdown = shutdown.clone();
-
-        // The fresh all-NATS Executor competes in its deadline sweep. A
-        // role-backed watchdog is swept by the Conductor through the same
-        // formation-neutral contract.
-        if let Some(outcome_election) = outcome_election {
-            let outcome_shutdown = shutdown.clone();
-            self.tracker.spawn(async move {
-                let mut cadence = tokio::time::interval(Duration::from_secs(1));
-                loop {
-                    tokio::select! {
-                        _ = outcome_shutdown.cancelled() => break,
-                        _ = cadence.tick() => {
-                            for _ in 0..OUTCOME_SWEEP_BATCH {
-                                match outcome_election.sweep_one_due().await {
-                                    Ok(Some((_claim, TerminalElection::Won))) => {}
-                                    Ok(Some((_claim, TerminalElection::Settled(_)))) => continue,
-                                    Ok(None) => break,
-                                    Err(error) => {
-                                        eprintln!("all-NATS outcome deadline sweep failed: {error}");
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            });
-        }
 
         // Owner delivery is an advisory wakeup over the durable cancellation
         // fence. Startup and redelivery reconstruct unresolved fences.
@@ -1567,7 +1546,8 @@ where
         match renew_generation_liveness(handoff, claim, renewal_timeout).await {
             Ok(true) => {}
             Ok(false) => {
-                let exit = teardown_own_group(pgid, &mut child, CANCEL_GRACE).await;
+                let _ = teardown_own_group(pgid, &mut child, CANCEL_GRACE).await;
+                let exit = TaskExit::Error(FIRST_LIVENESS_REJECTION.to_owned());
                 self.report_terminal(
                     task,
                     claim,
@@ -1578,11 +1558,13 @@ where
                 .await;
                 let _ = handoff.stop_liveness(claim).await;
                 let _ = log_stream.finish_cleanly(exit).await;
-                eprintln!("first liveness renewal rejected the proved pickup generation");
+                eprintln!("{FIRST_LIVENESS_REJECTION}");
                 return;
             }
             Err(error) => {
-                let exit = teardown_own_group(pgid, &mut child, CANCEL_GRACE).await;
+                let _ = teardown_own_group(pgid, &mut child, CANCEL_GRACE).await;
+                let reason = first_liveness_error(&error);
+                let exit = TaskExit::Error(reason.clone());
                 self.report_terminal(
                     task,
                     claim,
@@ -1593,7 +1575,7 @@ where
                 .await;
                 let _ = handoff.stop_liveness(claim).await;
                 let _ = log_stream.finish_cleanly(exit).await;
-                eprintln!("first liveness renewal failed: {error}");
+                eprintln!("{reason}");
                 return;
             }
         }
@@ -1610,17 +1592,18 @@ where
         });
         let mut renewal = tokio::time::interval(self.liveness_config.cadence());
         renewal.tick().await;
-        let (exit, cancellation) = loop {
+        let (exit, cancellation, liveness_failure) = loop {
             tokio::select! {
                 result = child.wait() => {
                     let reconciliation = cancel_token
                         .is_cancelled()
                         .then_some(CancellationReconciliation::AlreadyExited);
-                    break (exit_from_wait(result), reconciliation);
+                    break (exit_from_wait(result), reconciliation, None);
                 }
                 _ = self.shutdown.cancelled() => {
                     break (
                         teardown_own_group(pgid, &mut child, SHUTDOWN_GRACE).await,
+                        None,
                         None,
                     );
                 }
@@ -1628,29 +1611,35 @@ where
                     break (
                         teardown_own_group(pgid, &mut child, CANCEL_GRACE).await,
                         Some(CancellationReconciliation::Killed),
+                        None,
                     );
                 }
                 _ = renewal.tick() => {
                     match renew_generation_liveness(handoff, claim, renewal_timeout).await {
                         Ok(true) => {}
                         Ok(false) => {
-                            eprintln!("liveness renewal rejected stale or non-owner pickup generation");
+                            let reason = RECURRING_LIVENESS_REJECTION.to_owned();
+                            eprintln!("{reason}");
                             break (
                                 teardown_own_group(pgid, &mut child, CANCEL_GRACE).await,
                                 None,
+                                Some(reason),
                             );
                         }
                         Err(error) => {
-                            eprintln!("liveness renewal failed: {error}");
+                            let reason = recurring_liveness_error(&error);
+                            eprintln!("{reason}");
                             break (
                                 teardown_own_group(pgid, &mut child, CANCEL_GRACE).await,
                                 None,
+                                Some(reason),
                             );
                         }
                     }
                 }
             }
         };
+        let exit = liveness_failure.map(TaskExit::Error).unwrap_or(exit);
 
         if let Some(reconciliation) = cancellation {
             let reconciliation = self
@@ -1785,6 +1774,26 @@ mod tests {
             gate_signal_ids: HashMap::new(),
             gate_signal_ids_ambient: HashSet::new(),
         }
+    }
+
+    #[test]
+    fn liveness_renewal_failures_have_stable_controlled_exit_reasons() {
+        assert_eq!(
+            FIRST_LIVENESS_REJECTION,
+            "first liveness renewal rejected the proved pickup generation"
+        );
+        assert_eq!(
+            first_liveness_error("transport\nclosed"),
+            "first liveness renewal failed: transport\nclosed"
+        );
+        assert_eq!(
+            RECURRING_LIVENESS_REJECTION,
+            "liveness renewal rejected stale or non-owner pickup generation"
+        );
+        assert_eq!(
+            recurring_liveness_error("transport\nclosed"),
+            "liveness renewal failed: transport\nclosed"
+        );
     }
 
     #[test]

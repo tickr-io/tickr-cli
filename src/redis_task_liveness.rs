@@ -8,7 +8,7 @@ use redis::aio::MultiplexedConnection;
 use sha2::{Digest, Sha256};
 use tickr_executor::local_pickup::{
     DueLocalPickup, ElectedAttemptOutcome, LocalAttemptOutcome, LocalPickupClaim,
-    SafeLivenessWatchdog, TerminalElection,
+    SafeLivenessDeadlineSource, SafeLivenessWatchdog, TerminalElection,
 };
 
 use crate::{
@@ -888,35 +888,6 @@ impl SafeLivenessWatchdog for RedisLivenessWatchdog {
         }
     }
 
-    async fn select_due_liveness(
-        &self,
-        _now: DateTime<Utc>,
-    ) -> Result<Option<DueLocalPickup>, String> {
-        let state = self
-            .read("select_due", None)
-            .await
-            .map_err(|error| error.to_string())?;
-        if state.status == "none" {
-            return Ok(None);
-        }
-        if state.status != "due" {
-            return Err(self.accounting_failure().to_string());
-        }
-        let generation = state
-            .detail
-            .parse::<i64>()
-            .map_err(|_| self.accounting_failure().to_string())?;
-        Ok(Some(DueLocalPickup {
-            claim: LocalPickupClaim {
-                dispatch_key: state.dispatch_key,
-                pickup_generation: generation,
-                owner: state.owner,
-                liveness_deadline: state.deadline,
-            },
-            payload: state.payload,
-        }))
-    }
-
     async fn register_liveness_failure(
         &self,
         claim: &LocalPickupClaim,
@@ -985,6 +956,37 @@ impl SafeLivenessWatchdog for RedisLivenessWatchdog {
             "fenced" => Err(RedisLivenessWatchdogError::CapacityFenced.to_string()),
             _ => Err(self.accounting_failure().to_string()),
         }
+    }
+}
+#[async_trait::async_trait]
+impl SafeLivenessDeadlineSource for RedisLivenessWatchdog {
+    async fn select_due_liveness(
+        &self,
+        _now: DateTime<Utc>,
+    ) -> Result<Option<DueLocalPickup>, String> {
+        let state = self
+            .read("select_due", None)
+            .await
+            .map_err(|error| error.to_string())?;
+        if state.status == "none" {
+            return Ok(None);
+        }
+        if state.status != "due" {
+            return Err(self.accounting_failure().to_string());
+        }
+        let generation = state
+            .detail
+            .parse::<i64>()
+            .map_err(|_| self.accounting_failure().to_string())?;
+        Ok(Some(DueLocalPickup {
+            claim: LocalPickupClaim {
+                dispatch_key: state.dispatch_key,
+                pickup_generation: generation,
+                owner: state.owner,
+                liveness_deadline: state.deadline,
+            },
+            payload: state.payload,
+        }))
     }
 }
 
