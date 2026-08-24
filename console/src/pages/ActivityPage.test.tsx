@@ -270,7 +270,7 @@ describe('ActivityPage filters and snapshots', () => {
       { enabled: true },
     );
 
-    fireEvent.click(screen.getByText('Server filters'));
+    fireEvent.click(screen.getByText('More server filters'));
     fireEvent.click(screen.getByRole('checkbox', { name: 'Received' }));
     fireEvent.click(screen.getByRole('checkbox', { name: 'Nats' }));
     fireEvent.change(screen.getByLabelText('After'), { target: { value: '2026-08-24T08:30' } });
@@ -287,7 +287,7 @@ describe('ActivityPage filters and snapshots', () => {
 
   it('sends Signal state/result/variant/source filters with OR values within dimensions', () => {
     renderRoute('/activity/signals');
-    fireEvent.click(screen.getByText('Server filters'));
+    fireEvent.click(screen.getByText('More server filters'));
     for (const option of ['Dispatching', 'Settled', 'NoEffect', 'Wakeup', 'Cancel', 'OperatorCommand']) {
       fireEvent.click(screen.getByRole('checkbox', { name: option }));
     }
@@ -300,6 +300,33 @@ describe('ActivityPage filters and snapshots', () => {
       },
       { enabled: true },
     );
+  });
+
+  it('previews causal stages and exposes failure and unsettled quick filters', () => {
+    vi.mocked(useActivityEvents).mockReturnValue(
+      queryResult(page([eventFixture('Http', 1, { state: 'Translating', result: null })])),
+    );
+    const { unmount } = renderRoute('/activity/events');
+    expect(
+      screen.getByLabelText('EV-HTTP1 received; translation Translating; Signal relation pending'),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Failures' }));
+    expect(useActivityEvents).toHaveBeenLastCalledWith(
+      { result: ['Rejected'] },
+      { enabled: true },
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Unsettled' }));
+    expect(useActivityEvents).toHaveBeenLastCalledWith(
+      {
+        result: ['Rejected'],
+        state: ['Received', 'Translating'],
+      },
+      { enabled: true },
+    );
+    unmount();
+
+    renderRoute('/activity/signals');
+    expect(screen.getByLabelText('EV-HTTP1; SG-TRIGGER2; 1 / 1 applied')).toBeInTheDocument();
   });
 
   it('moves through stable older/newer snapshot cursors', () => {
@@ -450,7 +477,7 @@ describe('ActivityPage honest absence and error states', () => {
 
     vi.mocked(useActivityEvents).mockReturnValue(queryResult(page([])));
     const second = renderRoute('/activity/events');
-    fireEvent.click(screen.getByText('Server filters'));
+    fireEvent.click(screen.getByText('More server filters'));
     fireEvent.click(screen.getByRole('checkbox', { name: 'Rejected' }));
     expect(screen.getByText('No External Events match these filters')).toBeInTheDocument();
     expect(screen.getByText(/authoritative zero-match snapshot/)).toBeInTheDocument();

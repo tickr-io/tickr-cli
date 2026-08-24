@@ -2,7 +2,7 @@
 // server before its fixed 200-row limit; only the explicitly local Find field
 // narrows the page already in memory.
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useEventTail, useServerEvent, EVENT_BUFFER_CAP } from '@/api/hooks';
 import type {
@@ -124,6 +124,10 @@ function matchesLocalFind(event: Event, needle: string): boolean {
     ...event.normalized.references.flatMap((reference) => [reference.name, reference.code]),
   ];
   return namesAndCodes.some((value) => value?.toLocaleLowerCase().includes(needle));
+}
+
+function eventMinuteLabel(timestamp: string): string {
+  return new Date(timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
 export function EventsPage() {
@@ -282,6 +286,58 @@ export function EventsPage() {
           </div>
         </div>
 
+        <div className="grid min-w-0 gap-3 border-b border-border bg-muted/15 p-4 lg:grid-cols-[minmax(15rem,1fr)_auto] lg:items-end">
+          <label className="min-w-0 space-y-1 text-xs font-medium text-muted-foreground">
+            <span>
+              Find on this page
+              <span className="ml-1 font-normal">— local to {events.length} loaded rows</span>
+            </span>
+            <Input
+              type="search"
+              aria-label="Find on this page"
+              value={localFind}
+              onChange={(event) => setLocalFind(event.target.value)}
+              placeholder="Name, action, Event type, or typed code"
+            />
+          </label>
+          <div className="flex min-w-0 flex-wrap items-center gap-2" aria-label="Quick Event filters">
+            <button
+              type="button"
+              aria-pressed={attention.includes('Failure')}
+              onClick={() => setAttention((current) => toggleValue(current, 'Failure'))}
+              className={cn(
+                'rounded-full border px-2.5 py-1 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                attention.includes('Failure')
+                  ? 'border-destructive/60 bg-destructive/10 text-destructive'
+                  : 'border-border bg-background text-muted-foreground',
+              )}
+            >
+              Failures only
+            </button>
+            <button
+              type="button"
+              aria-pressed={attention.includes('Waiting')}
+              onClick={() => setAttention((current) => toggleValue(current, 'Waiting'))}
+              className={cn(
+                'rounded-full border px-2.5 py-1 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                attention.includes('Waiting')
+                  ? 'border-warning/60 bg-warning/10 text-warning'
+                  : 'border-border bg-background text-muted-foreground',
+              )}
+            >
+              Waiting only
+            </button>
+            <Button type="button" variant="ghost" size="sm" onClick={clearFilters} disabled={activeFilterCount === 0}>
+              Clear filters{activeFilterCount > 0 ? ` · ${activeFilterCount} active` : ''}
+            </Button>
+          </div>
+        </div>
+
+        <details>
+          <summary className="cursor-pointer border-b border-border px-4 py-3 text-sm font-medium hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
+            All server filters{activeFilterCount > 0 ? ` · ${activeFilterCount} active` : ''}
+          </summary>
+
         <div className="space-y-4 border-b border-border bg-muted/20 p-4">
           <div className="grid min-w-0 gap-4 lg:grid-cols-3">
             <div className="min-w-0 space-y-3 lg:col-span-2">
@@ -346,20 +402,7 @@ export function EventsPage() {
                   ))}
                 </select>
               </label>
-              <label className="min-w-0 space-y-1 text-xs font-medium">
-                <span>Find on this page</span>
-                <Input
-                  type="search"
-                  aria-label="Find on this page"
-                  value={localFind}
-                  onChange={(event) => setLocalFind(event.target.value)}
-                  placeholder="Loaded names and codes"
-                  aria-describedby="local-find-hint"
-                />
-                <span id="local-find-hint" className="block font-normal text-muted-foreground">
-                  Local search across these {events.length} loaded rows only.
-                </span>
-              </label>
+
             </div>
           </div>
 
@@ -410,110 +453,128 @@ export function EventsPage() {
                 </span>
               )}
             </form>
-            <Button
-              type="button"
-              variant="ghost"
-              onClick={clearFilters}
-              disabled={activeFilterCount === 0}
-              className="justify-self-start xl:justify-self-end"
-            >
-              Clear filters{activeFilterCount > 0 ? ` (${activeFilterCount})` : ''}
-            </Button>
           </div>
         </div>
+        </details>
 
-        {error && events.length === 0 ? (
-          <div className="p-6">
-            <QueryError error={error} />
-          </div>
-        ) : isLoading && events.length === 0 ? (
-          <div className="p-4">
-            <TableLoading rows={8} cols={5} />
-          </div>
-        ) : events.length === 0 ? (
-          <div className="py-10">
-            <EmptyState
-              title={activeFilterCount > 0 ? 'No matching events' : 'No events yet'}
-              description={
-                activeFilterCount > 0
-                  ? 'No retained Event matches every active complete-history filter.'
-                  : 'Events appear here as workflows run.'
-              }
-            />
-          </div>
-        ) : shown.length === 0 ? (
-          <div className="py-10">
-            <EmptyState
-              title="No loaded row matches"
-              description="Clear or change Find on this page. Complete-history filters are unchanged."
-            />
-          </div>
-        ) : (
-          <div
-            className="max-h-[65vh] overflow-y-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-            data-testid="event-stream"
-            tabIndex={0}
-            aria-label="Loaded Event history rows"
-          >
-            {shown.map((event) => (
-              <EventRow
-                key={event.seq}
-                ev={event}
-                nowMs={nowMs}
-                isNew={newSeqs.has(event.seq)}
-                selected={selectedSeq === event.seq}
-                onSelect={() => setSelectedSeq(event.seq)}
-              />
-            ))}
-          </div>
-        )}
+        <div className={cn('grid min-w-0', selectedEvent && 'md:grid-cols-[minmax(0,1fr)_25rem]')}>
+          <div className="min-w-0">
+            {error && events.length === 0 ? (
+              <div className="p-6">
+                <QueryError error={error} />
+              </div>
+            ) : isLoading && events.length === 0 ? (
+              <div className="p-4">
+                <TableLoading rows={8} cols={5} />
+              </div>
+            ) : events.length === 0 ? (
+              <div className="py-10">
+                <EmptyState
+                  title={activeFilterCount > 0 ? 'No matching events' : 'No events yet'}
+                  description={
+                    activeFilterCount > 0
+                      ? 'No retained Event matches every active complete-history filter.'
+                      : 'Events appear here as workflows run.'
+                  }
+                />
+              </div>
+            ) : shown.length === 0 ? (
+              <div className="py-10">
+                <EmptyState
+                  title="No loaded row matches"
+                  description="Clear or change Find on this page. Complete-history filters are unchanged."
+                />
+              </div>
+            ) : (
+              <>
+                <div className="hidden grid-cols-[4rem_0.75rem_minmax(12rem,1fr)_minmax(8rem,0.6fr)_auto] gap-x-3 border-b border-border px-4 py-2 font-mono text-[10px] font-semibold uppercase tracking-wider text-muted-foreground md:grid">
+                  <span>Time</span><span aria-hidden /><span>What changed</span><span>Raw type</span><span>Identity</span>
+                </div>
+                <div
+                  className="max-h-[65vh] overflow-y-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                  data-testid="event-stream"
+                  tabIndex={0}
+                  aria-label="Loaded Event history rows"
+                >
+                  {shown.map((event, index) => {
+                    const minute = eventMinuteLabel(event.ts);
+                    const previousMinute = index > 0 ? eventMinuteLabel(shown[index - 1].ts) : null;
+                    return (
+                      <Fragment key={event.seq}>
+                        {minute !== previousMinute && (
+                          <div
+                            className="flex items-center gap-3 border-b border-border bg-muted/30 px-4 py-1.5 font-mono text-[11px] text-muted-foreground"
+                            data-testid="event-time-band"
+                          >
+                            <time dateTime={event.ts}>{minute}</time>
+                            <span className="h-px flex-1 bg-border" aria-hidden />
+                          </div>
+                        )}
+                        <EventRow
+                          ev={event}
+                          nowMs={nowMs}
+                          isNew={newSeqs.has(event.seq)}
+                          selected={selectedSeq === event.seq}
+                          onSelect={() => setSelectedSeq(event.seq)}
+                          variant="ledger"
+                        />
+                      </Fragment>
+                    );
+                  })}
+                </div>
+              </>
+            )}
 
-        {error && events.length > 0 && (
-          <div className="border-t border-destructive/30 bg-destructive/5 px-4 py-2 text-xs text-destructive" role="alert">
-            History request failed. The visible snapshot is preserved. {error.message}
-          </div>
-        )}
+            {error && events.length > 0 && (
+              <div className="border-t border-destructive/30 bg-destructive/5 px-4 py-2 text-xs text-destructive" role="alert">
+                History request failed. The visible snapshot is preserved. {error.message}
+              </div>
+            )}
 
-        <div className="flex flex-col gap-3 border-t border-border px-4 py-3 text-xs text-muted-foreground sm:flex-row sm:items-center sm:justify-between">
-          <div aria-live="polite" className="tabular-nums">
-            {matchingCount === 0
-              ? '0 matching Events'
-              : `${pageStart.toLocaleString()}–${rangeEnd.toLocaleString()} of ${matchingCount.toLocaleString()} matching Events`}
-            {normalizedFind && ` · ${shown.length} visible on this page`}
+            <div className="flex flex-col gap-3 border-t border-border px-4 py-3 text-xs text-muted-foreground sm:flex-row sm:items-center sm:justify-between">
+              <div aria-live="polite" className="tabular-nums">
+                {matchingCount === 0
+                  ? '0 matching Events'
+                  : `${pageStart.toLocaleString()}–${rangeEnd.toLocaleString()} of ${matchingCount.toLocaleString()} matching Events`}
+                {normalizedFind && ` · ${shown.length} visible on this page`}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {isFetching && <span role="status">Loading history…</span>}
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={loadNewer}
+                  disabled={!newerCursor || isFetching}
+                >
+                  Newer
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={loadOlder}
+                  disabled={!olderCursor || isFetching}
+                >
+                  Older
+                </Button>
+              </div>
+            </div>
+            <div className="border-t border-border px-4 py-2 text-xs text-muted-foreground">
+              Fixed {EVENT_BUFFER_CAP}-row pages · structured filters cover all retained history · Find on this page is local
+            </div>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {isFetching && <span role="status">Loading history…</span>}
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={loadNewer}
-              disabled={!newerCursor || isFetching}
-            >
-              Newer
-            </Button>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={loadOlder}
-              disabled={!olderCursor || isFetching}
-            >
-              Older
-            </Button>
-          </div>
-        </div>
-        <div className="border-t border-border px-4 py-2 text-xs text-muted-foreground">
-          Fixed {EVENT_BUFFER_CAP}-row pages · structured filters cover all retained history · Find on this page is local
+          <EventInspector
+            event={selectedEvent}
+            mode="inline"
+            onOpenChange={(open) => {
+              if (!open) setSelectedSeq(null);
+            }}
+          />
         </div>
       </section>
       </main>
-      <EventInspector
-        event={selectedEvent}
-        onOpenChange={(open) => {
-          if (!open) setSelectedSeq(null);
-        }}
-      />
+
       {serverEventId && (
         <ServerEventInspector serverEventId={serverEventId} onClose={closeServerEvent} />
       )}

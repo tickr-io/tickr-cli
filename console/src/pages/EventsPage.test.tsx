@@ -109,6 +109,9 @@ describe('EventsPage retained history', () => {
     expect(rows).toHaveLength(3);
     expect(within(rows[0]).getByText('WorkflowCompleted')).toBeInTheDocument();
     expect(screen.getByText('workflow completed')).toBeInTheDocument();
+    expect(screen.getByText('What changed')).toBeInTheDocument();
+    expect(screen.getByText('Raw type')).toBeInTheDocument();
+    expect(screen.getAllByTestId('event-time-band').length).toBeGreaterThan(0);
   });
 
   it('renders a fixed 200-row page with a snapshot matching range and opaque navigation', () => {
@@ -181,6 +184,15 @@ describe('EventsPage retained history', () => {
     expect(screen.getByText('1–2 of 2 matching Events')).toBeInTheDocument();
   });
 
+  it('exposes common complete-history filters before the full filter panel', () => {
+    setTail([ev('TaskFailed')]);
+    renderPage();
+    fireEvent.click(screen.getByRole('button', { name: 'Failures only' }));
+    expect(mockTail).toHaveBeenLastCalledWith(true, { attention: ['Failure'] });
+    fireEvent.click(screen.getByRole('button', { name: 'Waiting only' }));
+    expect(mockTail).toHaveBeenLastCalledWith(true, { attention: ['Failure', 'Waiting'] });
+  });
+
   it('keeps Find on this page explicitly local to loaded names and codes', async () => {
     const alpha = ev('TaskQueued');
     alpha.normalized.subject = {
@@ -204,7 +216,7 @@ describe('EventsPage retained history', () => {
     expect(screen.getAllByTestId('event-row')).toHaveLength(1);
     expect(screen.getByText('Reconcile alpha orders')).toBeInTheDocument();
     expect(screen.getByText(/1 visible on this page/)).toBeInTheDocument();
-    expect(screen.getByText(/Local search across these 2 loaded rows only/)).toBeInTheDocument();
+    expect(screen.getByText(/local to 2 loaded rows/)).toBeInTheDocument();
     expect(mockTail).toHaveBeenLastCalledWith(true, {});
   });
 
@@ -269,6 +281,7 @@ describe('EventsPage retained history', () => {
     await user.keyboard('{Enter}');
     expect(inspect).toHaveAttribute('aria-pressed', 'true');
     expect(inspect.closest('[data-testid="event-row"]')).toHaveAttribute('data-selected', 'true');
+    expect(screen.getByRole('complementary', { name: 'Selected Event facts' })).toBeInTheDocument();
     fireEvent.click(screen.getByText('Raw payload · unchanged evidence'));
     expect(screen.getByText(/collapsed until opened/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Close' }));

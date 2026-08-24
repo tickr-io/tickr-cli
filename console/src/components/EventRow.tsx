@@ -44,16 +44,20 @@ export function EventRow({
   isNew,
   selected = false,
   onSelect,
+  variant = 'compact',
 }: {
   ev: ApiEvent;
   nowMs: number;
   isNew: boolean;
   selected?: boolean;
   onSelect?: () => void;
+  variant?: 'compact' | 'ledger';
 }) {
   const token = eventToken(ev.event_type, ev.normalized.facts);
   const { action, subject, context } = describeEvent(ev);
   const subjectLabel = subject ? entityDisplay(subject) : ev.server_event_code;
+  const ledger = variant === 'ledger';
+  const taskScoped = subject?.kind === 'Task' || subject?.kind === 'TaskInstance';
   const main = (
     <>
       <span className="block min-w-0 truncate font-medium" title={subjectLabel}>
@@ -70,21 +74,36 @@ export function EventRow({
   return (
     <div
       className={cn(
-        'grid min-w-0 grid-cols-[4rem_0.5rem_minmax(0,1fr)_4rem] items-center gap-x-3 gap-y-1 border-b border-border/60 px-4 py-2 text-sm transition-colors md:grid-cols-[4rem_0.5rem_minmax(12rem,1fr)_auto_minmax(8rem,0.6fr)_4rem]',
+        'grid min-w-0 items-center gap-x-3 gap-y-1 border-b border-border/60 px-4 py-2 text-sm transition-colors',
+        ledger
+          ? 'grid-cols-[4rem_0.75rem_minmax(0,1fr)_auto] md:grid-cols-[4rem_0.75rem_minmax(12rem,1fr)_minmax(8rem,0.6fr)_auto]'
+          : 'grid-cols-[4rem_0.5rem_minmax(0,1fr)_4rem] md:grid-cols-[4rem_0.5rem_minmax(12rem,1fr)_auto_minmax(8rem,0.6fr)_4rem]',
         isNew && 'animate-in fade-in slide-in-from-top-1 duration-300',
-        selected && 'bg-accent/60',
+        selected && 'bg-primary/5 shadow-[inset_3px_0_hsl(var(--primary))]',
       )}
       data-testid="event-row"
       data-selected={selected || undefined}
     >
       <span className="font-mono text-xs tabular-nums text-muted-foreground">
-        {clockTime(ev.ts)}
+        <span className="block text-foreground">{clockTime(ev.ts)}</span>
+        {ledger && <span className="block text-[10px]">{relTime(ev.ts, nowMs)}</span>}
       </span>
-      <span className={cn('h-2 w-2 rounded-full', TOKEN_DOT[token])} aria-hidden />
+      <span
+        className={cn(
+          'relative h-2 w-2 rounded-full',
+          TOKEN_DOT[token],
+          ledger &&
+            'self-stretch before:absolute before:bottom-[-0.5rem] before:left-[0.21875rem] before:top-[-0.5rem] before:w-px before:bg-border after:absolute after:left-0 after:top-1/2 after:h-2 after:w-2 after:-translate-y-1/2 after:rounded-full after:bg-inherit',
+        )}
+        aria-hidden
+      />
       {onSelect ? (
         <button
           type="button"
-          className="min-w-0 rounded text-left hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className={cn(
+            'min-w-0 rounded text-left hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+            ledger && taskScoped && 'pl-3',
+          )}
           aria-pressed={selected}
           aria-label={`Inspect ${action} for ${subjectLabel}`}
           onClick={onSelect}
@@ -92,9 +111,15 @@ export function EventRow({
           {main}
         </button>
       ) : (
-        <span className="min-w-0">{main}</span>
+        <span className={cn('min-w-0', ledger && taskScoped && 'pl-3')}>{main}</span>
       )}
-      <span className="col-start-3 row-start-2 md:col-start-auto md:row-auto">
+      <span
+        className={cn(
+          ledger
+            ? 'col-start-3 row-start-2 md:col-start-5 md:row-start-auto md:justify-self-end'
+            : 'col-start-3 row-start-2 md:col-start-auto md:row-auto',
+        )}
+      >
         {subject?.code ? (
           <OperatorCode
             code={subject.code}
@@ -113,16 +138,21 @@ export function EventRow({
       </span>
       <span
         className={cn(
-          'col-start-3 row-start-3 min-w-0 truncate font-mono text-[11px] md:col-start-auto md:row-auto',
+          'min-w-0 truncate font-mono text-[11px]',
+          ledger
+            ? 'col-start-3 row-start-3 md:col-start-4 md:row-start-auto'
+            : 'col-start-3 row-start-3 md:col-start-auto md:row-auto',
           TOKEN_TEXT[token],
         )}
         title={ev.event_type}
       >
         {ev.event_type}
       </span>
-      <span className="col-start-4 row-start-1 text-right text-xs tabular-nums text-muted-foreground md:col-start-auto md:row-auto">
-        {relTime(ev.ts, nowMs)}
-      </span>
+      {!ledger && (
+        <span className="col-start-4 row-start-1 text-right text-xs tabular-nums text-muted-foreground md:col-start-auto md:row-auto">
+          {relTime(ev.ts, nowMs)}
+        </span>
+      )}
     </div>
   );
 }

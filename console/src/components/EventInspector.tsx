@@ -127,9 +127,11 @@ function factUuids(value: unknown, path = 'fact'): Array<{ label: string; uuid: 
 export function EventInspector({
   event,
   onOpenChange,
+  mode = 'sheet',
 }: {
   event: Event | null;
   onOpenChange: (open: boolean) => void;
+  mode?: 'sheet' | 'inline';
 }) {
   const description = event ? describeEvent(event) : null;
   const subject = event?.normalized.subject ?? null;
@@ -156,6 +158,150 @@ export function EventInspector({
       )
     : [];
 
+  const content = event && description ? (
+    <div className="min-w-0 space-y-6">
+      <section aria-labelledby="event-change-heading">
+        <h3 id="event-change-heading" className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+          What changed
+        </h3>
+        <p className="mt-2 text-base font-medium">{description.action}</p>
+        {description.context.length > 0 && (
+          <p className="mt-1 text-sm text-muted-foreground">{description.context.join(' · ')}</p>
+        )}
+        {subject && !subject.name && (
+          <p className="mt-2 rounded border border-border bg-muted/30 px-2.5 py-2 text-xs text-muted-foreground">
+            No human name was retained for this identity; the code and UUID remain authoritative.
+          </p>
+        )}
+      </section>
+
+      <section aria-labelledby="event-hierarchy-heading">
+        <h3 id="event-hierarchy-heading" className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+          Subject hierarchy
+        </h3>
+        {hierarchy.length > 0 ? (
+          <ul className="mt-2 space-y-2">
+            {hierarchy.map((entity) => (
+              <IdentityRow key={`${entity.kind}-${entity.id}`} entity={entity} />
+            ))}
+          </ul>
+        ) : (
+          <p className="mt-2 text-sm text-muted-foreground">No hierarchy was proven by retained evidence.</p>
+        )}
+      </section>
+
+      <section aria-labelledby="event-facts-heading">
+        <h3 id="event-facts-heading" className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+          Event facts
+        </h3>
+        <dl className="mt-2 divide-y divide-border rounded-md border border-border">
+          <div className="grid grid-cols-[minmax(7rem,0.7fr)_minmax(0,1.3fr)] gap-3 px-3 py-2 text-sm">
+            <dt className="text-muted-foreground">Kind</dt>
+            <dd className="break-words">{factLabel(event.normalized.facts.kind)}</dd>
+          </div>
+          {facts.map(([key, value]) => (
+            <div
+              key={key}
+              className="grid grid-cols-[minmax(7rem,0.7fr)_minmax(0,1.3fr)] gap-3 px-3 py-2 text-sm"
+            >
+              <dt className="text-muted-foreground">{factLabel(key)}</dt>
+              <dd className="min-w-0 break-words font-mono text-xs">{factValue(value)}</dd>
+            </div>
+          ))}
+        </dl>
+      </section>
+
+      <section aria-labelledby="event-related-heading">
+        <h3 id="event-related-heading" className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+          Related identities
+        </h3>
+        {identities.length > 0 ? (
+          <ul className="mt-2 space-y-2">
+            {identities.map((entity) => (
+              <IdentityRow key={`${entity.kind}-${entity.id}`} entity={entity} />
+            ))}
+          </ul>
+        ) : (
+          <p className="mt-2 text-sm text-muted-foreground">No related identity was proven.</p>
+        )}
+        {additionalFactUuids.length > 0 && (
+          <ul className="mt-2 space-y-2">
+            {additionalFactUuids.map((item) => (
+              <li key={item.uuid} className="rounded-md border border-border/70 p-2.5">
+                <div className="mb-1 text-xs text-muted-foreground">{item.label}</div>
+                <UuidCopy uuid={item.uuid} label={item.label} />
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
+      <section aria-labelledby="event-occurrence-heading">
+        <h3 id="event-occurrence-heading" className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+          Occurrence
+        </h3>
+        <dl className="mt-2 grid grid-cols-[7rem_minmax(0,1fr)] gap-x-3 gap-y-2 text-sm">
+          <dt className="text-muted-foreground">Timestamp</dt>
+          <dd className="break-all font-mono text-xs">{event.ts}</dd>
+          <dt className="text-muted-foreground">Sequence</dt>
+          <dd className="font-mono text-xs">{event.seq}</dd>
+          <dt className="text-muted-foreground">Event type</dt>
+          <dd className="break-all font-mono text-xs">{event.event_type}</dd>
+          <dt className="text-muted-foreground">Server Event</dt>
+          <dd>
+            <OperatorCode
+              code={event.server_event_code}
+              uuid={event.id}
+              label={`Server Event ${event.seq}`}
+            />
+          </dd>
+        </dl>
+      </section>
+
+      <section aria-labelledby="event-raw-heading">
+        <h3 id="event-raw-heading" className="sr-only">Raw evidence</h3>
+        <details className="rounded-md border border-border bg-muted/15">
+          <summary className="cursor-pointer rounded px-3 py-2 text-sm font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+            Raw payload · unchanged evidence
+          </summary>
+          <pre className="max-h-[28rem] min-w-0 overflow-auto whitespace-pre-wrap break-all border-t border-border p-3 font-mono text-xs">
+            {JSON.stringify(event.payload, null, 2)}
+          </pre>
+        </details>
+      </section>
+    </div>
+  ) : null;
+
+  if (mode === 'inline') {
+    if (!event || !description) return null;
+    return (
+      <aside
+        className="min-w-0 border-t border-border bg-background/40 md:max-h-[65vh] md:overflow-y-auto md:border-l md:border-t-0"
+        aria-label="Selected Event facts"
+      >
+        <header className="sticky top-0 z-10 flex items-start justify-between gap-3 border-b border-border bg-card px-4 py-3">
+          <div className="min-w-0">
+            <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Selected Event</p>
+            <h2 className="truncate text-base font-semibold">{description.action}</h2>
+            <p className="truncate text-xs text-muted-foreground">
+              {subject
+                ? `${entityKindLabel(subject.kind)} ${entityDisplay(subject)}`
+                : 'No primary subject was proven.'}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => onOpenChange(false)}
+            className="rounded px-2 py-1 text-xs text-muted-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            Close
+          </button>
+        </header>
+        <div className="min-w-0 p-4">{content}</div>
+      </aside>
+    );
+  }
+
   return (
     <Sheet open={event !== null} onOpenChange={onOpenChange}>
       <SheetContent className="flex w-full min-w-0 flex-col gap-0 overflow-hidden p-0 sm:max-w-xl">
@@ -167,118 +313,8 @@ export function EventInspector({
               : 'No primary subject was proven by this Event type.'}
           </SheetDescription>
         </SheetHeader>
-        {event && description && (
-          <div className="min-w-0 flex-1 space-y-6 overflow-y-auto overflow-x-hidden p-4">
-            <section aria-labelledby="event-change-heading">
-              <h3 id="event-change-heading" className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                What changed
-              </h3>
-              <p className="mt-2 text-base font-medium">{description.action}</p>
-              {description.context.length > 0 && (
-                <p className="mt-1 text-sm text-muted-foreground">{description.context.join(' · ')}</p>
-              )}
-              {subject && !subject.name && (
-                <p className="mt-2 rounded border border-border bg-muted/30 px-2.5 py-2 text-xs text-muted-foreground">
-                  No human name was retained for this identity; the code and UUID remain authoritative.
-                </p>
-              )}
-            </section>
-
-            <section aria-labelledby="event-hierarchy-heading">
-              <h3 id="event-hierarchy-heading" className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                Subject hierarchy
-              </h3>
-              {hierarchy.length > 0 ? (
-                <ul className="mt-2 space-y-2">
-                  {hierarchy.map((entity) => (
-                    <IdentityRow key={`${entity.kind}-${entity.id}`} entity={entity} />
-                  ))}
-                </ul>
-              ) : (
-                <p className="mt-2 text-sm text-muted-foreground">No hierarchy was proven by retained evidence.</p>
-              )}
-            </section>
-
-            <section aria-labelledby="event-facts-heading">
-              <h3 id="event-facts-heading" className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                Event facts
-              </h3>
-              <dl className="mt-2 divide-y divide-border rounded-md border border-border">
-                <div className="grid grid-cols-[minmax(7rem,0.7fr)_minmax(0,1.3fr)] gap-3 px-3 py-2 text-sm">
-                  <dt className="text-muted-foreground">Kind</dt>
-                  <dd className="break-words">{factLabel(event.normalized.facts.kind)}</dd>
-                </div>
-                {facts.map(([key, value]) => (
-                  <div
-                    key={key}
-                    className="grid grid-cols-[minmax(7rem,0.7fr)_minmax(0,1.3fr)] gap-3 px-3 py-2 text-sm"
-                  >
-                    <dt className="text-muted-foreground">{factLabel(key)}</dt>
-                    <dd className="min-w-0 break-words font-mono text-xs">{factValue(value)}</dd>
-                  </div>
-                ))}
-              </dl>
-            </section>
-
-            <section aria-labelledby="event-related-heading">
-              <h3 id="event-related-heading" className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                Related identities
-              </h3>
-              {identities.length > 0 ? (
-                <ul className="mt-2 space-y-2">
-                  {identities.map((entity) => (
-                    <IdentityRow key={`${entity.kind}-${entity.id}`} entity={entity} />
-                  ))}
-                </ul>
-              ) : (
-                <p className="mt-2 text-sm text-muted-foreground">No related identity was proven.</p>
-              )}
-              {additionalFactUuids.length > 0 && (
-                <ul className="mt-2 space-y-2">
-                  {additionalFactUuids.map((item) => (
-                    <li key={item.uuid} className="rounded-md border border-border/70 p-2.5">
-                      <div className="mb-1 text-xs text-muted-foreground">{item.label}</div>
-                      <UuidCopy uuid={item.uuid} label={item.label} />
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </section>
-
-            <section aria-labelledby="event-occurrence-heading">
-              <h3 id="event-occurrence-heading" className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                Occurrence
-              </h3>
-              <dl className="mt-2 grid grid-cols-[7rem_minmax(0,1fr)] gap-x-3 gap-y-2 text-sm">
-                <dt className="text-muted-foreground">Timestamp</dt>
-                <dd className="break-all font-mono text-xs">{event.ts}</dd>
-                <dt className="text-muted-foreground">Sequence</dt>
-                <dd className="font-mono text-xs">{event.seq}</dd>
-                <dt className="text-muted-foreground">Event type</dt>
-                <dd className="break-all font-mono text-xs">{event.event_type}</dd>
-                <dt className="text-muted-foreground">Server Event</dt>
-                <dd>
-                  <OperatorCode
-                    code={event.server_event_code}
-                    uuid={event.id}
-                    label={`Server Event ${event.seq}`}
-                  />
-                </dd>
-              </dl>
-            </section>
-
-            <section aria-labelledby="event-raw-heading">
-              <h3 id="event-raw-heading" className="sr-only">Raw evidence</h3>
-              <details className="rounded-md border border-border bg-muted/15">
-                <summary className="cursor-pointer rounded px-3 py-2 text-sm font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-                  Raw payload · unchanged evidence
-                </summary>
-                <pre className="max-h-[28rem] min-w-0 overflow-auto whitespace-pre-wrap break-all border-t border-border p-3 font-mono text-xs">
-                  {JSON.stringify(event.payload, null, 2)}
-                </pre>
-              </details>
-            </section>
-          </div>
+        {content && (
+          <div className="min-w-0 flex-1 overflow-y-auto overflow-x-hidden p-4">{content}</div>
         )}
       </SheetContent>
     </Sheet>

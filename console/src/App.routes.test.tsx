@@ -63,9 +63,9 @@ describe('route smoke tests', () => {
 
   it('serves the real Event log on /events — no placeholder remains', () => {
     renderRoute('/events');
-    // The live-tail chrome renders even when the first poll fails (fetch is
-    // stubbed to reject above); only the stream body shows the error state.
-    expect(screen.getByText(/polling \/api\/events every 5s/)).toBeInTheDocument();
+    // Fetch is stubbed to reject above; route ownership is proven by the real
+    // page heading rather than by an asynchronous data-state message.
+    expect(screen.getByRole('heading', { name: 'Event log' })).toBeInTheDocument();
     expect(screen.queryByText('GET /api/events?after=<cursor>')).not.toBeInTheDocument();
   });
 });
