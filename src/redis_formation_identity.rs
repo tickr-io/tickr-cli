@@ -885,10 +885,14 @@ mod tests {
         assert_eq!(projection.profile, "all-redis");
         assert_eq!(projection.topology, "distributed");
         assert_eq!(projection.roles.len(), ALL_COORDINATION_ROLES.len());
-        assert!(projection
-            .roles
-            .iter()
-            .all(|role| role.implementation == "redis" && role.protocol.version == 1));
+        assert!(projection.roles.iter().all(|role| {
+            let expected_version = if role.role == "ingress-idempotency-store" {
+                2
+            } else {
+                1
+            };
+            role.implementation == "redis" && role.protocol.version == expected_version
+        }));
         assert!(projection.choreography.safe_pickup_handoff);
         assert!(projection.choreography.safe_attempt_outcome_handoff);
         assert!(projection.choreography.safe_cancellation_fence);

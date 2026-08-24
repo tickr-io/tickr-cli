@@ -158,8 +158,9 @@ async fn duplicate_delivery_is_idempotent_via_on_conflict() -> Result<(), Box<dy
     let wfi_id = Uuid::parse_str(&projection.id)?;
     let ti_id = Uuid::parse_str(&projection.task_instances[0].id)?;
 
-    persist_compaction_projection(&repositories, &projection, Some(Utc::now()), None).await?;
-    persist_compaction_projection(&repositories, &projection, Some(Utc::now()), None).await?;
+    let completed_at = Utc::now();
+    persist_compaction_projection(&repositories, &projection, Some(completed_at), None).await?;
+    persist_compaction_projection(&repositories, &projection, Some(completed_at), None).await?;
 
     let wfi_count: i64 = sqlx::query("SELECT count(*) FROM workflow_instances WHERE id = $1")
         .bind(wfi_id)

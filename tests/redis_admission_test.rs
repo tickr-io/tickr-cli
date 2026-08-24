@@ -761,6 +761,16 @@ fn identity_candidate_with_capacity(
     use_calibrated_minima: bool,
 ) -> RedisFormationAdmissionCandidate {
     let descriptor = resolve_formation(&FormationSelection::all_redis()).unwrap();
+    let manifests = operation_manifests();
+    for manifest in &manifests {
+        let resolved = descriptor.roles.get(manifest.role());
+        assert_eq!(
+            manifest.protocol(),
+            resolved.protocol,
+            "operation-manifest protocol drift for {:?}",
+            manifest.role()
+        );
+    }
     let role_limits = ALL_COORDINATION_ROLES
         .iter()
         .map(|role| {
@@ -785,7 +795,7 @@ fn identity_candidate_with_capacity(
         .collect();
     RedisFormationAdmissionCandidate::construct(
         &descriptor,
-        operation_manifests(),
+        manifests,
         RedisNamespaceIdentity::new("integration-formation").unwrap(),
         role_limits,
         RedisDurabilityConfiguration::primary_local_aof(configured_capacity_bytes),

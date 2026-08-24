@@ -3906,6 +3906,16 @@ async fn reject_tracer_control_plane_request() -> Response {
         .into_response()
 }
 
+async fn tracer_control_plane_events(headers: HeaderMap) -> Response {
+    assert_eq!(
+        headers.get(AUTHORIZATION),
+        Some(&HeaderValue::from_static(
+            "Bearer AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        ))
+    );
+    Json(Vec::<Value>::new()).into_response()
+}
+
 async fn tracer_control_plane_instances(
     State(state): State<Arc<TracerControlState>>,
     headers: HeaderMap,
@@ -4043,6 +4053,7 @@ impl TracerFormation {
                 "/tickr.ConductorRelayService/StreamConductorRelay",
                 post(accept_tracer_relay),
             )
+            .route("/api/internal/events", get(tracer_control_plane_events))
             .route(
                 "/api/workflows/instances",
                 get(tracer_control_plane_instances),
@@ -4343,6 +4354,7 @@ impl AllNatsTracerFormation {
                 "/tickr.ConductorRelayService/StreamConductorRelay",
                 post(accept_tracer_relay),
             )
+            .route("/api/internal/events", get(tracer_control_plane_events))
             .route(
                 "/api/workflows/instances",
                 get(tracer_control_plane_instances),
@@ -4619,7 +4631,8 @@ async fn await_direct_http_state(
     description: &str,
     predicate: impl Fn(&Value) -> bool,
 ) -> Value {
-    timeout(TRACER_TIMEOUT, async {
+    let mut last_observation = None;
+    match timeout(TRACER_TIMEOUT, async {
         loop {
             if let Ok(response) = client.get(format!("{endpoint}{path}")).send().await {
                 if response.status() == StatusCode::OK {
@@ -4627,6 +4640,7 @@ async fn await_direct_http_state(
                         if predicate(&value) {
                             return value;
                         }
+                        last_observation = Some(value);
                     }
                 }
             }
@@ -4634,7 +4648,12 @@ async fn await_direct_http_state(
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("timed out awaiting direct HTTP state: {description}"))
+    {
+        Ok(value) => value,
+        Err(_) => panic!(
+            "timed out awaiting direct HTTP state: {description}; last observation: {last_observation:?}"
+        ),
+    }
 }
 
 fn successful_tool_observation<'a>(

@@ -740,10 +740,10 @@ fn protocol_identity(profile: FormationProfile, role: CoordinationRole) -> Proto
             "tickr.event-ingress.disabled"
         }
     };
-    let version = if profile == FormationProfile::AllNats {
-        tickr_proto::coord::all_nats::PROTOCOL_VERSION
-    } else {
-        1
+    let version = match (profile, role) {
+        (FormationProfile::AllNats, _) => tickr_proto::coord::all_nats::PROTOCOL_VERSION,
+        (FormationProfile::AllRedis, CoordinationRole::IngressIdempotencyStore) => 2,
+        _ => 1,
     };
     ProtocolIdentity::new(name, version)
 }
@@ -881,7 +881,15 @@ mod tests {
         ];
 
         for (resolved, expected_name) in descriptor.roles.iter().zip(expected) {
-            assert_eq!(resolved.protocol, ProtocolIdentity::new(expected_name, 1));
+            let expected_version = if resolved.role == CoordinationRole::IngressIdempotencyStore {
+                2
+            } else {
+                1
+            };
+            assert_eq!(
+                resolved.protocol,
+                ProtocolIdentity::new(expected_name, expected_version)
+            );
             assert!(!resolved.protocol.name.contains("://"));
             assert!(!resolved.protocol.name.contains('@'));
             assert!(!resolved.protocol.name.contains("password"));
