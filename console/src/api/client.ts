@@ -30,6 +30,12 @@ export type UpcomingInstance = components['schemas']['UpcomingInstance'];
 export type TaskLogs = components['schemas']['TaskLogs'];
 export type TaskLogPage = components['schemas']['TaskLogBatchResponse'];
 export type Event = components['schemas']['Event'];
+export type EventPage = components['schemas']['EventPage'];
+export type EventCategory = components['schemas']['EventCategory'];
+export type EventType = components['schemas']['EventType'];
+export type EventAttention = components['schemas']['EventAttention'];
+export type EventHistoryQuery =
+  NonNullable<paths['/api/events']['get']['parameters']['query']>;
 export type TriggerProvenanceView = components['schemas']['TriggerProvenanceView'];
 export type IdentityRef = components['schemas']['IdentityRef'];
 export type ReplayResult = components['schemas']['ReplayResult'];

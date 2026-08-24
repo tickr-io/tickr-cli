@@ -6,26 +6,27 @@ use crate::commands::client::{
 use anyhow::Result;
 use async_nats::Client;
 use axum::{
-    extract::{OriginalUri, Path, Query, Request, State},
+    extract::{OriginalUri, Path, Query, RawQuery, Request, State},
     http::{header, HeaderMap, StatusCode},
     middleware::{from_fn_with_state, Next},
     response::{IntoResponse, Response},
     routing::get,
     Json, Router,
 };
-use chrono::Datelike;
+use chrono::{DateTime, Datelike, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tickr_executor::log_stream::LogStreamProvider;
 use tickr_proto::tickr_api as api;
 use tokio::sync::watch;
-use utoipa::{IntoParams, ToSchema};
+use utoipa::{IntoParams, PartialSchema, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
 pub type FormationReadiness = Arc<dyn Fn() -> bool + Send + Sync>;
 pub type FormationDiagnostics = Arc<dyn Fn() -> serde_json::Value + Send + Sync>;
+pub type EventPullDiagnostics = Arc<dyn Fn() -> super::health::EventPullHealth + Send + Sync>;
 
 /// Header name signaling whether the live half of a merged-list response was
 /// successfully fetched. Picked instead of a body envelope so existing UI
@@ -247,6 +248,7 @@ pub struct AppState {
     lite_ready: Option<Arc<std::sync::atomic::AtomicBool>>,
     distributed_ready: Option<FormationReadiness>,
     distributed_diagnostics: Option<FormationDiagnostics>,
+    lite_event_pull: Option<EventPullDiagnostics>,
     console_assets: Option<ConsoleAssetResolver>,
     executor_fleet: Arc<dyn tickr_executor::local_pickup::ExecutorFleetStatus>,
     // Immutable, location-free projection of the admitted formation descriptor.
@@ -351,6 +353,10 @@ async fn api_health_handler(
             &state.control_plane,
             state.executor_fleet.as_ref(),
             formation,
+            state
+                .lite_event_pull
+                .as_ref()
+                .expect("Tickr Lite AppState carries Event Pull diagnostics")(),
             state
                 .lite_ready
                 .as_ref()
@@ -2990,8 +2996,6 @@ fn render_cancel(resp: api::ApiCommandResponse) -> Response {
     }
 }
 
-/// Query parameters for the Event log poll: optional `after` (a `seq`
-/// cursor). Absent on first page load.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
 enum ActivityTransport {
     Http,
@@ -3461,51 +3465,388 @@ async fn get_activity_signal_handler(
     .into_response()
 }
 
+/// Complete-history Event query. Repeated enum parameters use OpenAPI form
+/// arrays (`category=Workflow&category=Task`); exact identifiers remain UUIDs.
 #[derive(Debug, Deserialize, ToSchema, IntoParams)]
+#[into_params(parameter_in = Query)]
 struct EventsQuery {
-    after: Option<i64>,
+    occurred_after: Option<String>,
+    occurred_before: Option<String>,
+    category: Option<Vec<super::dto::EventCategory>>,
+    event_type: Option<Vec<super::dto::EventType>>,
+    attention: Option<Vec<super::dto::EventAttention>>,
+    workflow_id: Option<String>,
+    workflow_instance_id: Option<String>,
+    task_instance_id: Option<String>,
+    edge_id: Option<String>,
+    signal_id: Option<String>,
+    patch_id: Option<String>,
+    cursor: Option<String>,
 }
 
-/// Cap on rows per Event log response — matches the page's buffer cap, so a
-/// first load fills the buffer exactly and a poll can never overflow it.
-const EVENTS_BATCH_LIMIT: i64 = 200;
+#[derive(Debug, Serialize, Deserialize)]
+struct EventCursorEnvelope {
+    version: u8,
+    filter_fingerprint: u64,
+    snapshot_high_water: i64,
+    boundary: i64,
+    direction: EventCursorDirection,
+}
 
-/// Handler for `GET /api/events?after=<seq>`. Serves the tenant events
-/// projection newest-first by `seq`: first load (no `after`) returns the
-/// latest 200; subsequent polls pass the highest `seq` seen and receive only
-/// strictly newer rows — no duplicates, no flicker. The cursor is `seq`
-/// (arrival order), not `ts`: a late-arriving event from a slow control-plane source
-/// would be skipped forever by a time cursor, and event UUIDs don't order.
-#[utoipa::path(summary = "API operation", description = "Public HTTP operation.", get, path = "/api/events", params(EventsQuery), responses((status = 200, body = Vec<super::dto::EventResponse>), (status = 500)))]
-async fn list_events_handler(
-    axum::extract::Query(query): axum::extract::Query<EventsQuery>,
-    State(state): State<Arc<AppState>>,
-) -> impl IntoResponse {
-    match state
-        .repositories
-        .events(
-            tickr_migrations::event_repository::EventFilter::All,
-            query.after,
-            EVENTS_BATCH_LIMIT,
-        )
-        .await
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum EventCursorDirection {
+    Older,
+    Newer,
+}
+
+struct ParsedEventsQuery {
+    filter: tickr_migrations::event_repository::EventHistoryFilter,
+    cursor: Option<String>,
+}
+
+fn invalid_events_query(detail: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({"error": format!("invalid events query: {detail}")})),
+    )
+        .into_response()
+}
+
+fn decode_query_component(value: &str) -> Result<String, &'static str> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => {
+                decoded.push(b' ');
+                index += 1;
+            }
+            b'%' if index + 2 < bytes.len() => {
+                let pair = std::str::from_utf8(&bytes[index + 1..index + 3])
+                    .map_err(|_| "invalid percent encoding")?;
+                decoded.push(u8::from_str_radix(pair, 16).map_err(|_| "invalid percent encoding")?);
+                index += 3;
+            }
+            b'%' => return Err("invalid percent encoding"),
+            byte => {
+                decoded.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8(decoded).map_err(|_| "query is not UTF-8")
+}
+
+fn parse_event_category(
+    value: &str,
+) -> Result<tickr_migrations::event_repository::EventCategory, &'static str> {
+    match value {
+        "Workflow" => Ok(tickr_migrations::event_repository::EventCategory::Workflow),
+        "Task" => Ok(tickr_migrations::event_repository::EventCategory::Task),
+        "Gate" => Ok(tickr_migrations::event_repository::EventCategory::Gate),
+        _ => Err("unknown category"),
+    }
+}
+
+fn parse_event_attention(
+    value: &str,
+) -> Result<tickr_migrations::event_repository::EventAttention, &'static str> {
+    match value {
+        "Success" => Ok(tickr_migrations::event_repository::EventAttention::Success),
+        "Failure" => Ok(tickr_migrations::event_repository::EventAttention::Failure),
+        "Cancellation" => Ok(tickr_migrations::event_repository::EventAttention::Cancellation),
+        "Waiting" => Ok(tickr_migrations::event_repository::EventAttention::Waiting),
+        _ => Err("unknown attention"),
+    }
+}
+
+fn parse_event_type(value: &str) -> Result<&'static str, &'static str> {
+    use super::dto::EventType;
+    let value = match value {
+        "CreateWorkflowInstance" => EventType::CreateWorkflowInstance,
+        "CancelWorkflowInstance" => EventType::CancelWorkflowInstance,
+        "WorkflowSubmitted" => EventType::WorkflowSubmitted,
+        "WorkflowInstanceCreated" => EventType::WorkflowInstanceCreated,
+        "WorkflowTriggered" => EventType::WorkflowTriggered,
+        "WorkflowCompleted" => EventType::WorkflowCompleted,
+        "WorkflowFailed" => EventType::WorkflowFailed,
+        "WorkflowCancelled" => EventType::WorkflowCancelled,
+        "WorkflowInstancePatched" => EventType::WorkflowInstancePatched,
+        "TaskInstanceCreated" => EventType::TaskInstanceCreated,
+        "TaskQueued" => EventType::TaskQueued,
+        "TaskDelivered" => EventType::TaskDelivered,
+        "TaskAssigned" => EventType::TaskAssigned,
+        "TaskStarted" => EventType::TaskStarted,
+        "TaskCompleted" => EventType::TaskCompleted,
+        "TaskFailed" => EventType::TaskFailed,
+        "TaskParked" => EventType::TaskParked,
+        "TaskCancelled" => EventType::TaskCancelled,
+        "GateDispatched" => EventType::GateDispatched,
+        "GateOutcome" => EventType::GateOutcome,
+        "GateTimeoutFired" => EventType::GateTimeoutFired,
+        _ => return Err("unknown event_type"),
+    };
+    Ok(value.as_str())
+}
+
+fn parse_query_uuid(value: &str, field: &'static str) -> Result<Uuid, String> {
+    Uuid::parse_str(value).map_err(|_| format!("{field} must be a UUID"))
+}
+
+fn parse_events_query(raw: Option<&str>) -> Result<ParsedEventsQuery, String> {
+    let mut filter = tickr_migrations::event_repository::EventHistoryFilter::default();
+    let mut cursor = None;
+    for pair in raw
+        .unwrap_or_default()
+        .split('&')
+        .filter(|pair| !pair.is_empty())
     {
-        Ok(rows) => match project_event_rows_with_activity(rows, state.repositories.as_ref()).await
-        {
-            Ok(rows) => (StatusCode::OK, Json(rows)).into_response(),
-            Err(error) => {
-                eprintln!("list_events_handler: Event normalization failed: {error}");
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({"error": "events projection unavailable"})),
-                )
-                    .into_response()
+        let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = decode_query_component(raw_key).map_err(str::to_owned)?;
+        let value = decode_query_component(raw_value).map_err(str::to_owned)?;
+        let repeated = value.split(',').filter(|value| !value.is_empty());
+        match key.as_str() {
+            "occurred_after" => {
+                filter.occurred_after = Some(
+                    DateTime::parse_from_rfc3339(&value)
+                        .map_err(|_| "occurred_after must be RFC3339".to_owned())?
+                        .with_timezone(&Utc),
+                );
+            }
+            "occurred_before" => {
+                filter.occurred_before = Some(
+                    DateTime::parse_from_rfc3339(&value)
+                        .map_err(|_| "occurred_before must be RFC3339".to_owned())?
+                        .with_timezone(&Utc),
+                );
+            }
+            "category" => {
+                for value in repeated {
+                    filter
+                        .categories
+                        .push(parse_event_category(value).map_err(str::to_owned)?);
+                }
+            }
+            "event_type" => {
+                for value in repeated {
+                    filter
+                        .event_types
+                        .push(parse_event_type(value).map_err(str::to_owned)?.to_owned());
+                }
+            }
+            "attention" => {
+                for value in repeated {
+                    filter
+                        .attention
+                        .push(parse_event_attention(value).map_err(str::to_owned)?);
+                }
+            }
+            "workflow_id" => {
+                filter.workflow_id = Some(parse_query_uuid(&value, "workflow_id")?);
+            }
+            "workflow_instance_id" => {
+                filter.workflow_instance_id =
+                    Some(parse_query_uuid(&value, "workflow_instance_id")?);
+            }
+            "task_instance_id" => {
+                filter.task_instance_id = Some(parse_query_uuid(&value, "task_instance_id")?);
+            }
+            "edge_id" => filter.edge_id = Some(parse_query_uuid(&value, "edge_id")?),
+            "signal_id" => filter.signal_id = Some(parse_query_uuid(&value, "signal_id")?),
+            "patch_id" => filter.patch_id = Some(parse_query_uuid(&value, "patch_id")?),
+            "cursor" => {
+                if cursor.replace(value).is_some() {
+                    return Err("cursor may appear only once".to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    filter.categories.sort_unstable();
+    filter.categories.dedup();
+    filter.event_types.sort();
+    filter.event_types.dedup();
+    filter.attention.sort_unstable();
+    filter.attention.dedup();
+    Ok(ParsedEventsQuery { filter, cursor })
+}
+
+fn event_filter_fingerprint(
+    filter: &tickr_migrations::event_repository::EventHistoryFilter,
+) -> u64 {
+    let canonical = serde_json::json!({
+        "occurred_after": filter.occurred_after.map(|value| value.to_rfc3339()),
+        "occurred_before": filter.occurred_before.map(|value| value.to_rfc3339()),
+        "category": filter.categories.iter().map(|value| match value {
+            tickr_migrations::event_repository::EventCategory::Workflow => "Workflow",
+            tickr_migrations::event_repository::EventCategory::Task => "Task",
+            tickr_migrations::event_repository::EventCategory::Gate => "Gate",
+        }).collect::<Vec<_>>(),
+        "event_type": filter.event_types,
+        "attention": filter.attention.iter().map(|value| match value {
+            tickr_migrations::event_repository::EventAttention::Success => "Success",
+            tickr_migrations::event_repository::EventAttention::Failure => "Failure",
+            tickr_migrations::event_repository::EventAttention::Cancellation => "Cancellation",
+            tickr_migrations::event_repository::EventAttention::Waiting => "Waiting",
+        }).collect::<Vec<_>>(),
+        "workflow_id": filter.workflow_id,
+        "workflow_instance_id": filter.workflow_instance_id,
+        "task_instance_id": filter.task_instance_id,
+        "edge_id": filter.edge_id,
+        "signal_id": filter.signal_id,
+        "patch_id": filter.patch_id,
+    });
+    fnv1a64(&serde_json::to_vec(&canonical).expect("Event filter serializes"))
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf29ce484222325, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+    })
+}
+
+fn encode_event_cursor(
+    fingerprint: u64,
+    snapshot_high_water: i64,
+    boundary: i64,
+    direction: EventCursorDirection,
+) -> String {
+    let envelope = EventCursorEnvelope {
+        version: 1,
+        filter_fingerprint: fingerprint,
+        snapshot_high_water,
+        boundary,
+        direction,
+    };
+    let body = serde_json::to_vec(&envelope).expect("Event cursor serializes");
+    let checksum = fnv1a64(&[b"tickr-event-cursor-v1:", body.as_slice()].concat());
+    format!("ev1.{}.{checksum:016x}", hex::encode(body))
+}
+
+fn decode_event_cursor(
+    value: &str,
+    fingerprint: u64,
+) -> Result<tickr_migrations::event_repository::EventPageCursor, String> {
+    let mut parts = value.split('.');
+    if parts.next() != Some("ev1") {
+        return Err("cursor version is unsupported".to_owned());
+    }
+    let encoded = parts
+        .next()
+        .ok_or_else(|| "cursor is malformed".to_owned())?;
+    let checksum = parts
+        .next()
+        .and_then(|value| u64::from_str_radix(value, 16).ok())
+        .ok_or_else(|| "cursor is malformed".to_owned())?;
+    if parts.next().is_some() {
+        return Err("cursor is malformed".to_owned());
+    }
+    let body = hex::decode(encoded).map_err(|_| "cursor is malformed".to_owned())?;
+    if fnv1a64(&[b"tickr-event-cursor-v1:", body.as_slice()].concat()) != checksum {
+        return Err("cursor failed integrity validation".to_owned());
+    }
+    let envelope: EventCursorEnvelope =
+        serde_json::from_slice(&body).map_err(|_| "cursor is malformed".to_owned())?;
+    if envelope.version != 1 {
+        return Err("cursor version is unsupported".to_owned());
+    }
+    if envelope.filter_fingerprint != fingerprint {
+        return Err("cursor does not match the active filters".to_owned());
+    }
+    if envelope.boundary <= 0 || envelope.snapshot_high_water < envelope.boundary {
+        return Err("cursor boundary is invalid".to_owned());
+    }
+    Ok(tickr_migrations::event_repository::EventPageCursor {
+        snapshot_high_water: envelope.snapshot_high_water,
+        boundary: envelope.boundary,
+        direction: match envelope.direction {
+            EventCursorDirection::Older => {
+                tickr_migrations::event_repository::EventPageDirection::Older
+            }
+            EventCursorDirection::Newer => {
+                tickr_migrations::event_repository::EventPageDirection::Newer
             }
         },
-        Err(e) => {
-            eprintln!("list_events_handler: projection read failed: {e}");
+    })
+}
+
+async fn event_history_response(
+    state: &AppState,
+    parsed: ParsedEventsQuery,
+    operation: &'static str,
+) -> Response {
+    let fingerprint = event_filter_fingerprint(&parsed.filter);
+    let cursor = match parsed.cursor.as_deref() {
+        Some(value) => match decode_event_cursor(value, fingerprint) {
+            Ok(cursor) => Some(cursor),
+            Err(error) => return invalid_events_query(&error),
+        },
+        None => None,
+    };
+    match state
+        .repositories
+        .event_history_page(&parsed.filter, cursor)
+        .await
+    {
+        Ok(page) => {
+            let older_cursor = page.has_older.then(|| {
+                encode_event_cursor(
+                    fingerprint,
+                    page.snapshot_high_water,
+                    page.rows.last().expect("older page has rows").seq,
+                    EventCursorDirection::Older,
+                )
+            });
+            let newer_cursor = page.has_newer.then(|| {
+                encode_event_cursor(
+                    fingerprint,
+                    page.snapshot_high_water,
+                    page.rows.first().expect("newer page has rows").seq,
+                    EventCursorDirection::Newer,
+                )
+            });
+            let at_live_head = newer_cursor.is_none();
+            let rows = match project_event_rows_with_activity(
+                page.rows,
+                state.repositories.as_ref(),
+            )
+            .await
+            {
+                Ok(rows) => rows,
+                Err(error) => {
+                    eprintln!("{operation}: Event normalization failed: {error}");
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({"error": "events projection unavailable"})),
+                    )
+                        .into_response();
+                }
+            };
             (
-                StatusCode::INTERNAL_SERVER_ERROR,
+                StatusCode::OK,
+                Json(super::dto::EventPageResponse {
+                    items: rows,
+                    matching_count: page.matching_count,
+                    snapshot_high_water: page.snapshot_high_water,
+                    older_cursor,
+                    newer_cursor,
+                    at_live_head,
+                }),
+            )
+                .into_response()
+        }
+        Err(error) => {
+            eprintln!("{operation}: projection read failed: {error}");
+            let status =
+                if error.kind() == tickr_migrations::backend::RepositoryErrorKind::Unavailable {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                };
+            (
+                status,
                 Json(serde_json::json!({"error": "events projection unavailable"})),
             )
                 .into_response()
@@ -3513,8 +3854,21 @@ async fn list_events_handler(
     }
 }
 
-/// Project repository Event rows into the wire shape. Shared by the unscoped
-/// Event log and per-instance reads so every Event surface returns one shape.
+/// Handler for the Tenant's newest matching Event snapshot and opaque
+/// bidirectional history cursors.
+#[utoipa::path(summary = "List Event history", description = "Returns a fixed 200-row snapshot page. Repeated filter values are ORed within a dimension and dimensions are ANDed.", get, path = "/api/events", params(EventsQuery), responses((status = 200, body = super::dto::EventPageResponse), (status = 400), (status = 503), (status = 500)))]
+async fn list_events_handler(
+    RawQuery(raw): RawQuery,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    let parsed = match parse_events_query(raw.as_deref()) {
+        Ok(parsed) => parsed,
+        Err(error) => return invalid_events_query(&error),
+    };
+    event_history_response(&state, parsed, "list_events_handler").await
+}
+
+/// Project repository Event rows into the shared Event wire shape.
 async fn project_event_rows(
     rows: Vec<tickr_migrations::event_repository::EventProjectionRow>,
     repositories: &tickr_migrations::backend::ReadOnlyRepositoryBundle,
@@ -3625,117 +3979,40 @@ async fn get_event_handler(
     }
 }
 
-/// Handler for `GET /api/workflows/instances/{id}/events?after=<seq>`. The
-/// per-instance Events section's read: the same tenant events projection
-/// `/api/events` serves, scoped to this workflow instance, with the same
-/// `seq` cursor (arrival order — `ts` is unsafe, a late event from a slow
-/// node would be skipped forever by a time cursor). A malformed id is a 400.
-///
-/// Rollup caveat (carried, not silently shipped): events that name only a
-/// task-instance id before delivery (`TaskInstanceCreated` / `TaskQueued`)
-/// are absent here; they are served on the task-instance endpoint and every
-/// task is listed on the Tasks tab.
-#[utoipa::path(summary = "API operation", description = "Public HTTP operation.", get, path = "/api/workflows/instances/{id}/events", params(EventsQuery), responses((status = 200, body = Vec<super::dto::EventResponse>), (status = 400), (status = 500)))]
+#[utoipa::path(summary = "List Workflow-instance Event history", get, path = "/api/workflows/instances/{id}/events", params(EventsQuery), responses((status = 200, body = super::dto::EventPageResponse), (status = 400), (status = 503), (status = 500)))]
 async fn list_workflow_instance_events_handler(
     Path(instance_id): Path<String>,
-    axum::extract::Query(query): axum::extract::Query<EventsQuery>,
+    RawQuery(raw): RawQuery,
     State(state): State<Arc<AppState>>,
-) -> impl IntoResponse {
+) -> Response {
     let id = match Uuid::parse_str(&instance_id) {
         Ok(id) => id,
-        Err(_) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": "invalid workflow instance id"})),
-            )
-                .into_response();
-        }
+        Err(_) => return invalid_events_query("invalid workflow instance id"),
     };
-    match state
-        .repositories
-        .events(
-            tickr_migrations::event_repository::EventFilter::WorkflowInstance(id),
-            query.after,
-            EVENTS_BATCH_LIMIT,
-        )
-        .await
-    {
-        Ok(rows) => match project_event_rows_with_activity(rows, state.repositories.as_ref()).await
-        {
-            Ok(rows) => (StatusCode::OK, Json(rows)).into_response(),
-            Err(error) => {
-                eprintln!(
-                    "list_workflow_instance_events_handler: Event normalization failed: {error}"
-                );
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({"error": "events projection unavailable"})),
-                )
-                    .into_response()
-            }
-        },
-        Err(e) => {
-            eprintln!("list_workflow_instance_events_handler: projection read failed: {e}");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": "events projection unavailable"})),
-            )
-                .into_response()
-        }
-    }
+    let mut parsed = match parse_events_query(raw.as_deref()) {
+        Ok(parsed) => parsed,
+        Err(error) => return invalid_events_query(&error),
+    };
+    parsed.filter.workflow_instance_id = Some(id);
+    event_history_response(&state, parsed, "list_workflow_instance_events_handler").await
 }
 
-/// Handler for `GET /api/workflows/instances/{id}/tasks/{task_id}/events`,
-/// the task-instance Events section's read — nested under the instance like
-/// the task-logs route. Filters on the task-instance id (`task_id`); the
-/// parent instance id is contextual to the nesting and not a predicate, the
-/// same single-filter model as the events projection itself.
-#[utoipa::path(summary = "API operation", description = "Public HTTP operation.", get, path = "/api/workflows/instances/{id}/tasks/{task_id}/events", params(EventsQuery), responses((status = 200, body = Vec<super::dto::EventResponse>), (status = 400), (status = 500)))]
+#[utoipa::path(summary = "List Task-instance Event history", get, path = "/api/workflows/instances/{id}/tasks/{task_id}/events", params(EventsQuery), responses((status = 200, body = super::dto::EventPageResponse), (status = 400), (status = 503), (status = 500)))]
 async fn list_task_instance_events_handler(
     Path((_instance_id, task_id)): Path<(String, String)>,
-    axum::extract::Query(query): axum::extract::Query<EventsQuery>,
+    RawQuery(raw): RawQuery,
     State(state): State<Arc<AppState>>,
-) -> impl IntoResponse {
-    let ti = match Uuid::parse_str(&task_id) {
+) -> Response {
+    let task_id = match Uuid::parse_str(&task_id) {
         Ok(id) => id,
-        Err(_) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": "invalid task instance id"})),
-            )
-                .into_response();
-        }
+        Err(_) => return invalid_events_query("invalid task instance id"),
     };
-    match state
-        .repositories
-        .events(
-            tickr_migrations::event_repository::EventFilter::TaskInstance(ti),
-            query.after,
-            EVENTS_BATCH_LIMIT,
-        )
-        .await
-    {
-        Ok(rows) => match project_event_rows_with_activity(rows, state.repositories.as_ref()).await
-        {
-            Ok(rows) => (StatusCode::OK, Json(rows)).into_response(),
-            Err(error) => {
-                eprintln!("list_task_instance_events_handler: Event normalization failed: {error}");
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({"error": "events projection unavailable"})),
-                )
-                    .into_response()
-            }
-        },
-        Err(e) => {
-            eprintln!("list_task_instance_events_handler: projection read failed: {e}");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": "events projection unavailable"})),
-            )
-                .into_response()
-        }
-    }
+    let mut parsed = match parse_events_query(raw.as_deref()) {
+        Ok(parsed) => parsed,
+        Err(error) => return invalid_events_query(&error),
+    };
+    parsed.filter.task_instance_id = Some(task_id);
+    event_history_response(&state, parsed, "list_task_instance_events_handler").await
 }
 #[utoipa::path(
     summary = "List terminal Workflow runs",
@@ -4147,6 +4424,19 @@ fn customize_openapi(mut openapi: utoipa::openapi::OpenApi) -> utoipa::openapi::
         Some("HTTP contract generated from the API component's registered routes.".to_string());
     openapi.info.contact = None;
     openapi.info.license = None;
+    let components = openapi.components.get_or_insert_with(Default::default);
+    components.schemas.insert(
+        super::dto::EventCategory::name().into_owned(),
+        super::dto::EventCategory::schema(),
+    );
+    components.schemas.insert(
+        super::dto::EventType::name().into_owned(),
+        super::dto::EventType::schema(),
+    );
+    components.schemas.insert(
+        super::dto::EventAttention::name().into_owned(),
+        super::dto::EventAttention::schema(),
+    );
     openapi
 }
 
@@ -4294,6 +4584,7 @@ pub fn build_app_state_with_runtime_readiness(
         lite_ready: None,
         distributed_ready,
         distributed_diagnostics,
+        lite_event_pull: None,
         console_assets: None,
         executor_fleet,
         lite_formation: None,
@@ -4310,6 +4601,7 @@ pub fn build_lite_app_state(
     console_assets: ConsoleAssetResolver,
     executor_fleet: tickr_executor::local_pickup::LocalExecutorFleetStatus,
     formation: super::health::ResolvedFormationHealth,
+    event_pull: EventPullDiagnostics,
 ) -> Arc<AppState> {
     Arc::new(AppState {
         nats: None,
@@ -4321,6 +4613,7 @@ pub fn build_lite_app_state(
         lite_ready: Some(ready),
         distributed_ready: None,
         distributed_diagnostics: None,
+        lite_event_pull: Some(event_pull),
         console_assets: Some(console_assets),
         executor_fleet: Arc::new(executor_fleet),
         lite_formation: Some(formation),
@@ -4484,10 +4777,11 @@ pub async fn start_http_server_with_fleet_status(
 #[cfg(test)]
 mod tests {
     use super::{
-        lite_admits_request, logs_error_response, order_upcoming, project_normalized_event_rows,
-        public_http_error, readiness_status, run_name_within_cap, PatchAcceptedResponse,
-        PatchAcceptedStatus, PatchRejectedResponse, PatchRejectedStatus, PatchStatusResponse,
-        RegisterQueuedResponse, RegisterQueuedStatus, RegisterSettledResponse,
+        decode_event_cursor, encode_event_cursor, event_filter_fingerprint, lite_admits_request,
+        logs_error_response, order_upcoming, parse_events_query, project_normalized_event_rows,
+        public_http_error, readiness_status, run_name_within_cap, EventCursorDirection,
+        PatchAcceptedResponse, PatchAcceptedStatus, PatchRejectedResponse, PatchRejectedStatus,
+        PatchStatusResponse, RegisterQueuedResponse, RegisterQueuedStatus, RegisterSettledResponse,
         RegisterSettledStatus, ReplayBody, TenantInfoResponse, TriggerBody, RUN_NAME_MAX_CHARS,
     };
     use crate::http::{
@@ -4496,6 +4790,27 @@ mod tests {
     use axum::{body::to_bytes, http::StatusCode};
     use tickr_proto::tickr_api as api;
     use uuid::Uuid;
+    #[test]
+    fn event_query_grammar_and_cursor_filter_binding_are_stable() {
+        let parsed = parse_events_query(Some(
+            "category=Workflow&category=Task&event_type=TaskCompleted&attention=Success&workflow_id=00000000-0000-0000-0000-000000000001",
+        ))
+        .unwrap();
+        assert_eq!(parsed.filter.categories.len(), 2);
+        assert_eq!(parsed.filter.event_types, vec!["TaskCompleted"]);
+        assert_eq!(parsed.filter.attention.len(), 1);
+        let fingerprint = event_filter_fingerprint(&parsed.filter);
+        let encoded = encode_event_cursor(fingerprint, 400, 201, EventCursorDirection::Older);
+        let decoded = decode_event_cursor(&encoded, fingerprint).unwrap();
+        assert_eq!(decoded.snapshot_high_water, 400);
+        assert_eq!(decoded.boundary, 201);
+        assert!(matches!(
+            decoded.direction,
+            tickr_migrations::event_repository::EventPageDirection::Older
+        ));
+        let changed = parse_events_query(Some("category=Gate")).unwrap();
+        assert!(decode_event_cursor(&encoded, event_filter_fingerprint(&changed.filter)).is_err());
+    }
 
     #[derive(Clone, Copy)]
     enum SchemaShape {

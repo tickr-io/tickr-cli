@@ -152,6 +152,14 @@ async fn run_conductor_composed(
             .expect("Control-plane endpoint was supplied");
     let relay_config = crate::config::ControlPlaneRelayConfig::from_env()
         .context("validating Control-plane relay client")?;
+    let tenant = tickr_proto::TenantId::from_env().as_uuid();
+    system_tasks::backfill_event_contexts(
+        definition_repository.as_ref(),
+        &events_pull_client,
+        tenant,
+    )
+    .await
+    .context("backfilling retained Event context before writer readiness")?;
 
     // Resolve the Core DSL import search path used when evaluating submitted
     // Nickel source. Empty/unset is non-fatal: registration still accepts
@@ -478,11 +486,14 @@ async fn run_conductor_composed(
     // preserves one contiguous public projection.
     let events_pull_shutdown = shutdown_token.clone();
     let events_pull_repositories = Arc::clone(&definition_repository);
+    let (events_pull_health, _events_pull_health_observation) =
+        system_tasks::events_pull_health_channel();
     let events_pull_handle = tokio::spawn(system_tasks::run_events_pull(
         events_pull_repositories,
         events_pull_client,
         // Pull only this conductor's own tenant slice from the shared archive.
-        tickr_proto::TenantId::from_env().as_uuid(),
+        tenant,
+        events_pull_health,
         events_pull_shutdown,
     ));
 

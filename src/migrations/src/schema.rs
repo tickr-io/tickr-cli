@@ -49,6 +49,8 @@ const TABLES: &[&str] = &[
     "activity_signal_effects",
     "activity_signals",
     "events",
+    "event_context",
+    "event_context_backfill_state",
     "compaction_drain_failures",
     "compaction_quarantine",
     "compaction_quarantine_history",
@@ -127,6 +129,24 @@ const COLUMNS: &[ColumnSpec] = &[
     column!("events", "event_type", Text, false),
     column!("events", "payload", Json, false),
     column!("events", "archived_at", Timestamp, false),
+    column!("event_context", "event_id", Uuid, false),
+    column!("event_context", "category", Enum, true),
+    column!("event_context", "workflow_id", Uuid, true),
+    column!("event_context", "workflow_instance_id", Uuid, true),
+    column!("event_context", "task_instance_id", Uuid, true),
+    column!("event_context", "edge_id", Uuid, true),
+    column!("event_context", "signal_id", Uuid, true),
+    column!("event_context", "patch_id", Uuid, true),
+    column!("event_context_backfill_state", "singleton", Integer, false),
+    column!("event_context_backfill_state", "version", Integer, false),
+    column!("event_context_backfill_state", "status", Enum, false),
+    column!(
+        "event_context_backfill_state",
+        "archived_at",
+        Timestamp,
+        true
+    ),
+    column!("event_context_backfill_state", "event_id", Uuid, true),
     column!("compaction_drain_failures", "tenant_id", Uuid, false),
     column!(
         "compaction_drain_failures",
@@ -577,6 +597,14 @@ const PRIMARY_KEYS: &[KeySpec] = &[
         columns: &["seq"],
     },
     KeySpec {
+        table: "event_context",
+        columns: &["event_id"],
+    },
+    KeySpec {
+        table: "event_context_backfill_state",
+        columns: &["singleton"],
+    },
+    KeySpec {
         table: "compaction_drain_failures",
         columns: &["tenant_id", "payload_digest", "source", "source_reference"],
     },
@@ -745,6 +773,13 @@ const FOREIGN_KEYS: &[ForeignKeySpec] = &[
         on_delete: "RESTRICT",
     },
     ForeignKeySpec {
+        table: "event_context",
+        columns: &["event_id"],
+        referenced_table: "events",
+        referenced_columns: &["id"],
+        on_delete: "CASCADE",
+    },
+    ForeignKeySpec {
         table: "task_instances",
         columns: &["workflow_instance_id"],
         referenced_table: "workflow_instances",
@@ -875,6 +910,16 @@ const ENUMS: &[EnumSpec] = &[
         table: "activity_signals",
         column: "result",
         values: &["Applied", "NoEffect", "PartiallyApplied", "Failed"],
+    },
+    EnumSpec {
+        table: "event_context",
+        column: "category",
+        values: &["Workflow", "Task", "Gate"],
+    },
+    EnumSpec {
+        table: "event_context_backfill_state",
+        column: "status",
+        values: &["Pending", "Complete"],
     },
     EnumSpec {
         table: "compaction_quarantine",

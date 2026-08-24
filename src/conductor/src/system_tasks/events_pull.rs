@@ -10,14 +10,18 @@
 //! not from serializing network work. An empty projection means "pull from the
 //! beginning" — the rebuild path is the boot path, with no stored high-water.
 
+use chrono::{DateTime, Utc};
+use reqwest::StatusCode;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
-
-use chrono::{DateTime, Utc};
-use reqwest::StatusCode;
 use tickr_migrations::backend::{RepositoryError, WriterRepositoryBundle};
-use tickr_migrations::event_repository::EventProjectionInput;
+use tickr_migrations::event_repository::{
+    EventContext, EventProjectionInput, ResolvedEventProjection, TaskInstanceEventContext,
+    WorkflowInstanceEventContext,
+};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -51,6 +55,51 @@ pub enum EventsPullError {
     InvalidResponse,
     #[error("Tenant events projection operation failed")]
     Projection(#[source] RepositoryError),
+    #[error("Event child ancestry could not be resolved consistently")]
+    InvalidContext,
+}
+
+/// Stable failure classes consumed by formation readiness and diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventsPullFailureClass {
+    Auth,
+    Archive,
+    Timeout,
+    Projection,
+}
+
+/// Latest observation from the Event Pull loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventsPullHealth {
+    Pending,
+    Healthy(PullOutcome),
+    Failed(EventsPullFailureClass),
+}
+
+impl EventsPullHealth {
+    pub fn is_healthy(self) -> bool {
+        matches!(self, Self::Healthy(_))
+    }
+}
+
+impl EventsPullError {
+    fn failure_class(&self) -> EventsPullFailureClass {
+        match self {
+            Self::Unauthenticated | Self::Forbidden => EventsPullFailureClass::Auth,
+            Self::Timeout => EventsPullFailureClass::Timeout,
+            Self::Unavailable | Self::UnexpectedStatus(_) | Self::InvalidResponse => {
+                EventsPullFailureClass::Archive
+            }
+            Self::Projection(_) | Self::InvalidContext => EventsPullFailureClass::Projection,
+        }
+    }
+}
+
+pub fn events_pull_health_channel() -> (
+    watch::Sender<EventsPullHealth>,
+    watch::Receiver<EventsPullHealth>,
+) {
+    watch::channel(EventsPullHealth::Pending)
 }
 
 #[derive(Clone)]
@@ -112,6 +161,32 @@ impl EventsPullClient {
             .map(|http| Self { http })
     }
 }
+/// Local serde DTOs freeze the private HTTP ancestry seam without publishing a
+/// new protocol dependency.
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
+struct EventEntityContextsRequest {
+    workflow_instance_ids: Vec<Uuid>,
+    task_instance_ids: Vec<Uuid>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
+struct WorkflowInstanceEventContextResponse {
+    workflow_instance_id: Uuid,
+    workflow_id: Uuid,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
+struct TaskInstanceEventContextResponse {
+    task_instance_id: Uuid,
+    workflow_instance_id: Uuid,
+    workflow_id: Uuid,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+struct EventEntityContextsResponse {
+    workflow_instances: Vec<WorkflowInstanceEventContextResponse>,
+    task_instances: Vec<TaskInstanceEventContextResponse>,
+}
 
 /// One served event row as the Control plane's JSON encodes it. Field names
 /// match the Control plane's `EventResponse` / the archive's column names.
@@ -124,11 +199,166 @@ pub struct PulledEvent {
     pub archived_at: DateTime<Utc>,
 }
 
-/// What one tick did — surfaced for logs and tests.
-#[derive(Debug, PartialEq, Eq)]
+/// What one tick did — surfaced for logs, health, and tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PullOutcome {
     pub fetched: usize,
     pub inserted: u64,
+}
+/// Complete retained Event context before any row becomes publicly visible.
+/// Local archive ancestry is queried in sets; one HTTP request covers every
+/// remaining live child in the batch.
+pub async fn resolve_event_contexts(
+    repositories: &WriterRepositoryBundle,
+    client: &EventsPullClient,
+    tenant: Uuid,
+    events: Vec<EventProjectionInput>,
+) -> Result<Vec<ResolvedEventProjection>, EventsPullError> {
+    let mut projections = events
+        .into_iter()
+        .map(|event| {
+            let context = EventContext::from_event(&event);
+            ResolvedEventProjection { event, context }
+        })
+        .collect::<Vec<_>>();
+    let workflow_instance_ids = projections
+        .iter()
+        .filter_map(|projection| projection.context.workflow_instance_id)
+        .collect::<BTreeSet<_>>();
+    let task_instance_ids = projections
+        .iter()
+        .filter_map(|projection| projection.context.task_instance_id)
+        .collect::<BTreeSet<_>>();
+    let local = repositories
+        .event_entity_contexts(
+            &workflow_instance_ids.iter().copied().collect::<Vec<_>>(),
+            &task_instance_ids.iter().copied().collect::<Vec<_>>(),
+        )
+        .await
+        .map_err(EventsPullError::Projection)?;
+    let mut workflows = local
+        .workflow_instances
+        .into_iter()
+        .map(|row| (row.workflow_instance_id, row))
+        .collect::<BTreeMap<_, _>>();
+    let mut tasks = local
+        .task_instances
+        .into_iter()
+        .map(|row| (row.task_instance_id, row))
+        .collect::<BTreeMap<_, _>>();
+
+    let unresolved_workflows = workflow_instance_ids
+        .iter()
+        .filter(|id| !workflows.contains_key(id))
+        .copied()
+        .collect::<Vec<_>>();
+    let unresolved_tasks = task_instance_ids
+        .iter()
+        .filter(|id| !tasks.contains_key(id))
+        .copied()
+        .collect::<Vec<_>>();
+    if !unresolved_workflows.is_empty() || !unresolved_tasks.is_empty() {
+        let remote = fetch_entity_contexts(
+            client,
+            tenant,
+            EventEntityContextsRequest {
+                workflow_instance_ids: unresolved_workflows.clone(),
+                task_instance_ids: unresolved_tasks.clone(),
+            },
+        )
+        .await?;
+        let requested_workflows = unresolved_workflows.into_iter().collect::<BTreeSet<_>>();
+        let requested_tasks = unresolved_tasks.into_iter().collect::<BTreeSet<_>>();
+        for row in remote.workflow_instances {
+            if !requested_workflows.contains(&row.workflow_instance_id)
+                || workflows
+                    .insert(
+                        row.workflow_instance_id,
+                        WorkflowInstanceEventContext {
+                            workflow_instance_id: row.workflow_instance_id,
+                            workflow_id: row.workflow_id,
+                        },
+                    )
+                    .is_some()
+            {
+                return Err(EventsPullError::InvalidContext);
+            }
+        }
+        for row in remote.task_instances {
+            if !requested_tasks.contains(&row.task_instance_id)
+                || tasks
+                    .insert(
+                        row.task_instance_id,
+                        TaskInstanceEventContext {
+                            task_instance_id: row.task_instance_id,
+                            workflow_instance_id: row.workflow_instance_id,
+                            workflow_id: row.workflow_id,
+                        },
+                    )
+                    .is_some()
+            {
+                return Err(EventsPullError::InvalidContext);
+            }
+        }
+    }
+
+    for projection in &mut projections {
+        if let Some(task_instance_id) = projection.context.task_instance_id {
+            let ancestry = tasks
+                .get(&task_instance_id)
+                .ok_or(EventsPullError::InvalidContext)?;
+            if projection
+                .context
+                .workflow_instance_id
+                .is_some_and(|id| id != ancestry.workflow_instance_id)
+                || projection
+                    .context
+                    .workflow_id
+                    .is_some_and(|id| id != ancestry.workflow_id)
+            {
+                return Err(EventsPullError::InvalidContext);
+            }
+            projection.context.workflow_instance_id = Some(ancestry.workflow_instance_id);
+            projection.context.workflow_id = Some(ancestry.workflow_id);
+        }
+        if let Some(workflow_instance_id) = projection.context.workflow_instance_id {
+            if projection.context.workflow_id.is_none() {
+                projection.context.workflow_id = Some(
+                    workflows
+                        .get(&workflow_instance_id)
+                        .ok_or(EventsPullError::InvalidContext)?
+                        .workflow_id,
+                );
+            } else if let Some(ancestry) = workflows.get(&workflow_instance_id) {
+                if projection.context.workflow_id != Some(ancestry.workflow_id) {
+                    return Err(EventsPullError::InvalidContext);
+                }
+            }
+        }
+    }
+    Ok(projections)
+}
+
+/// Resume the durable retained-history backfill to completion. The caller runs
+/// this before starting Event Pull or admitting writer readiness.
+pub async fn backfill_event_contexts(
+    repositories: &WriterRepositoryBundle,
+    client: &EventsPullClient,
+    tenant: Uuid,
+) -> Result<(), EventsPullError> {
+    while let Some(page) = repositories
+        .event_context_backfill_page()
+        .await
+        .map_err(EventsPullError::Projection)?
+    {
+        let resolved =
+            resolve_event_contexts(repositories, client, tenant, page.events.clone()).await?;
+        repositories
+            .commit_event_context_backfill_page(&page, &resolved)
+            .await
+            .map_err(EventsPullError::Projection)?;
+    }
+    Ok(())
 }
 
 /// Run the pull cycle until shutdown. Spawned once per conductor replica;
@@ -138,16 +368,21 @@ pub async fn run_events_pull(
     repositories: Arc<WriterRepositoryBundle>,
     client: EventsPullClient,
     tenant: Uuid,
+    health: watch::Sender<EventsPullHealth>,
     shutdown: CancellationToken,
 ) {
+    let mut interval = tokio::time::interval(PULL_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => {
                 println!("events pull: shutdown signal received, stopping.");
                 return;
             }
-            _ = tokio::time::sleep(PULL_INTERVAL) => {
-                match pull_once(&repositories, &client, tenant).await {
+            _ = interval.tick() => {
+                let result = pull_once(&repositories, &client, tenant).await;
+                record_pull_health(&health, &result);
+                match result {
                     Ok(PullOutcome { fetched, inserted }) => {
                         if fetched > 0 {
                             tracing::debug!(
@@ -165,6 +400,17 @@ pub async fn run_events_pull(
             }
         }
     }
+}
+
+fn record_pull_health(
+    health: &watch::Sender<EventsPullHealth>,
+    result: &Result<PullOutcome, EventsPullError>,
+) {
+    let observation = match result {
+        Ok(outcome) => EventsPullHealth::Healthy(*outcome),
+        Err(error) => EventsPullHealth::Failed(error.failure_class()),
+    };
+    health.send_replace(observation);
 }
 
 /// One Pull cycle. Cursor derivation and the control-plane fetch happen before
@@ -191,6 +437,7 @@ pub async fn pull_once(
             archived_at: event.archived_at,
         })
         .collect::<Vec<_>>();
+    let page = resolve_event_contexts(repositories, client, tenant, page).await?;
     let inserted = repositories
         .insert_event_page(&page)
         .await
@@ -240,6 +487,39 @@ async fn fetch_batch(
         .await
         .map_err(|_| EventsPullError::InvalidResponse)
 }
+async fn fetch_entity_contexts(
+    client: &EventsPullClient,
+    tenant: Uuid,
+    request: EventEntityContextsRequest,
+) -> Result<EventEntityContextsResponse, EventsPullError> {
+    let response = client
+        .http
+        .post("/api/internal/event-entity-contexts")
+        .timeout(CONTROL_PLANE_TIMEOUT)
+        .query(&[("tenant", tenant.to_string())])
+        .json(&request)
+        .send()
+        .await
+        .map_err(|error| {
+            if error.is_timeout() {
+                EventsPullError::Timeout
+            } else {
+                EventsPullError::Unavailable
+            }
+        })?;
+    match response.status() {
+        StatusCode::UNAUTHORIZED => return Err(EventsPullError::Unauthenticated),
+        StatusCode::FORBIDDEN => return Err(EventsPullError::Forbidden),
+        StatusCode::GATEWAY_TIMEOUT => return Err(EventsPullError::Timeout),
+        StatusCode::SERVICE_UNAVAILABLE => return Err(EventsPullError::Unavailable),
+        status if !status.is_success() => return Err(EventsPullError::UnexpectedStatus(status)),
+        _ => {}
+    }
+    response
+        .json()
+        .await
+        .map_err(|_| EventsPullError::InvalidResponse)
+}
 
 #[cfg(test)]
 mod tests {
@@ -255,6 +535,72 @@ mod tests {
     const TEST_CA_PEM: &str = include_str!("testdata/control-plane-test-ca.pem");
     const TEST_SERVER_CERT_PEM: &str = include_str!("testdata/control-plane-test-server.pem");
     const TEST_SERVER_KEY_PEM: &str = include_str!("testdata/control-plane-test-server-key.pem");
+
+    #[test]
+    fn pull_health_records_typed_failures_and_recovers_on_zero_row_success() {
+        let (health, observation) = events_pull_health_channel();
+        assert_eq!(*observation.borrow(), EventsPullHealth::Pending);
+
+        for (error, expected) in [
+            (
+                EventsPullError::Unauthenticated,
+                EventsPullFailureClass::Auth,
+            ),
+            (
+                EventsPullError::Unavailable,
+                EventsPullFailureClass::Archive,
+            ),
+            (EventsPullError::Timeout, EventsPullFailureClass::Timeout),
+            (
+                EventsPullError::InvalidContext,
+                EventsPullFailureClass::Projection,
+            ),
+        ] {
+            record_pull_health(&health, &Err(error));
+            assert_eq!(*observation.borrow(), EventsPullHealth::Failed(expected));
+        }
+
+        let empty = PullOutcome {
+            fetched: 0,
+            inserted: 0,
+        };
+        record_pull_health(&health, &Ok(empty));
+        assert_eq!(*observation.borrow(), EventsPullHealth::Healthy(empty));
+    }
+    #[test]
+    fn event_entity_context_http_shape_is_frozen() {
+        let workflow_instance_id = Uuid::from_u128(1);
+        let task_instance_id = Uuid::from_u128(2);
+        let workflow_id = Uuid::from_u128(3);
+        assert_eq!(
+            serde_json::to_value(EventEntityContextsRequest {
+                workflow_instance_ids: vec![workflow_instance_id],
+                task_instance_ids: vec![task_instance_id],
+            })
+            .unwrap(),
+            serde_json::json!({
+                "workflow_instance_ids": [workflow_instance_id],
+                "task_instance_ids": [task_instance_id]
+            })
+        );
+        let response: EventEntityContextsResponse = serde_json::from_value(serde_json::json!({
+            "workflow_instances": [{
+                "workflow_instance_id": workflow_instance_id,
+                "workflow_id": workflow_id
+            }],
+            "task_instances": [{
+                "task_instance_id": task_instance_id,
+                "workflow_instance_id": workflow_instance_id,
+                "workflow_id": workflow_id
+            }]
+        }))
+        .unwrap();
+        assert_eq!(response.workflow_instances[0].workflow_id, workflow_id);
+        assert_eq!(
+            response.task_instances[0].workflow_instance_id,
+            workflow_instance_id
+        );
+    }
 
     #[test]
     fn connection_configuration_requires_a_secret_only_when_an_endpoint_exists() {

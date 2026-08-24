@@ -4,6 +4,7 @@ use std::path::Path;
 
 use chrono::{TimeZone, Timelike, Utc};
 use serde_json::json;
+use sqlx::migrate::{Migrate, Migrator};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::sqlite::SqlitePoolOptions;
 use sqlx::{PgPool, Row, SqlitePool};
@@ -53,6 +54,58 @@ async fn migrated_sqlite() -> (TempDir, SqlitePool) {
     (directory, pool)
 }
 
+const EVENT_HISTORY_CONTEXT_MIGRATION_VERSION: i64 = 14;
+static POSTGRES_MIGRATOR: Migrator = sqlx::migrate!("../conductor/migrations");
+static SQLITE_MIGRATOR: Migrator = sqlx::migrate!("./sqlite");
+
+async fn apply_postgres_before_event_history_context(pool: &PgPool) {
+    assert_eq!(
+        POSTGRES_MIGRATOR
+            .iter()
+            .filter(|migration| migration.version < EVENT_HISTORY_CONTEXT_MIGRATION_VERSION)
+            .map(|migration| migration.version)
+            .max(),
+        Some(EVENT_HISTORY_CONTEXT_MIGRATION_VERSION - 1)
+    );
+    let mut connection = pool.acquire().await.unwrap();
+    connection.ensure_migrations_table().await.unwrap();
+    for migration in POSTGRES_MIGRATOR
+        .iter()
+        .filter(|migration| migration.version < EVENT_HISTORY_CONTEXT_MIGRATION_VERSION)
+    {
+        connection.apply(migration).await.unwrap_or_else(|error| {
+            panic!(
+                "apply pre-event-history Postgres migration {} ({}): {error}",
+                migration.version, migration.description
+            )
+        });
+    }
+}
+
+async fn apply_sqlite_before_event_history_context(pool: &SqlitePool) {
+    assert_eq!(
+        SQLITE_MIGRATOR
+            .iter()
+            .filter(|migration| migration.version < EVENT_HISTORY_CONTEXT_MIGRATION_VERSION)
+            .map(|migration| migration.version)
+            .max(),
+        Some(EVENT_HISTORY_CONTEXT_MIGRATION_VERSION - 1)
+    );
+    let mut connection = pool.acquire().await.unwrap();
+    connection.ensure_migrations_table().await.unwrap();
+    for migration in SQLITE_MIGRATOR
+        .iter()
+        .filter(|migration| migration.version < EVENT_HISTORY_CONTEXT_MIGRATION_VERSION)
+    {
+        connection.apply(migration).await.unwrap_or_else(|error| {
+            panic!(
+                "apply pre-event-history SQLite migration {} ({}): {error}",
+                migration.version, migration.description
+            )
+        });
+    }
+}
+
 fn assert_incompatible(result: Result<(), SchemaVerificationError>) {
     assert!(
         matches!(result, Err(SchemaVerificationError::Incompatible { .. })),
@@ -91,6 +144,75 @@ async fn conductor_postgres_migrations_are_fresh_repeatable_and_verified() {
             .await
             .unwrap();
     assert_eq!(version, LOGICAL_MIGRATIONS.last().unwrap().version);
+}
+
+#[tokio::test]
+async fn postgres_event_history_context_migration_marks_retained_history_pending() {
+    let Some((_container, pool)) = postgres_pool().await else {
+        return;
+    };
+    apply_postgres_before_event_history_context(&pool).await;
+
+    let event_id = Uuid::parse_str("00000000-0000-0000-0000-000000000013").unwrap();
+    let archived_at = Utc
+        .with_ymd_and_hms(2026, 8, 24, 12, 0, 0)
+        .single()
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO events (id, ts, event_type, payload, archived_at) VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(event_id)
+    .bind(archived_at)
+    .bind("MigrationBoundaryProbe")
+    .bind(json!({"retained": true}))
+    .bind(archived_at)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    apply_target(MigrationTarget::Conductor, &pool)
+        .await
+        .unwrap();
+
+    let state: (
+        i32,
+        i32,
+        String,
+        Option<chrono::DateTime<Utc>>,
+        Option<Uuid>,
+    ) = sqlx::query_as(
+        "SELECT singleton, version, status, archived_at, event_id FROM event_context_backfill_state",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(state, (1, 1, "Pending".to_owned(), None, None));
+}
+
+#[tokio::test]
+async fn postgres_event_history_context_migration_marks_empty_history_complete() {
+    let Some((_container, pool)) = postgres_pool().await else {
+        return;
+    };
+    apply_postgres_before_event_history_context(&pool).await;
+
+    apply_target(MigrationTarget::Conductor, &pool)
+        .await
+        .unwrap();
+
+    let state: (
+        i32,
+        i32,
+        String,
+        Option<chrono::DateTime<Utc>>,
+        Option<Uuid>,
+    ) = sqlx::query_as(
+        "SELECT singleton, version, status, archived_at, event_id FROM event_context_backfill_state",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(state, (1, 1, "Complete".to_owned(), None, None));
 }
 
 #[tokio::test]
@@ -267,6 +389,61 @@ async fn sqlite_migration_reopens_without_identity_or_data_drift() {
             .await
             .unwrap();
     assert_eq!(version, LOGICAL_MIGRATIONS.last().unwrap().version);
+}
+
+#[tokio::test]
+async fn sqlite_event_history_context_migration_marks_retained_history_pending() {
+    let directory = tempfile::tempdir().unwrap();
+    let pool = sqlite_pool(&directory.path().join("tickr.db"), true).await;
+    apply_sqlite_before_event_history_context(&pool).await;
+
+    let event_id = Uuid::parse_str("00000000-0000-0000-0000-000000000013").unwrap();
+    let archived_at = Utc
+        .with_ymd_and_hms(2026, 8, 24, 12, 0, 0)
+        .single()
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO events (id, ts, event_type, payload, archived_at) VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(encode_uuid(event_id))
+    .bind(encode_timestamp(archived_at))
+    .bind("MigrationBoundaryProbe")
+    .bind(encode_json(&json!({"retained": true})))
+    .bind(encode_timestamp(archived_at))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    apply_sqlite(MigrationTarget::Conductor, &pool)
+        .await
+        .unwrap();
+
+    let state: (i64, i64, String, Option<i64>, Option<String>) = sqlx::query_as(
+        "SELECT singleton, version, status, archived_at, event_id FROM event_context_backfill_state",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(state, (1, 1, "Pending".to_owned(), None, None));
+}
+
+#[tokio::test]
+async fn sqlite_event_history_context_migration_marks_empty_history_complete() {
+    let directory = tempfile::tempdir().unwrap();
+    let pool = sqlite_pool(&directory.path().join("tickr.db"), true).await;
+    apply_sqlite_before_event_history_context(&pool).await;
+
+    apply_sqlite(MigrationTarget::Conductor, &pool)
+        .await
+        .unwrap();
+
+    let state: (i64, i64, String, Option<i64>, Option<String>) = sqlx::query_as(
+        "SELECT singleton, version, status, archived_at, event_id FROM event_context_backfill_state",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(state, (1, 1, "Complete".to_owned(), None, None));
 }
 
 #[tokio::test]

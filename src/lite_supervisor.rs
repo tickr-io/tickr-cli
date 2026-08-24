@@ -14,6 +14,7 @@ use chrono::Utc;
 use tickr_api::commands::local::LocalCommandBusConfig;
 use tickr_api::http::control_plane_client::ControlPlaneClient;
 use tickr_api::http::health::{
+    EventPullFailureClass as HealthEventPullFailureClass, EventPullHealth as HealthEventPullHealth,
     HealthCoordinationRole, HealthFinalLogStore, HealthFormationProfile, HealthFormationTopology,
     HealthProtocolIdentity, HealthResolvedRole, HealthRoleImplementation, HealthSubstrateSelection,
     HealthWriterTopology, ResolvedFormationHealth,
@@ -184,6 +185,28 @@ fn lite_health_descriptor(
     })
 }
 
+fn lite_event_pull_health(
+    observation: tickr_conductor::system_tasks::EventsPullHealth,
+) -> HealthEventPullHealth {
+    use tickr_conductor::system_tasks::{EventsPullFailureClass, EventsPullHealth};
+
+    match observation {
+        EventsPullHealth::Pending => HealthEventPullHealth::pending(),
+        EventsPullHealth::Healthy(outcome) => {
+            HealthEventPullHealth::healthy(outcome.fetched, outcome.inserted)
+        }
+        EventsPullHealth::Failed(class) => {
+            let class = match class {
+                EventsPullFailureClass::Auth => HealthEventPullFailureClass::Auth,
+                EventsPullFailureClass::Archive => HealthEventPullFailureClass::Archive,
+                EventsPullFailureClass::Timeout => HealthEventPullFailureClass::Timeout,
+                EventsPullFailureClass::Projection => HealthEventPullFailureClass::Projection,
+            };
+            HealthEventPullHealth::failed(class)
+        }
+    }
+}
+
 impl LiteSupervisor {
     pub fn new(cancel: CancellationToken) -> Self {
         Self {
@@ -327,6 +350,24 @@ impl LiteSupervisor {
             signal_notifier,
         });
 
+        let events_pull_client = tickr_conductor::system_tasks::EventsPullClient::from_env(Some(
+            tickr_proto::config::ctrl_http_url(),
+        ))?
+        .expect("Control-plane endpoint was supplied");
+        let tenant = tickr_proto::TenantId::from_env().as_uuid();
+        tickr_conductor::system_tasks::backfill_event_contexts(
+            writer.as_ref(),
+            &events_pull_client,
+            tenant,
+        )
+        .await
+        .context("backfilling Tickr Lite retained Event context before readiness")?;
+        let (events_pull_health_tx, mut events_pull_health_rx) =
+            tickr_conductor::system_tasks::events_pull_health_channel();
+        let events_pull_diagnostics_rx = events_pull_health_rx.clone();
+        let events_pull_diagnostics: tickr_api::http::routes::EventPullDiagnostics =
+            Arc::new(move || lite_event_pull_health(*events_pull_diagnostics_rx.borrow()));
+
         let control_plane = Arc::new(
             ControlPlaneClient::try_new(tickr_proto::config::ctrl_http_url())
                 .context("validating Control-plane query client")?,
@@ -344,6 +385,7 @@ impl LiteSupervisor {
             crate::embedded_console::resolve,
             fleet,
             health_descriptor,
+            events_pull_diagnostics,
         );
         let api_router = tickr_api::http::routes::build_lite_router(api_state);
         let api_listener = tokio::net::TcpListener::bind(tickr_api::config::api_bind_addr()?)
@@ -431,6 +473,19 @@ impl LiteSupervisor {
                 ),
             ),
         );
+        let events_pull_writer = writer.clone();
+        let events_pull_cancel = self.cancel.child_token();
+        spawn_child(&mut children, "events-pull", async move {
+            tickr_conductor::system_tasks::run_events_pull(
+                events_pull_writer,
+                events_pull_client,
+                tenant,
+                events_pull_health_tx,
+                events_pull_cancel,
+            )
+            .await;
+            Ok(())
+        });
         spawn_child(
             &mut children,
             "relay",
@@ -471,8 +526,9 @@ impl LiteSupervisor {
         });
 
         tokio::task::yield_now().await;
-        let relay_admitted = match await_initial_relay_readiness(
+        let relay_admitted = match await_initial_lite_readiness(
             &mut relay_readiness_rx,
+            &mut events_pull_health_rx,
             &self.cancel,
             &mut children,
         )
@@ -511,9 +567,10 @@ impl LiteSupervisor {
         self.ready.store(true, Ordering::Release);
         spawn_child(
             &mut children,
-            "relay-readiness",
-            mirror_relay_readiness(
+            "formation-readiness",
+            mirror_lite_readiness(
                 relay_readiness_rx,
+                events_pull_health_rx,
                 self.ready.clone(),
                 self.cancel.child_token(),
             ),
@@ -938,41 +995,52 @@ where
     future.await
 }
 
-async fn await_initial_relay_readiness(
-    readiness: &mut watch::Receiver<bool>,
+async fn await_initial_lite_readiness(
+    relay: &mut watch::Receiver<bool>,
+    event_pull: &mut watch::Receiver<tickr_conductor::system_tasks::EventsPullHealth>,
     cancel: &CancellationToken,
     children: &mut JoinSet<(&'static str, Result<()>)>,
 ) -> Result<bool> {
     loop {
-        if *readiness.borrow() {
+        if *relay.borrow() && event_pull.borrow().is_healthy() {
             return Ok(true);
         }
         tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(false),
             joined = children.join_next() => return Err(critical_child_failure(joined)),
-            changed = readiness.changed() => {
+            changed = relay.changed() => {
                 changed.map_err(|_| anyhow!("Tickr Lite relay readiness channel closed"))?;
+            }
+            changed = event_pull.changed() => {
+                changed.map_err(|_| anyhow!("Tickr Lite Event Pull health channel closed"))?;
             }
         }
     }
 }
 
-async fn mirror_relay_readiness(
-    mut readiness: watch::Receiver<bool>,
+async fn mirror_lite_readiness(
+    mut relay: watch::Receiver<bool>,
+    mut event_pull: watch::Receiver<tickr_conductor::system_tasks::EventsPullHealth>,
     ready: Arc<AtomicBool>,
     cancel: CancellationToken,
 ) -> Result<()> {
     loop {
-        ready.store(*readiness.borrow(), Ordering::Release);
+        ready.store(
+            *relay.borrow() && event_pull.borrow().is_healthy(),
+            Ordering::Release,
+        );
         tokio::select! {
             biased;
             _ = cancel.cancelled() => {
                 ready.store(false, Ordering::Release);
                 return Ok(());
             }
-            changed = readiness.changed() => {
+            changed = relay.changed() => {
                 changed.map_err(|_| anyhow!("Tickr Lite relay readiness channel closed"))?;
+            }
+            changed = event_pull.changed() => {
+                changed.map_err(|_| anyhow!("Tickr Lite Event Pull health channel closed"))?;
             }
         }
     }
@@ -1403,8 +1471,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn initial_readiness_waits_for_relay_acceptance() {
-        let (accepted, mut readiness) = watch::channel(false);
+    async fn initial_readiness_waits_for_relay_and_first_successful_event_pull() {
+        let (accepted, mut relay) = watch::channel(false);
+        let (pull_health, mut event_pull) =
+            tickr_conductor::system_tasks::events_pull_health_channel();
         let cancel = CancellationToken::new();
         let mut children = JoinSet::new();
         spawn_child(&mut children, "pending-child", async {
@@ -1412,18 +1482,72 @@ mod tests {
             Ok(())
         });
         {
-            let wait = await_initial_relay_readiness(&mut readiness, &cancel, &mut children);
+            let wait =
+                await_initial_lite_readiness(&mut relay, &mut event_pull, &cancel, &mut children);
             tokio::pin!(wait);
 
+            accepted.send(true).unwrap();
             tokio::select! {
-                result = &mut wait => panic!("readiness opened before relay acceptance: {result:?}"),
+                result = &mut wait => panic!("readiness opened before Event Pull succeeded: {result:?}"),
                 _ = tokio::time::sleep(Duration::from_millis(20)) => {}
             }
-            accepted.send(true).unwrap();
+            pull_health.send_replace(tickr_conductor::system_tasks::EventsPullHealth::Healthy(
+                tickr_conductor::system_tasks::PullOutcome {
+                    fetched: 0,
+                    inserted: 0,
+                },
+            ));
             assert!(wait.await.unwrap());
         }
         children.abort_all();
         while children.join_next().await.is_some() {}
+    }
+
+    #[tokio::test]
+    async fn event_pull_failure_withdraws_readiness_and_success_recovers_it() {
+        let (_relay, relay) = watch::channel(true);
+        let (pull_health, event_pull) = tickr_conductor::system_tasks::events_pull_health_channel();
+        pull_health.send_replace(tickr_conductor::system_tasks::EventsPullHealth::Healthy(
+            tickr_conductor::system_tasks::PullOutcome {
+                fetched: 0,
+                inserted: 0,
+            },
+        ));
+        let ready = Arc::new(AtomicBool::new(false));
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(mirror_lite_readiness(
+            relay,
+            event_pull,
+            ready.clone(),
+            cancel.clone(),
+        ));
+
+        wait_for_readiness(&ready, true).await;
+        pull_health.send_replace(tickr_conductor::system_tasks::EventsPullHealth::Failed(
+            tickr_conductor::system_tasks::EventsPullFailureClass::Archive,
+        ));
+        wait_for_readiness(&ready, false).await;
+        pull_health.send_replace(tickr_conductor::system_tasks::EventsPullHealth::Healthy(
+            tickr_conductor::system_tasks::PullOutcome {
+                fetched: 0,
+                inserted: 0,
+            },
+        ));
+        wait_for_readiness(&ready, true).await;
+
+        cancel.cancel();
+        task.await.unwrap().unwrap();
+        assert!(!ready.load(Ordering::Acquire));
+    }
+
+    async fn wait_for_readiness(ready: &AtomicBool, expected: bool) {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while ready.load(Ordering::Acquire) != expected {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("readiness transition");
     }
 
     #[tokio::test]
@@ -1592,8 +1716,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn child_failure_prevents_initial_relay_readiness() {
-        let (_accepted, mut readiness) = watch::channel(false);
+    async fn child_failure_prevents_initial_lite_readiness() {
+        let (_accepted, mut relay) = watch::channel(false);
+        let (_pull_health, mut event_pull) =
+            tickr_conductor::system_tasks::events_pull_health_channel();
         let cancel = CancellationToken::new();
         let mut children = JoinSet::new();
         spawn_child(&mut children, "failed-child", async {
@@ -1601,9 +1727,10 @@ mod tests {
         });
         tokio::task::yield_now().await;
 
-        let error = await_initial_relay_readiness(&mut readiness, &cancel, &mut children)
-            .await
-            .unwrap_err();
+        let error =
+            await_initial_lite_readiness(&mut relay, &mut event_pull, &cancel, &mut children)
+                .await
+                .unwrap_err();
 
         assert!(error.to_string().contains("failed-child"));
     }

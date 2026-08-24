@@ -186,7 +186,7 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * API operation
+         * List Event history
          * @description Public API contract.
          */
         get: operations["list_events_handler"];
@@ -462,10 +462,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /**
-         * API operation
-         * @description Public API contract.
-         */
+        /** List Workflow-instance Event history */
         get: operations["list_workflow_instance_events_handler"];
         put?: never;
         post?: never;
@@ -582,10 +579,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /**
-         * API operation
-         * @description Public API contract.
-         */
+        /** List Task-instance Event history */
         get: operations["list_task_instance_events_handler"];
         put?: never;
         post?: never;
@@ -828,10 +822,7 @@ export interface components {
             matching_count: number;
             next_cursor?: string | null;
         };
-        /**
-         * @description Public API contract.
-         * @enum {string}
-         */
+        /** @enum {string} */
         ActivityTransport: "Http";
         AppliedPatchView: {
             applied_at: string;
@@ -1021,8 +1012,18 @@ export interface components {
             server_event_code: string;
             ts: string;
         };
+        /**
+         * @description Public API contract.
+         * @enum {string}
+         */
+        EventAttention: "Success" | "Failure" | "Cancellation" | "Waiting";
         /** @enum {string} */
         EventCancelReason: "User" | "Timeout" | "External" | "Dependency" | "Executor";
+        /**
+         * @description Public API contract.
+         * @enum {string}
+         */
+        EventCategory: "Workflow" | "Task" | "Gate";
         /** @enum {string} */
         EventEntityKind: "Tenant" | "Workflow" | "WorkflowInstance" | "Task" | "TaskInstance" | "Edge" | "Signal" | "Executor" | "Patch" | "ExternalEvent";
         EventFacts: {
@@ -1206,6 +1207,33 @@ export interface components {
             kind: "unknown";
             raw_event_type: string;
         };
+        /** @description Public API contract. */
+        EventPage: {
+            at_live_head: boolean;
+            items: components["schemas"]["Event"][];
+            /** Format: int64 */
+            matching_count: number;
+            newer_cursor?: string | null;
+            older_cursor?: string | null;
+            /** Format: int64 */
+            snapshot_high_water: number;
+        };
+        /**
+         * @description Public API contract.
+         * @enum {string}
+         */
+        EventPullFailureClass: "auth" | "archive" | "timeout" | "projection";
+        /** @description Public API contract. */
+        EventPullHealth: {
+            detail: string;
+            detection_window: string;
+            failure_class?: null | components["schemas"]["EventPullFailureClass"];
+            /** Format: int64 */
+            fetched?: number | null;
+            /** Format: int64 */
+            inserted?: number | null;
+            status: components["schemas"]["ComponentStatus"];
+        };
         EventReference: {
             code?: string | null;
             /** Format: uuid */
@@ -1259,6 +1287,11 @@ export interface components {
             /** Format: uuid */
             source_instance_id: string;
         };
+        /**
+         * @description Public API contract.
+         * @enum {string}
+         */
+        EventType: "CreateWorkflowInstance" | "CancelWorkflowInstance" | "WorkflowSubmitted" | "WorkflowInstanceCreated" | "WorkflowTriggered" | "WorkflowCompleted" | "WorkflowFailed" | "WorkflowCancelled" | "WorkflowInstancePatched" | "TaskInstanceCreated" | "TaskQueued" | "TaskDelivered" | "TaskAssigned" | "TaskStarted" | "TaskCompleted" | "TaskFailed" | "TaskParked" | "TaskCancelled" | "GateDispatched" | "GateOutcome" | "GateTimeoutFired";
         /**
          * @description Public API contract.
          * @enum {string}
@@ -1358,6 +1391,7 @@ export interface components {
             conductor: components["schemas"]["ComponentHealth"];
             control_plane: components["schemas"]["ComponentHealth"];
             data_plane_sql: components["schemas"]["DataPlaneSqlHealth"];
+            event_pull?: null | components["schemas"]["EventPullHealth"];
             executors: components["schemas"]["ExecutorHealth"];
             formation?: null | components["schemas"]["FormationHealth"];
             local_coordination?: null | components["schemas"]["ComponentHealth"];
@@ -2198,7 +2232,18 @@ export interface operations {
     list_events_handler: {
         parameters: {
             query?: {
-                after?: number | null;
+                occurred_after?: string;
+                occurred_before?: string;
+                category?: components["schemas"]["EventCategory"][];
+                event_type?: components["schemas"]["EventType"][];
+                attention?: components["schemas"]["EventAttention"][];
+                workflow_id?: string;
+                workflow_instance_id?: string;
+                task_instance_id?: string;
+                edge_id?: string;
+                signal_id?: string;
+                patch_id?: string;
+                cursor?: string;
             };
             header?: never;
             path?: never;
@@ -2212,11 +2257,25 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["Event"][];
+                    "application/json": components["schemas"]["EventPage"];
                 };
             };
             /** @description Public API contract. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Public API contract. */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Public API contract. */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2786,7 +2845,18 @@ export interface operations {
     list_workflow_instance_events_handler: {
         parameters: {
             query?: {
-                after?: number | null;
+                occurred_after?: string;
+                occurred_before?: string;
+                category?: components["schemas"]["EventCategory"][];
+                event_type?: components["schemas"]["EventType"][];
+                attention?: components["schemas"]["EventAttention"][];
+                workflow_id?: string;
+                workflow_instance_id?: string;
+                task_instance_id?: string;
+                edge_id?: string;
+                signal_id?: string;
+                patch_id?: string;
+                cursor?: string;
             };
             header?: never;
             path: {
@@ -2802,7 +2872,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["Event"][];
+                    "application/json": components["schemas"]["EventPage"];
                 };
             };
             /** @description Public API contract. */
@@ -2814,6 +2884,13 @@ export interface operations {
             };
             /** @description Public API contract. */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Public API contract. */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3082,7 +3159,18 @@ export interface operations {
     list_task_instance_events_handler: {
         parameters: {
             query?: {
-                after?: number | null;
+                occurred_after?: string;
+                occurred_before?: string;
+                category?: components["schemas"]["EventCategory"][];
+                event_type?: components["schemas"]["EventType"][];
+                attention?: components["schemas"]["EventAttention"][];
+                workflow_id?: string;
+                workflow_instance_id?: string;
+                task_instance_id?: string;
+                edge_id?: string;
+                signal_id?: string;
+                patch_id?: string;
+                cursor?: string;
             };
             header?: never;
             path: {
@@ -3099,7 +3187,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["Event"][];
+                    "application/json": components["schemas"]["EventPage"];
                 };
             };
             /** @description Public API contract. */
@@ -3111,6 +3199,13 @@ export interface operations {
             };
             /** @description Public API contract. */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Public API contract. */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

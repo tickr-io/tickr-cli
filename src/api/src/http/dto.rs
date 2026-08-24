@@ -357,6 +357,91 @@ pub struct EventResponse {
     pub normalized: super::event_normalization::NormalizedEvent,
 }
 
+/// Durable category values accepted by complete-history Event filters.
+#[derive(Serialize, Deserialize, ToSchema, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventCategory {
+    Workflow,
+    Task,
+    Gate,
+}
+
+/// Current Tenant-visible Event types accepted by exact type filtering.
+#[derive(Serialize, Deserialize, ToSchema, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventType {
+    CreateWorkflowInstance,
+    CancelWorkflowInstance,
+    WorkflowSubmitted,
+    WorkflowInstanceCreated,
+    WorkflowTriggered,
+    WorkflowCompleted,
+    WorkflowFailed,
+    WorkflowCancelled,
+    WorkflowInstancePatched,
+    TaskInstanceCreated,
+    TaskQueued,
+    TaskDelivered,
+    TaskAssigned,
+    TaskStarted,
+    TaskCompleted,
+    TaskFailed,
+    TaskParked,
+    TaskCancelled,
+    GateDispatched,
+    GateOutcome,
+    GateTimeoutFired,
+}
+
+impl EventType {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::CreateWorkflowInstance => "CreateWorkflowInstance",
+            Self::CancelWorkflowInstance => "CancelWorkflowInstance",
+            Self::WorkflowSubmitted => "WorkflowSubmitted",
+            Self::WorkflowInstanceCreated => "WorkflowInstanceCreated",
+            Self::WorkflowTriggered => "WorkflowTriggered",
+            Self::WorkflowCompleted => "WorkflowCompleted",
+            Self::WorkflowFailed => "WorkflowFailed",
+            Self::WorkflowCancelled => "WorkflowCancelled",
+            Self::WorkflowInstancePatched => "WorkflowInstancePatched",
+            Self::TaskInstanceCreated => "TaskInstanceCreated",
+            Self::TaskQueued => "TaskQueued",
+            Self::TaskDelivered => "TaskDelivered",
+            Self::TaskAssigned => "TaskAssigned",
+            Self::TaskStarted => "TaskStarted",
+            Self::TaskCompleted => "TaskCompleted",
+            Self::TaskFailed => "TaskFailed",
+            Self::TaskParked => "TaskParked",
+            Self::TaskCancelled => "TaskCancelled",
+            Self::GateDispatched => "GateDispatched",
+            Self::GateOutcome => "GateOutcome",
+            Self::GateTimeoutFired => "GateTimeoutFired",
+        }
+    }
+}
+
+/// Operator-attention groups accepted by complete-history Event filters.
+#[derive(Serialize, Deserialize, ToSchema, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventAttention {
+    Success,
+    Failure,
+    Cancellation,
+    Waiting,
+}
+
+/// Fixed-size Event history page. Cursor values are opaque API capabilities;
+/// `snapshot_high_water` is informational and is never accepted as navigation
+/// input on its own.
+#[derive(Serialize, Deserialize, ToSchema, Debug, Clone, PartialEq)]
+#[schema(as = EventPage)]
+pub struct EventPageResponse {
+    pub items: Vec<EventResponse>,
+    pub matching_count: i64,
+    pub snapshot_high_water: i64,
+    pub older_cursor: Option<String>,
+    pub newer_cursor: Option<String>,
+    pub at_live_head: bool,
+}
+
 /// One structure's identity for the reverse-link list: the full UUID
 /// (`id`, authoritative) plus its short identity code (`code`, for display),
 /// mirroring the instance snapshot's `IdentityRef`.

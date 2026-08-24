@@ -321,7 +321,8 @@ async fn seed_sqlite_durable_concerns(database: &Path) -> DurableIds {
             payload: JsonValue::Object(Default::default()),
             archived_at: instant("2026-07-20T10:31:00Z"),
         },
-    ];
+    ]
+    .map(EventProjectionInput::with_derived_context);
     assert_eq!(writer.insert_event_page(&events).await.unwrap(), 2);
     assert_eq!(writer.insert_event_page(&events).await.unwrap(), 0);
 

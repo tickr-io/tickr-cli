@@ -8,6 +8,8 @@ import {
 import { api, unwrap } from './client';
 import type {
   Event as ApiEvent,
+  EventHistoryQuery,
+  EventPage,
   Workflow,
   WorkflowDetail,
   WorkflowInstance,
@@ -29,7 +31,7 @@ import type {
 } from './client';
 import { normalizeState } from './normalize';
 import { normalizeWorkflowDetail } from './workflowDefinition';
-import { displayOrdered, mergeEventPage } from '@/lib/events';
+import { displayOrdered } from '@/lib/events';
 import {
   reduceHealth,
   initialHealthState,
@@ -528,142 +530,222 @@ export function useUpcoming(limit = 20, opts?: Opts<UpcomingInstance[]>) {
   });
 }
 
-/** What the Event log's live tail exposes to the page. */
+/** Fixed snapshot page plus navigation used by every Event surface. */
 export interface EventTail {
-  /** Newest-first buffer, capped at `EVENT_BUFFER_CAP`. */
   events: ApiEvent[];
-  /** `seq`s that arrived on the most recent poll — the rows to animate in. */
   newSeqs: Set<number>;
-  /** True until the first load resolves (success or failure). */
   isLoading: boolean;
-  /** Last poll's failure, cleared by the next success. */
+  isFetching: boolean;
   error: Error | null;
+  matchingCount: number;
+  snapshotHighWater: number;
+  pageStart: number;
+  olderCursor: string | null;
+  newerCursor: string | null;
+  atLiveHead: boolean;
+  loadOlder: () => void;
+  loadNewer: () => void;
+  returnToLive: () => void;
 }
 
-/** DC-0007 buffer semantics: cap ~200, newest at top, oldest drop. */
 export const EVENT_BUFFER_CAP = 200;
 const EVENT_POLL_MS = 5_000;
 
-/**
- * Fetch one newest-first page of events strictly newer than `after` (the
- * `seq` cursor; `null` on first load). The cross-workflow Event log and the
- * per-instance Events sections differ only in this fetcher — same projection,
- * same `seq` cursor, same arrival ordering — so they share the tail machinery
- * below and only vary the page they pull.
- */
-type EventPager = (after: number | null) => Promise<ApiEvent[]>;
+type EventPageFetcher = (query: EventHistoryQuery) => Promise<EventPage>;
 
-/**
- * Shared live-tail engine over a paged events endpoint. First load fetches
- * the latest batch (newest-first); while `active`, polls every 5s passing the
- * highest `seq` seen as the cursor, so each poll returns only never-seen
- * rows. Pausing (or unmounting) stops the poll; resuming catches up from the
- * held cursor — the buffer and cursor survive the pause, so no gaps and no
- * duplicates.
- *
- * Not a `useQuery`: the buffer is append-only keyed by a moving cursor, which
- * react-query's replace-on-refetch model fights.
- */
-function useEventPoll(fetchPage: EventPager, active: boolean): EventTail {
-  const [events, setEvents] = useState<ApiEvent[]>([]);
+/** Repeated filter values are sets. Keep their client reset key insensitive to
+ * selection order while still binding every generated query field. */
+function eventFilterKey(filters: EventHistoryQuery): string {
+  return JSON.stringify(
+    Object.entries(filters)
+      .filter(([, value]) => value !== undefined && value !== null && value !== '')
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([key, value]) => [key, Array.isArray(value) ? [...value].sort() : value]),
+  );
+}
+
+function useEventPages(
+  fetchPage: EventPageFetcher,
+  filters: EventHistoryQuery,
+  active: boolean,
+): EventTail {
+  const [page, setPage] = useState<EventPage | null>(null);
+  const pageRef = useRef<EventPage | null>(null);
+  const [cursor, setCursor] = useState<string | null>(null);
+  const [pageIndex, setPageIndex] = useState(0);
   const [newSeqs, setNewSeqs] = useState<Set<number>>(() => new Set());
   const [isLoading, setIsLoading] = useState(true);
+  const [isFetching, setIsFetching] = useState(false);
   const [error, setError] = useState<Error | null>(null);
-  // The poll cursor: highest seq in the buffer. A ref, not state — polls
-  // read it without re-arming the interval.
-  const cursorRef = useRef<number | null>(null);
+  const requestRef = useRef(0);
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const filterKey = eventFilterKey(filters);
 
-  const poll = useCallback(
-    async (isFirst: boolean) => {
+  const load = useCallback(
+    async (
+      nextCursor: string | null,
+      nextPageIndex: number,
+      markArrivals: boolean,
+    ) => {
+      const request = ++requestRef.current;
+      const previous = pageRef.current;
+      setIsFetching(true);
+      if (previous === null) setIsLoading(true);
       try {
-        const fresh = await fetchPage(cursorRef.current);
+        const next = await fetchPage({
+          ...filters,
+          ...(nextCursor ? { cursor: nextCursor } : {}),
+        });
+        if (request !== requestRef.current || (markArrivals && !activeRef.current)) return;
         setError(null);
-        if (fresh.length > 0) {
-          cursorRef.current = fresh[0].seq; // newest-first: [0] is the max
-          setEvents((prev) => mergeEventPage(fresh, prev, EVENT_BUFFER_CAP));
-          setNewSeqs(isFirst ? new Set() : new Set(fresh.map((e) => e.seq)));
+        if (markArrivals && previous) {
+          setNewSeqs(
+            new Set(
+              next.items
+                .filter((event) => event.seq > previous.snapshot_high_water)
+                .map((event) => event.seq),
+            ),
+          );
+        } else {
+          setNewSeqs(new Set());
         }
-      } catch (e) {
-        setError(e instanceof Error ? e : new Error(String(e)));
+        pageRef.current = next;
+        setPage(next);
+        setCursor(nextCursor);
+        setPageIndex(nextPageIndex);
+      } catch (cause) {
+        if (request !== requestRef.current || (markArrivals && !activeRef.current)) return;
+        setError(cause instanceof Error ? cause : new Error(String(cause)));
       } finally {
-        setIsLoading(false);
+        if (request === requestRef.current) {
+          setIsLoading(false);
+          setIsFetching(false);
+        }
       }
     },
-    [fetchPage],
+    // The canonical key is the reset boundary; the generated query object is
+    // intentionally captured only when its logical values change.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [fetchPage, filterKey],
   );
 
-  // First load happens once, poll-state independent: the page is useful
-  // immediately without waiting for the first interval tick.
   useEffect(() => {
-    void poll(true);
-  }, [poll]);
+    requestRef.current += 1;
+    pageRef.current = null;
+    setPage(null);
+    setCursor(null);
+    setPageIndex(0);
+    setNewSeqs(new Set());
+    setError(null);
+    setIsLoading(true);
+    void load(null, 0, false);
+    return () => {
+      requestRef.current += 1;
+    };
+  }, [fetchPage, filterKey, load]);
 
   useEffect(() => {
-    if (!active) return undefined;
-    const id = setInterval(() => void poll(false), EVENT_POLL_MS);
+    if (!active || cursor !== null || !page?.at_live_head) return undefined;
+    const id = setInterval(() => void load(null, 0, true), EVENT_POLL_MS);
     return () => clearInterval(id);
-  }, [active, poll]);
+  }, [active, cursor, load, page?.at_live_head]);
 
-  // Delivery stays on arrival (`seq`) order — the cursor and buffer retention
-  // above are untouched — but rows are *displayed* newest-first by occurrence
-  // time (`ts`). A derived view over the arrival-ordered buffer, so the
-  // gap-free/duplicate-free paging guarantee is unaffected; the client sort is
-  // what honours occurrence order, not the cursor.
-  const displayEvents = useMemo(() => displayOrdered(events), [events]);
-  return { events: displayEvents, newSeqs, isLoading, error };
+  return {
+    events: useMemo(() => displayOrdered(page?.items ?? []), [page?.items]),
+    newSeqs,
+    isLoading,
+    isFetching,
+    error,
+    matchingCount: page?.matching_count ?? 0,
+    snapshotHighWater: page?.snapshot_high_water ?? 0,
+    pageStart: page && page.items.length > 0 ? pageIndex * EVENT_BUFFER_CAP + 1 : 0,
+    olderCursor: page?.older_cursor ?? null,
+    newerCursor: page?.newer_cursor ?? null,
+    atLiveHead: (page?.at_live_head ?? false) && cursor === null,
+    loadOlder: () => {
+      if (page?.older_cursor && !isFetching) {
+        void load(page.older_cursor, pageIndex + 1, false);
+      }
+    },
+    loadNewer: () => {
+      if (page?.newer_cursor && !isFetching) {
+        void load(page.newer_cursor, Math.max(0, pageIndex - 1), false);
+      }
+    },
+    returnToLive: () => {
+      if (!isFetching) void load(null, 0, false);
+    },
+  };
 }
 
-/** Live tail of the cross-workflow `GET /api/events`. */
-export function useEventTail(active: boolean): EventTail {
-  const fetchPage = useCallback<EventPager>(
-    (after) =>
-      unwrap(api.GET('/api/events', { params: { query: after !== null ? { after } : {} } })),
+/** Snapshot history and live-head polling for the global Event log. */
+export function useEventTail(
+  active: boolean,
+  filters: EventHistoryQuery = {},
+): EventTail {
+  const fetchPage = useCallback<EventPageFetcher>(
+    (query) => unwrap(api.GET('/api/events', { params: { query } })),
     [],
   );
-  return useEventPoll(fetchPage, active);
+  return useEventPages(fetchPage, filters, active);
 }
 
-/**
- * Live tail of one workflow instance's events
- * (`GET /api/workflows/instances/{id}/events`). Same projection and cursor as
- * the Event log, scoped to the instance. Inert (never fetches) until `id` is
- * known.
- */
-export function useInstanceEventTail(id: string | undefined, active: boolean): EventTail {
-  const fetchPage = useCallback<EventPager>(
-    (after) => {
-      if (!id) return Promise.resolve([]);
+/** The same paged contract scoped by the Workflow-instance route. */
+export function useInstanceEventTail(
+  id: string | undefined,
+  active: boolean,
+  filters: EventHistoryQuery = {},
+): EventTail {
+  const fetchPage = useCallback<EventPageFetcher>(
+    (query) => {
+      if (!id) {
+        return Promise.resolve({
+          items: [],
+          matching_count: 0,
+          snapshot_high_water: 0,
+          older_cursor: null,
+          newer_cursor: null,
+          at_live_head: true,
+        });
+      }
       return unwrap(
         api.GET('/api/workflows/instances/{id}/events', {
-          params: { path: { id }, query: after !== null ? { after } : {} },
+          params: { path: { id }, query },
         }),
       );
     },
     [id],
   );
-  return useEventPoll(fetchPage, active);
+  return useEventPages(fetchPage, filters, active);
 }
 
-/**
- * Live tail of one task instance's events
- * (`GET /api/workflows/instances/{id}/tasks/{task_id}/events`). Filtered to
- * the task instance; the parent instance id only nests the route.
- */
+/** The same paged contract scoped by the Task-instance route. */
 export function useTaskEventTail(
   id: string | undefined,
   taskId: string | undefined,
   active: boolean,
+  filters: EventHistoryQuery = {},
 ): EventTail {
-  const fetchPage = useCallback<EventPager>(
-    (after) => {
-      if (!id || !taskId) return Promise.resolve([]);
+  const fetchPage = useCallback<EventPageFetcher>(
+    (query) => {
+      if (!id || !taskId) {
+        return Promise.resolve({
+          items: [],
+          matching_count: 0,
+          snapshot_high_water: 0,
+          older_cursor: null,
+          newer_cursor: null,
+          at_live_head: true,
+        });
+      }
       return unwrap(
         api.GET('/api/workflows/instances/{id}/tasks/{task_id}/events', {
-          params: { path: { id, task_id: taskId }, query: after !== null ? { after } : {} },
+          params: { path: { id, task_id: taskId }, query },
         }),
       );
     },
     [id, taskId],
   );
-  return useEventPoll(fetchPage, active);
+  return useEventPages(fetchPage, filters, active);
 }

@@ -28,7 +28,7 @@ pub enum ControlPlaneConfigError {
 /// Shared authenticated transport policy for Conductor HTTP subqueries.
 ///
 /// The authorization value is marked sensitive and is attached only when a
-/// consumer builds a request through [`Self::get`].
+/// consumer builds a request through [`Self::get`] or [`Self::post`].
 #[derive(Clone)]
 pub(crate) struct ControlPlaneHttpClient {
     client: reqwest::Client,
@@ -117,6 +117,16 @@ impl ControlPlaneHttpClient {
         );
         self.client
             .get(url)
+            .header(AUTHORIZATION, self.authorization.clone())
+    }
+    pub(crate) fn post(&self, path: &str) -> RequestBuilder {
+        let url = format!(
+            "{}/{}",
+            self.endpoint.as_str().trim_end_matches('/'),
+            path.trim_start_matches('/'),
+        );
+        self.client
+            .post(url)
             .header(AUTHORIZATION, self.authorization.clone())
     }
 
