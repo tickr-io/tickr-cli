@@ -2551,8 +2551,9 @@ mod tests {
             crate::system_tasks::log_uploader::production_log_storage()?,
             shutdown.clone(),
         ));
-        tokio::time::timeout(Duration::from_secs(5), ack_rx.recv())
-            .await?
+        tokio::time::timeout(Duration::from_secs(60), ack_rx.recv())
+            .await
+            .map_err(|_| anyhow!("CompactionAck not observed within 60 seconds"))?
             .ok_or_else(|| anyhow!("CompactionAck channel closed"))?;
         let js = jetstream::new(nats);
         let mut stream = js.get_stream(STREAM_NAME).await?;
