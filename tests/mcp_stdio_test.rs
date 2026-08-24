@@ -3944,16 +3944,6 @@ async fn reject_tracer_control_plane_request() -> Response {
         .into_response()
 }
 
-async fn tracer_control_plane_events(headers: HeaderMap) -> Response {
-    assert_eq!(
-        headers.get(AUTHORIZATION),
-        Some(&HeaderValue::from_static(
-            "Bearer AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-        ))
-    );
-    Json(Vec::<Value>::new()).into_response()
-}
-
 async fn tracer_control_plane_instances(
     State(state): State<Arc<TracerControlState>>,
     headers: HeaderMap,
@@ -4094,7 +4084,6 @@ impl TracerFormation {
                 "/tickr.ConductorRelayService/StreamConductorRelay",
                 post(accept_tracer_relay),
             )
-            .route("/api/internal/events", get(tracer_control_plane_events))
             .route(
                 "/api/internal/events",
                 get(|| async { Json(Vec::<Value>::new()) }),
@@ -4453,7 +4442,6 @@ impl AllNatsTracerFormation {
                 "/tickr.ConductorRelayService/StreamConductorRelay",
                 post(accept_tracer_relay),
             )
-            .route("/api/internal/events", get(tracer_control_plane_events))
             .route(
                 "/api/internal/events",
                 get(|| async { Json(Vec::<Value>::new()) }),

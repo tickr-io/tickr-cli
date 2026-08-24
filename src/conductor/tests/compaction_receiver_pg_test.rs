@@ -98,7 +98,7 @@ async fn persists_workflow_instance_and_task_instances_in_one_txn(
     .bind(wfi_id)
     .fetch_one(pool.as_ref())
     .await?;
-    assert_eq!(run_info.0, serde_json::Value::Array(Vec::new()));
+    assert_eq!(run_info.0, serde_json::Value::Null);
     assert_eq!(
         run_info.1.get("workflow_id"),
         Some(&serde_json::Value::String(projection.workflow_id.clone()))

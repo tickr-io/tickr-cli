@@ -20,6 +20,10 @@ use tickr_proto::config::DataPlaneSql;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+#[path = "support/installation.rs"]
+mod installation;
+use installation::DisabledInstallation;
+
 fn tickr_ctx_binary() -> PathBuf {
     if let Some(path) = option_env!("CARGO_BIN_EXE_tickr-ctx") {
         return PathBuf::from(path);
@@ -35,17 +39,18 @@ fn tickr_ctx_binary() -> PathBuf {
     path
 }
 
-fn migrate(path: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_tickr-cli"))
+fn migrate(path: &Path, installation: &DisabledInstallation) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tickr-cli"));
+    command
         .args(["migrate", "--formation", "tickr-lite"])
         .env("TICKR_SQL_BACKEND", "sqlite")
         .env("TICKR_SQL_TOPOLOGY", "single-node")
         .env(
             "TICKR_CONDUCTOR_SQLITE_URL",
             format!("sqlite://{}", path.display()),
-        )
-        .output()
-        .unwrap()
+        );
+    installation.configure(&mut command);
+    command.output().unwrap()
 }
 
 fn ctx_command(
@@ -127,17 +132,19 @@ async fn create_scope(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_tickr_ctx_process_uses_the_ready_authenticated_single_writer_endpoint() {
     let helper = tickr_ctx_binary();
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir_in("/tmp").unwrap();
     fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    let database = directory.path().join("tickr.db");
-    let migration = migrate(&database);
+    let installation = DisabledInstallation::create(directory.path(), "ctx");
+    let data_root = installation.data_dir();
+    let database = data_root.join("tickr.db");
+    let migration = migrate(&database, &installation);
     assert!(
         migration.status.success(),
         "Tickr Lite migration failed: {}",
         String::from_utf8_lossy(&migration.stderr)
     );
 
-    let data_directory = Arc::new(DataDirectory::admit(directory.path()).unwrap());
+    let data_directory = Arc::new(DataDirectory::admit(&data_root).unwrap());
     let url = format!("sqlite://{}", database.display());
     let repository = Arc::new(
         RepositoryFactory::new(DataPlaneSql::Sqlite { url })
@@ -333,7 +340,7 @@ async fn real_tickr_ctx_process_uses_the_ready_authenticated_single_writer_endpo
     tail.kill().unwrap();
     tail.wait().unwrap();
 
-    let contender = migrate(&database);
+    let contender = migrate(&database, &installation);
     assert!(!contender.status.success());
     assert!(String::from_utf8_lossy(&contender.stderr).contains("already exclusively locked"));
 

@@ -1,6 +1,5 @@
 #![cfg(not(madsim))]
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -27,6 +26,10 @@ use tickr_proto::config::DataPlaneSql;
 use tickr_proto::tenant::{derive_workflow_id, TenantId};
 use tickr_proto::{archive as ap, instance as ip, runnable as rp};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+#[path = "support/installation.rs"]
+mod installation;
+use installation::DisabledInstallation;
 use tokio::net::TcpStream;
 
 const WORKFLOW_SOURCE: &str = r#"
@@ -813,18 +816,20 @@ async fn stale_sqlite_processes_refuse_before_substrate_startup() {
 
 #[tokio::test]
 async fn tickr_lite_withholds_readiness_while_control_plane_relay_is_unavailable() {
-    let directory = tempfile::tempdir().unwrap();
-    let data_root = directory.path().join("data");
-    std::fs::create_dir(&data_root).unwrap();
-    std::fs::set_permissions(&data_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let directory = tempfile::tempdir_in("/tmp").unwrap();
+    let installation = DisabledInstallation::create(directory.path(), "lite");
+    let data_root = installation.data_dir();
     let database = data_root.join("tickr.db");
     let sqlite_url = sqlite_url(&database);
 
-    let migration = Command::new(env!("CARGO_BIN_EXE_tickr-cli"))
+    let mut migration_command = Command::new(env!("CARGO_BIN_EXE_tickr-cli"));
+    migration_command
         .args(["migrate", "--formation", "tickr-lite"])
         .env("TICKR_SQL_BACKEND", "sqlite")
         .env("TICKR_SQL_TOPOLOGY", "single-node")
-        .env("TICKR_CONDUCTOR_SQLITE_URL", &sqlite_url)
+        .env("TICKR_CONDUCTOR_SQLITE_URL", &sqlite_url);
+    installation.configure(&mut migration_command);
+    let migration = migration_command
         .output()
         .expect("migrate Tickr Lite startup fixture");
     assert!(
@@ -857,7 +862,8 @@ async fn tickr_lite_withholds_readiness_while_control_plane_relay_is_unavailable
         )
         .env("TICKR_ALLOW_INSECURE_CONTROL_PLANE_LOOPBACK", "true")
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::inherit());
+    installation.configure(&mut command);
     let mut lite = ManagedChild {
         label: "Tickr Lite",
         child: command.spawn().expect("spawn Tickr Lite"),

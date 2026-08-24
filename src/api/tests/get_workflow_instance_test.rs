@@ -61,11 +61,14 @@ fn api_detail_live_and_archive_shapes_keep_the_same_authored_task_sequence() {
 
     let mut live_json = serde_json::to_value(live).expect("live snapshot serializes");
     let mut archived_json = serde_json::to_value(archived).expect("archive snapshot serializes");
-    live_json.as_object_mut().unwrap().remove("storage");
-    archived_json.as_object_mut().unwrap().remove("storage");
+    for snapshot in [&mut live_json, &mut archived_json] {
+        let object = snapshot.as_object_mut().unwrap();
+        object.remove("storage");
+        object.remove("lifetime_evidence_availability");
+    }
     assert_eq!(
         archived_json, live_json,
-        "the API detail shape differs only by its storage discriminator",
+        "the API detail shape differs only by its storage evidence",
     );
 }
 

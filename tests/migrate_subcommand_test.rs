@@ -15,6 +15,10 @@ use tickr_migrations::{
     sqlite_writer_options, verify_sqlite_current, verify_sqlite_schema, MigrationTarget,
 };
 
+#[path = "support/installation.rs"]
+mod installation;
+use installation::DisabledInstallation;
+
 fn migrate_command() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_tickr-cli"));
     command
@@ -38,7 +42,7 @@ fn run_sqlite_migration(path: &Path) -> Output {
         .expect("invoke `tickr-cli migrate` for SQLite")
 }
 
-fn run_tickr_lite_migration(path: &Path) -> Output {
+fn run_tickr_lite_migration(path: &Path, installation: &DisabledInstallation) -> Output {
     let mut command = migrate_command();
     command
         .args(["--formation", "tickr-lite"])
@@ -47,7 +51,9 @@ fn run_tickr_lite_migration(path: &Path) -> Output {
         .env(
             "TICKR_CONDUCTOR_SQLITE_URL",
             format!("sqlite://{}", path.display()),
-        )
+        );
+    installation
+        .configure(&mut command)
         .output()
         .expect("invoke Tickr Lite offline migration")
 }
@@ -177,16 +183,17 @@ async fn sqlite_migrate_subcommand_is_repeatable_and_reopenable() {
 fn tickr_lite_offline_migration_installs_and_verifies_the_manifest() {
     let directory = tempfile::tempdir().unwrap();
     fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    let path = directory.path().join("tickr.db");
+    let installation = DisabledInstallation::create(directory.path(), "offline-migration-fixture");
+    let path = installation.data_dir().join("tickr.db");
     for _ in 0..2 {
-        let output = run_tickr_lite_migration(&path);
+        let output = run_tickr_lite_migration(&path, &installation);
         assert!(
             output.status.success(),
             "Tickr Lite migration failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    let manifest = directory.path().join("formation-manifest.json");
+    let manifest = installation.data_dir().join("formation-manifest.json");
     assert!(manifest.is_file());
     assert_eq!(
         fs::metadata(manifest).unwrap().permissions().mode() & 0o777,
