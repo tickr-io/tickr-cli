@@ -22,6 +22,10 @@ import type {
   ReplayResult,
   ReplayRow,
   TenantInfo,
+  ActivityEventsPage,
+  ActivitySignalsPage,
+  ActivityEventDetail,
+  ActivitySignalDetail,
 } from './client';
 import { normalizeState } from './normalize';
 import { normalizeWorkflowDetail } from './workflowDefinition';
@@ -36,6 +40,92 @@ import {
 } from '@/lib/health';
 
 type Opts<T> = Omit<UseQueryOptions<T, Error, T, readonly unknown[]>, 'queryKey' | 'queryFn'>;
+
+const visiblePoll = () =>
+  typeof document === 'undefined' || document.visibilityState === 'visible' ? 5_000 : false;
+
+export function useActivityEvents(cursor?: string, opts?: Opts<ActivityEventsPage>) {
+  return useQuery({
+    queryKey: ['activityEvents', cursor ?? null],
+    queryFn: () =>
+      unwrap(
+        api.GET('/api/activity/events', {
+          params: { query: cursor ? { cursor } : {} },
+        }),
+      ),
+    refetchInterval: cursor ? false : visiblePoll,
+    ...opts,
+  });
+}
+
+export function useActivitySignals(cursor?: string, opts?: Opts<ActivitySignalsPage>) {
+  return useQuery({
+    queryKey: ['activitySignals', cursor ?? null],
+    queryFn: () =>
+      unwrap(
+        api.GET('/api/activity/signals', {
+          params: { query: cursor ? { cursor } : {} },
+        }),
+      ),
+    refetchInterval: cursor ? false : visiblePoll,
+    ...opts,
+  });
+}
+
+export function useActivityEvent(
+  eventId: string | undefined,
+  opts?: Opts<ActivityEventDetail>,
+) {
+  return useQuery({
+    queryKey: ['activityEvent', eventId],
+    queryFn: () =>
+      unwrap(
+        api.GET('/api/activity/events/{event_id}', {
+          params: { path: { event_id: eventId! } },
+        }),
+      ),
+    enabled: !!eventId,
+    refetchInterval: (query) =>
+      query.state.data?.event.state === 'Settled' ? false : visiblePoll(),
+    ...opts,
+  });
+}
+
+export function useActivitySignal(
+  signalId: string | undefined,
+  opts?: Opts<ActivitySignalDetail>,
+) {
+  return useQuery({
+    queryKey: ['activitySignal', signalId],
+    queryFn: () =>
+      unwrap(
+        api.GET('/api/activity/signals/{signal_id}', {
+          params: { path: { signal_id: signalId! } },
+        }),
+      ),
+    enabled: !!signalId,
+    refetchInterval: (query) =>
+      query.state.data?.signal.state === 'Settled' ? false : visiblePoll(),
+    ...opts,
+  });
+}
+
+export function useServerEvent(
+  serverEventId: string | undefined,
+  opts?: Opts<ApiEvent>,
+) {
+  return useQuery({
+    queryKey: ['serverEvent', serverEventId],
+    queryFn: () =>
+      unwrap(
+        api.GET('/api/events/{server_event_id}', {
+          params: { path: { server_event_id: serverEventId! } },
+        }),
+      ),
+    enabled: !!serverEventId,
+    ...opts,
+  });
+}
 
 export function useWorkflows(opts?: Opts<Workflow[]>) {
   return useQuery({

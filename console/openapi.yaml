@@ -1,5 +1,255 @@
 components:
   schemas:
+    ActivityEffectResponse:
+      properties:
+        observed_at:
+          type: string
+        server_event_code:
+          type:
+          - string
+          - 'null'
+        server_event_id:
+          format: uuid
+          type:
+          - string
+          - 'null'
+        workflow_id:
+          format: uuid
+          type:
+          - string
+          - 'null'
+        workflow_instance_code:
+          type: string
+        workflow_instance_id:
+          format: uuid
+          type: string
+      required:
+      - workflow_instance_id
+      - workflow_instance_code
+      - observed_at
+      type: object
+    ActivityEventDetailResponse:
+      properties:
+        event:
+          $ref: '#/components/schemas/ActivityEventResponse'
+        payload: {}
+        signals:
+          items:
+            $ref: '#/components/schemas/ActivitySignalRefResponse'
+          type: array
+      required:
+      - event
+      - signals
+      type: object
+    ActivityEventResponse:
+      properties:
+        event_code:
+          type: string
+        event_id:
+          format: uuid
+          type: string
+        idempotency_key:
+          type:
+          - string
+          - 'null'
+        payload_availability:
+          $ref: '#/components/schemas/ActivityPayloadAvailability'
+        received_at:
+          type: string
+        rejection_reason:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/ActivityRejectionReason'
+        result:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/ActivityEventResult'
+        state:
+          $ref: '#/components/schemas/ActivityEventState'
+        transport:
+          $ref: '#/components/schemas/ActivityTransport'
+        trigger_name:
+          type:
+          - string
+          - 'null'
+        workflow_id:
+          format: uuid
+          type:
+          - string
+          - 'null'
+      required:
+      - event_id
+      - event_code
+      - received_at
+      - transport
+      - state
+      - payload_availability
+      type: object
+    ActivityEventResult:
+      enum:
+      - Translated
+      - Unmatched
+      - PartiallyTranslated
+      - Rejected
+      type: string
+    ActivityEventState:
+      enum:
+      - Received
+      - Translating
+      - Settled
+      type: string
+    ActivityEventsPageResponse:
+      properties:
+        history_started_at:
+          type: string
+        items:
+          items:
+            $ref: '#/components/schemas/ActivityEventResponse'
+          type: array
+        matching_count:
+          format: int64
+          type: integer
+        next_cursor:
+          type:
+          - string
+          - 'null'
+      required:
+      - items
+      - matching_count
+      - history_started_at
+      type: object
+    ActivityPayloadAvailability:
+      enum:
+      - Available
+      - Unavailable
+      type: string
+    ActivityRejectionReason:
+      enum:
+      - WorkflowNotFound
+      - InputValidation
+      - CaptureExtraction
+      type: string
+    ActivitySignalDetailResponse:
+      properties:
+        effects:
+          items:
+            $ref: '#/components/schemas/ActivityEffectResponse'
+          type: array
+        signal:
+          $ref: '#/components/schemas/ActivitySignalResponse'
+      required:
+      - signal
+      - effects
+      type: object
+    ActivitySignalRefResponse:
+      properties:
+        result:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/ActivitySignalResult'
+        signal_code:
+          type: string
+        signal_id:
+          format: uuid
+          type: string
+        state:
+          $ref: '#/components/schemas/ActivitySignalState'
+      required:
+      - signal_id
+      - signal_code
+      - state
+      type: object
+    ActivitySignalResponse:
+      properties:
+        applied_effect_count:
+          format: int64
+          type: integer
+        event_code:
+          type:
+          - string
+          - 'null'
+        event_id:
+          format: uuid
+          type:
+          - string
+          - 'null'
+        expected_effect_count:
+          format: int64
+          type:
+          - integer
+          - 'null'
+        minted_at:
+          type: string
+        result:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/ActivitySignalResult'
+        signal_code:
+          type: string
+        signal_id:
+          format: uuid
+          type: string
+        source_kind:
+          $ref: '#/components/schemas/ActivitySignalSourceKind'
+        state:
+          $ref: '#/components/schemas/ActivitySignalState'
+        variant:
+          $ref: '#/components/schemas/ActivitySignalVariant'
+      required:
+      - signal_id
+      - signal_code
+      - minted_at
+      - variant
+      - source_kind
+      - state
+      - applied_effect_count
+      type: object
+    ActivitySignalResult:
+      enum:
+      - Applied
+      - NoEffect
+      - PartiallyApplied
+      - Failed
+      type: string
+    ActivitySignalSourceKind:
+      enum:
+      - ExternalEvent
+      type: string
+    ActivitySignalState:
+      enum:
+      - Minted
+      - Dispatching
+      - Settled
+      type: string
+    ActivitySignalVariant:
+      enum:
+      - Trigger
+      type: string
+    ActivitySignalsPageResponse:
+      properties:
+        history_started_at:
+          type: string
+        items:
+          items:
+            $ref: '#/components/schemas/ActivitySignalResponse'
+          type: array
+        matching_count:
+          format: int64
+          type: integer
+        next_cursor:
+          type:
+          - string
+          - 'null'
+      required:
+      - items
+      - matching_count
+      - history_started_at
+      type: object
+    ActivityTransport:
+      description: Public API contract.
+      enum:
+      - Http
+      type: string
     AppliedPatchView:
       properties:
         applied_at:
@@ -438,6 +688,14 @@ components:
       properties:
         event_type:
           type: string
+        external_event_code:
+          type:
+          - string
+          - 'null'
+        external_event_id:
+          type:
+          - string
+          - 'null'
         id:
           type: string
         payload: {}
@@ -1782,6 +2040,15 @@ components:
       properties:
         deduplicated:
           type: boolean
+        event_code:
+          type:
+          - string
+          - 'null'
+        event_id:
+          format: uuid
+          type:
+          - string
+          - 'null'
         scheduled_at:
           format: date-time
           type:
@@ -2023,6 +2290,102 @@ paths:
                 $ref: '#/components/schemas/HelloResponse'
           description: Public API contract.
       summary: API operation
+  /api/activity/events:
+    get:
+      description: Public API contract.
+      operationId: list_activity_events_handler
+      parameters:
+      - in: query
+        name: cursor
+        required: false
+        schema:
+          type:
+          - string
+          - 'null'
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ActivityEventsPageResponse'
+          description: Public API contract.
+        '400':
+          description: Public API contract.
+        '500':
+          description: Public API contract.
+      summary: List Activity Events
+  /api/activity/events/{event_id}:
+    get:
+      description: Public API contract.
+      operationId: get_activity_event_handler
+      parameters:
+      - in: path
+        name: event_id
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ActivityEventDetailResponse'
+          description: Public API contract.
+        '400':
+          description: Public API contract.
+        '404':
+          description: Public API contract.
+        '500':
+          description: Public API contract.
+      summary: Get Activity Event
+  /api/activity/signals:
+    get:
+      description: Public API contract.
+      operationId: list_activity_signals_handler
+      parameters:
+      - in: query
+        name: cursor
+        required: false
+        schema:
+          type:
+          - string
+          - 'null'
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ActivitySignalsPageResponse'
+          description: Public API contract.
+        '400':
+          description: Public API contract.
+        '500':
+          description: Public API contract.
+      summary: List Activity Signals
+  /api/activity/signals/{signal_id}:
+    get:
+      description: Public API contract.
+      operationId: get_activity_signal_handler
+      parameters:
+      - in: path
+        name: signal_id
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ActivitySignalDetailResponse'
+          description: Public API contract.
+        '400':
+          description: Public API contract.
+        '404':
+          description: Public API contract.
+        '500':
+          description: Public API contract.
+      summary: Get Activity Signal
   /api/compaction/quarantine:
     get:
       operationId: list_compaction_quarantine_handler
@@ -2173,6 +2536,30 @@ paths:
         '500':
           description: Public API contract.
       summary: API operation
+  /api/events/{server_event_id}:
+    get:
+      description: Public API contract.
+      operationId: get_event_handler
+      parameters:
+      - in: path
+        name: server_event_id
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Event'
+          description: Public API contract.
+        '400':
+          description: Public API contract.
+        '404':
+          description: Public API contract.
+        '500':
+          description: Public API contract.
+      summary: Get Server Event
   /api/health:
     get:
       description: Public API contract.
@@ -2931,7 +3318,7 @@ paths:
             schema:
               $ref: '#/components/schemas/TriggerBody'
       responses:
-        '202':
+        '200':
           content:
             application/json:
               schema:
@@ -2941,11 +3328,17 @@ paths:
           description: Public API contract.
         '404':
           description: Public API contract.
-        '408':
-          description: Public API contract.
         '409':
           description: Public API contract.
+        '413':
+          description: Public API contract.
         '500':
+          description: Public API contract.
+        '502':
+          description: Public API contract.
+        '503':
+          description: Public API contract.
+        '504':
           description: Public API contract.
       summary: API operation
   /health:

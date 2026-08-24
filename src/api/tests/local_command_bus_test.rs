@@ -188,6 +188,7 @@ async fn http_commands_reach_the_sole_local_sqlite_writer() {
     let state = ApiCommandsState {
         definition_repository: Arc::new(writer_repository),
         nats: nats.clone(),
+        trigger_scope_store: None,
         signal_applied_notifications:
             tickr_conductor::signal_applied_notifier::all_nats_signal_applied_notifications(
                 nats.clone(),

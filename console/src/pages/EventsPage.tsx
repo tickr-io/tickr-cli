@@ -4,19 +4,101 @@
 // event_type · summary · typed id-chips · relative age. Non-tenant data
 // never reach the data plane, so there is no Cluster filter here.
 
-import { useEffect, useState } from 'react';
-import { useEventTail, EVENT_BUFFER_CAP } from '@/api/hooks';
+import { useCallback, useEffect, useState } from 'react';
+import { Link, useNavigate, useParams } from 'react-router-dom';
+import { useEventTail, useServerEvent, EVENT_BUFFER_CAP } from '@/api/hooks';
 import { FILTERS, type EventFilter, matchesFilter } from '@/lib/events';
 import { EventRow } from '@/components/EventRow';
+import { OperatorCode } from '@/components/OperatorCode';
 import { Button } from '@/components/ui/button';
 import { QueryError, EmptyState, TableLoading } from '@/components/QueryStates';
 import { cn } from '@/lib/utils';
+import { useRoutedInspectorFocus } from '@/lib/routedInspector';
+
+function ServerEventInspector({
+  serverEventId,
+  onClose,
+}: {
+  serverEventId: string;
+  onClose: () => void;
+}) {
+  const { data, isLoading, error } = useServerEvent(serverEventId);
+  const closeButtonRef = useRoutedInspectorFocus(onClose);
+  return (
+    <aside
+      className="fixed inset-0 z-40 overflow-y-auto bg-background p-5 md:static md:z-auto md:max-h-[calc(100vh-8rem)] md:rounded-lg md:border md:border-border md:bg-card"
+      aria-label="Server Event detail"
+      aria-modal="false"
+      role="dialog"
+    >
+      <button
+        ref={closeButtonRef}
+        type="button"
+        onClick={onClose}
+        className="mb-4 rounded px-2 py-1 text-sm text-muted-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        Close detail
+      </button>
+      {isLoading ? (
+        <TableLoading rows={5} cols={1} />
+      ) : error ? (
+        <QueryError error={error} />
+      ) : data ? (
+        <div className="space-y-5">
+          <div>
+            <div className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+              Server Event
+            </div>
+            <OperatorCode code={data.server_event_code} uuid={data.id} label="Server Event" />
+          </div>
+          <dl className="grid gap-3 text-sm">
+            <div>
+              <dt className="text-muted-foreground">Type</dt>
+              <dd>{data.event_type}</dd>
+            </div>
+            <div>
+              <dt className="text-muted-foreground">Occurred</dt>
+              <dd>{new Date(data.ts).toLocaleString()}</dd>
+            </div>
+          </dl>
+          {data.external_event_id && data.external_event_code && (
+            <section>
+              <h2 className="mb-2 text-sm font-semibold">External Event</h2>
+              <div className="space-y-1">
+                <OperatorCode
+                  code={data.external_event_code}
+                  uuid={data.external_event_id}
+                  label="Event"
+                />
+                <Link
+                  to={`/activity/events/${data.external_event_id}`}
+                  className="block w-fit rounded text-xs font-medium hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  Open External Event
+                </Link>
+              </div>
+            </section>
+          )}
+          <details className="rounded border border-border p-3">
+            <summary className="cursor-pointer text-sm font-medium">Raw evidence</summary>
+            <pre className="mt-3 max-w-full overflow-auto whitespace-pre-wrap break-words text-xs">
+              {JSON.stringify(data.payload, null, 2)}
+            </pre>
+          </details>
+        </div>
+      ) : null}
+    </aside>
+  );
+}
 
 export function EventsPage() {
+  const { serverEventId } = useParams<{ serverEventId?: string }>();
+  const navigate = useNavigate();
   const [paused, setPaused] = useState(false);
   const [filter, setFilter] = useState<EventFilter>('All');
   const [nowMs, setNowMs] = useState(() => Date.now());
   const { events, newSeqs, isLoading, error } = useEventTail(!paused);
+  const closeServerEvent = useCallback(() => navigate('/events'), [navigate]);
 
   // Tick relative ages once a second — a pure client tick, not a poll.
   useEffect(() => {
@@ -27,7 +109,8 @@ export function EventsPage() {
   const shown = events.filter((e) => matchesFilter(e.event_type, filter));
 
   return (
-    <div className="space-y-6">
+    <div className={cn('grid gap-5', serverEventId && 'md:grid-cols-[minmax(0,1fr)_26rem]')}>
+      <main className={cn('min-w-0 space-y-6', serverEventId && 'hidden md:block')}>
       <div>
         <h1 className="text-2xl font-semibold tracking-tight">Event log</h1>
         <p className="text-sm text-muted-foreground">
@@ -109,6 +192,10 @@ export function EventsPage() {
           </span>
         </div>
       </div>
+      </main>
+      {serverEventId && (
+        <ServerEventInspector serverEventId={serverEventId} onClose={closeServerEvent} />
+      )}
     </div>
   );
 }

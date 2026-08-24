@@ -2024,13 +2024,15 @@ struct TriggerResponse {
     signal_id: Uuid,
     scheduled_at: Option<chrono::DateTime<chrono::Utc>>,
     deduplicated: bool,
+    event_id: Option<Uuid>,
+    event_code: Option<String>,
 }
 
 /// `POST /api/workflows/{workflow_id}/trigger`. Forwards a one-shot trigger to
 /// the conductor over the command bus. `SignalSource::Manual` is stamped
 /// conductor-side (preserving today's HTTP behavior); the `Idempotency-Key`
 /// header rides on the proto request.
-#[utoipa::path(summary = "API operation", description = "Public HTTP operation.", post, path = "/api/workflows/{workflow_id}/trigger", responses((status = 202, body = TriggerResponse), (status = 400), (status = 404), (status = 408), (status = 409), (status = 500)))]
+#[utoipa::path(summary = "API operation", description = "Public HTTP operation.", post, path = "/api/workflows/{workflow_id}/trigger", responses((status = 200, body = TriggerResponse), (status = 400), (status = 404), (status = 409), (status = 413), (status = 500), (status = 502), (status = 503), (status = 504)))]
 async fn trigger_handler(
     Path(workflow_id): Path<String>,
     State(state): State<Arc<AppState>>,
@@ -2118,6 +2120,15 @@ fn render_trigger(
                     signal_id: Uuid::parse_str(&f.signal_id).unwrap_or_default(),
                     scheduled_at: req_scheduled_at,
                     deduplicated: false,
+                    event_id: f
+                        .event_id
+                        .as_deref()
+                        .and_then(|id| Uuid::parse_str(id).ok()),
+                    event_code: f
+                        .event_id
+                        .as_deref()
+                        .and_then(|id| Uuid::parse_str(id).ok())
+                        .map(|id| typed_code("EV", id)),
                 }),
             )
                 .into_response(),
@@ -2127,6 +2138,15 @@ fn render_trigger(
                     signal_id: Uuid::parse_str(&d.original_signal_id).unwrap_or_default(),
                     scheduled_at: req_scheduled_at,
                     deduplicated: true,
+                    event_id: d
+                        .event_id
+                        .as_deref()
+                        .and_then(|id| Uuid::parse_str(id).ok()),
+                    event_code: d
+                        .event_id
+                        .as_deref()
+                        .and_then(|id| Uuid::parse_str(id).ok())
+                        .map(|id| typed_code("EV", id)),
                 }),
             )
                 .into_response(),
@@ -2972,6 +2992,475 @@ fn render_cancel(resp: api::ApiCommandResponse) -> Response {
 
 /// Query parameters for the Event log poll: optional `after` (a `seq`
 /// cursor). Absent on first page load.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+enum ActivityTransport {
+    Http,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+enum ActivityEventState {
+    Received,
+    Translating,
+    Settled,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+enum ActivityEventResult {
+    Translated,
+    Unmatched,
+    PartiallyTranslated,
+    Rejected,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+enum ActivityRejectionReason {
+    WorkflowNotFound,
+    InputValidation,
+    CaptureExtraction,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+enum ActivityPayloadAvailability {
+    Available,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+enum ActivitySignalVariant {
+    Trigger,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+enum ActivitySignalSourceKind {
+    ExternalEvent,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+enum ActivitySignalState {
+    Minted,
+    Dispatching,
+    Settled,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+enum ActivitySignalResult {
+    Applied,
+    NoEffect,
+    PartiallyApplied,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+struct ActivityEventResponse {
+    event_id: Uuid,
+    event_code: String,
+    received_at: String,
+    transport: ActivityTransport,
+    workflow_id: Option<Uuid>,
+    trigger_name: Option<String>,
+    state: ActivityEventState,
+    result: Option<ActivityEventResult>,
+    rejection_reason: Option<ActivityRejectionReason>,
+    idempotency_key: Option<String>,
+    payload_availability: ActivityPayloadAvailability,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+struct ActivitySignalResponse {
+    signal_id: Uuid,
+    signal_code: String,
+    event_id: Option<Uuid>,
+    event_code: Option<String>,
+    minted_at: String,
+    variant: ActivitySignalVariant,
+    source_kind: ActivitySignalSourceKind,
+    state: ActivitySignalState,
+    result: Option<ActivitySignalResult>,
+    expected_effect_count: Option<i64>,
+    applied_effect_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+struct ActivitySignalRefResponse {
+    signal_id: Uuid,
+    signal_code: String,
+    state: ActivitySignalState,
+    result: Option<ActivitySignalResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+struct ActivityEffectResponse {
+    workflow_instance_id: Uuid,
+    workflow_instance_code: String,
+    workflow_id: Option<Uuid>,
+    server_event_id: Option<Uuid>,
+    server_event_code: Option<String>,
+    observed_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+struct ActivityEventDetailResponse {
+    event: ActivityEventResponse,
+    signals: Vec<ActivitySignalRefResponse>,
+    payload: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+struct ActivitySignalDetailResponse {
+    signal: ActivitySignalResponse,
+    effects: Vec<ActivityEffectResponse>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+struct ActivityEventsPageResponse {
+    items: Vec<ActivityEventResponse>,
+    matching_count: i64,
+    next_cursor: Option<String>,
+    history_started_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+struct ActivitySignalsPageResponse {
+    items: Vec<ActivitySignalResponse>,
+    matching_count: i64,
+    next_cursor: Option<String>,
+    history_started_at: String,
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+struct ActivityPageQuery {
+    cursor: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ActivityCursor {
+    high_water: i64,
+    before: i64,
+}
+
+const ACTIVITY_PAGE_SIZE: i64 = 200;
+
+fn decode_activity_cursor(cursor: Option<&str>) -> Result<(Option<i64>, Option<i64>), Response> {
+    let Some(cursor) = cursor else {
+        return Ok((None, None));
+    };
+    let bytes = hex::decode(cursor).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "invalid activity cursor"})),
+        )
+            .into_response()
+    })?;
+    let cursor: ActivityCursor = serde_json::from_slice(&bytes).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "invalid activity cursor"})),
+        )
+            .into_response()
+    })?;
+    if cursor.high_water < 1 || cursor.before < 1 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "invalid activity cursor"})),
+        )
+            .into_response());
+    }
+    Ok((Some(cursor.high_water), Some(cursor.before)))
+}
+
+fn encode_activity_cursor(
+    high_water: Option<i64>,
+    last_seq: Option<i64>,
+    has_more: bool,
+) -> Option<String> {
+    if !has_more {
+        return None;
+    }
+    let cursor = ActivityCursor {
+        high_water: high_water?,
+        before: last_seq?,
+    };
+    serde_json::to_vec(&cursor).ok().map(hex::encode)
+}
+
+fn activity_event_response(
+    row: &tickr_migrations::activity_repository::ActivityEventRecord,
+) -> Option<ActivityEventResponse> {
+    Some(ActivityEventResponse {
+        event_id: row.event_id,
+        event_code: typed_code("EV", row.event_id),
+        received_at: row.received_at.to_rfc3339(),
+        transport: match row.transport.as_str() {
+            "Http" => ActivityTransport::Http,
+            _ => return None,
+        },
+        workflow_id: row.workflow_id,
+        trigger_name: row.trigger_name.clone(),
+        state: match row.state.as_str() {
+            "Received" => ActivityEventState::Received,
+            "Translating" => ActivityEventState::Translating,
+            "Settled" => ActivityEventState::Settled,
+            _ => return None,
+        },
+        result: match row.result.as_deref() {
+            None => None,
+            Some("Translated") => Some(ActivityEventResult::Translated),
+            Some("Unmatched") => Some(ActivityEventResult::Unmatched),
+            Some("PartiallyTranslated") => Some(ActivityEventResult::PartiallyTranslated),
+            Some("Rejected") => Some(ActivityEventResult::Rejected),
+            Some(_) => return None,
+        },
+        rejection_reason: match row.rejection_reason.as_deref() {
+            None => None,
+            Some("WorkflowNotFound") => Some(ActivityRejectionReason::WorkflowNotFound),
+            Some("InputValidation") => Some(ActivityRejectionReason::InputValidation),
+            Some("CaptureExtraction") => Some(ActivityRejectionReason::CaptureExtraction),
+            Some(_) => return None,
+        },
+        idempotency_key: row.idempotency_key.clone(),
+        payload_availability: match row.payload_availability.as_str() {
+            "Available" => ActivityPayloadAvailability::Available,
+            "Unavailable" => ActivityPayloadAvailability::Unavailable,
+            _ => return None,
+        },
+    })
+}
+
+fn activity_signal_response(
+    row: &tickr_migrations::activity_repository::ActivitySignalRecord,
+) -> Option<ActivitySignalResponse> {
+    Some(ActivitySignalResponse {
+        signal_id: row.signal_id,
+        signal_code: typed_code("SG", row.signal_id),
+        event_id: row.event_id,
+        event_code: row.event_id.map(|id| typed_code("EV", id)),
+        minted_at: row.minted_at.to_rfc3339(),
+        variant: match row.variant.as_str() {
+            "Trigger" => ActivitySignalVariant::Trigger,
+            _ => return None,
+        },
+        source_kind: match row.source_kind.as_str() {
+            "ExternalEvent" => ActivitySignalSourceKind::ExternalEvent,
+            _ => return None,
+        },
+        state: match row.state.as_str() {
+            "Minted" => ActivitySignalState::Minted,
+            "Dispatching" => ActivitySignalState::Dispatching,
+            "Settled" => ActivitySignalState::Settled,
+            _ => return None,
+        },
+        result: match row.result.as_deref() {
+            None => None,
+            Some("Applied") => Some(ActivitySignalResult::Applied),
+            Some("NoEffect") => Some(ActivitySignalResult::NoEffect),
+            Some("PartiallyApplied") => Some(ActivitySignalResult::PartiallyApplied),
+            Some("Failed") => Some(ActivitySignalResult::Failed),
+            Some(_) => return None,
+        },
+        expected_effect_count: row.expected_effect_count,
+        applied_effect_count: row.applied_effect_count,
+    })
+}
+
+fn activity_projection_error() -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({"error": "activity history unavailable"})),
+    )
+        .into_response()
+}
+
+#[utoipa::path(summary = "List Activity Events", description = "Public HTTP operation.", get, path = "/api/activity/events", params(ActivityPageQuery), responses((status = 200, body = ActivityEventsPageResponse), (status = 400), (status = 500)))]
+async fn list_activity_events_handler(
+    Query(query): Query<ActivityPageQuery>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    let (high_water, before) = match decode_activity_cursor(query.cursor.as_deref()) {
+        Ok(cursor) => cursor,
+        Err(response) => return response,
+    };
+    match state
+        .repositories
+        .activity_events_page(high_water, before, ACTIVITY_PAGE_SIZE + 1)
+        .await
+    {
+        Ok(mut page) => {
+            let has_more = page.items.len() > ACTIVITY_PAGE_SIZE as usize;
+            page.items.truncate(ACTIVITY_PAGE_SIZE as usize);
+            let last_seq = page.items.last().map(|row| row.seq);
+            let Some(items) = page
+                .items
+                .iter()
+                .map(activity_event_response)
+                .collect::<Option<Vec<_>>>()
+            else {
+                return activity_projection_error();
+            };
+            Json(ActivityEventsPageResponse {
+                items,
+                matching_count: page.matching_count,
+                next_cursor: encode_activity_cursor(page.high_water, last_seq, has_more),
+                history_started_at: page.history_started_at.to_rfc3339(),
+            })
+            .into_response()
+        }
+        Err(error) => {
+            eprintln!("list_activity_events_handler: {error}");
+            activity_projection_error()
+        }
+    }
+}
+
+#[utoipa::path(summary = "Get Activity Event", description = "Public HTTP operation.", get, path = "/api/activity/events/{event_id}", responses((status = 200, body = ActivityEventDetailResponse), (status = 400), (status = 404), (status = 500)))]
+async fn get_activity_event_handler(
+    Path(event_id): Path<String>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    let event_id = match Uuid::parse_str(&event_id) {
+        Ok(id) => id,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "invalid activity event id"})),
+            )
+                .into_response()
+        }
+    };
+    let event = match state.repositories.activity_event(event_id).await {
+        Ok(Some(event)) => event,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(error) => {
+            eprintln!("get_activity_event_handler: {error}");
+            return activity_projection_error();
+        }
+    };
+    let signals = match state
+        .repositories
+        .activity_signals_for_event(event_id)
+        .await
+    {
+        Ok(signals) => signals,
+        Err(error) => {
+            eprintln!("get_activity_event_handler: {error}");
+            return activity_projection_error();
+        }
+    };
+    let Some(event) = activity_event_response(&event) else {
+        return activity_projection_error();
+    };
+    let Some(signals) = signals
+        .iter()
+        .map(|row| {
+            activity_signal_response(row).map(|signal| ActivitySignalRefResponse {
+                signal_id: signal.signal_id,
+                signal_code: signal.signal_code,
+                state: signal.state,
+                result: signal.result,
+            })
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return activity_projection_error();
+    };
+    Json(ActivityEventDetailResponse {
+        event,
+        signals,
+        payload: None,
+    })
+    .into_response()
+}
+
+#[utoipa::path(summary = "List Activity Signals", description = "Public HTTP operation.", get, path = "/api/activity/signals", params(ActivityPageQuery), responses((status = 200, body = ActivitySignalsPageResponse), (status = 400), (status = 500)))]
+async fn list_activity_signals_handler(
+    Query(query): Query<ActivityPageQuery>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    let (high_water, before) = match decode_activity_cursor(query.cursor.as_deref()) {
+        Ok(cursor) => cursor,
+        Err(response) => return response,
+    };
+    match state
+        .repositories
+        .activity_signals_page(high_water, before, ACTIVITY_PAGE_SIZE + 1)
+        .await
+    {
+        Ok(mut page) => {
+            let has_more = page.items.len() > ACTIVITY_PAGE_SIZE as usize;
+            page.items.truncate(ACTIVITY_PAGE_SIZE as usize);
+            let last_seq = page.items.last().map(|row| row.seq);
+            let Some(items) = page
+                .items
+                .iter()
+                .map(activity_signal_response)
+                .collect::<Option<Vec<_>>>()
+            else {
+                return activity_projection_error();
+            };
+            Json(ActivitySignalsPageResponse {
+                items,
+                matching_count: page.matching_count,
+                next_cursor: encode_activity_cursor(page.high_water, last_seq, has_more),
+                history_started_at: page.history_started_at.to_rfc3339(),
+            })
+            .into_response()
+        }
+        Err(error) => {
+            eprintln!("list_activity_signals_handler: {error}");
+            activity_projection_error()
+        }
+    }
+}
+
+#[utoipa::path(summary = "Get Activity Signal", description = "Public HTTP operation.", get, path = "/api/activity/signals/{signal_id}", responses((status = 200, body = ActivitySignalDetailResponse), (status = 400), (status = 404), (status = 500)))]
+async fn get_activity_signal_handler(
+    Path(signal_id): Path<String>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    let signal_id = match Uuid::parse_str(&signal_id) {
+        Ok(id) => id,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "invalid activity signal id"})),
+            )
+                .into_response()
+        }
+    };
+    let signal = match state.repositories.activity_signal(signal_id).await {
+        Ok(Some(signal)) => signal,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(error) => {
+            eprintln!("get_activity_signal_handler: {error}");
+            return activity_projection_error();
+        }
+    };
+    let effects = match state.repositories.activity_effects(signal_id).await {
+        Ok(effects) => effects,
+        Err(error) => {
+            eprintln!("get_activity_signal_handler: {error}");
+            return activity_projection_error();
+        }
+    };
+    let Some(signal) = activity_signal_response(&signal) else {
+        return activity_projection_error();
+    };
+    Json(ActivitySignalDetailResponse {
+        signal,
+        effects: effects
+            .into_iter()
+            .map(|effect| ActivityEffectResponse {
+                workflow_instance_id: effect.workflow_instance_id,
+                workflow_instance_code: typed_code("WI", effect.workflow_instance_id),
+                workflow_id: effect.workflow_id,
+                server_event_id: effect.server_event_id,
+                server_event_code: effect.server_event_id.map(|id| typed_code("SE", id)),
+                observed_at: effect.observed_at.to_rfc3339(),
+            })
+            .collect(),
+    })
+    .into_response()
+}
+
 #[derive(Debug, Deserialize, ToSchema, IntoParams)]
 struct EventsQuery {
     after: Option<i64>,
@@ -3001,7 +3490,11 @@ async fn list_events_handler(
         )
         .await
     {
-        Ok(rows) => (StatusCode::OK, Json(project_event_rows(rows))).into_response(),
+        Ok(rows) => (
+            StatusCode::OK,
+            Json(project_event_rows_with_activity(rows, &state.repositories).await),
+        )
+            .into_response(),
         Err(e) => {
             eprintln!("list_events_handler: projection read failed: {e}");
             (
@@ -3026,8 +3519,70 @@ fn project_event_rows(
             ts: r.ts.to_rfc3339(),
             event_type: r.event_type,
             payload: r.payload,
+            external_event_id: None,
+            external_event_code: None,
         })
         .collect()
+}
+
+async fn project_event_rows_with_activity(
+    rows: Vec<tickr_migrations::event_repository::EventProjectionRow>,
+    repositories: &tickr_migrations::backend::ReadOnlyRepositoryBundle,
+) -> Vec<super::dto::EventResponse> {
+    let mut projected = project_event_rows(rows);
+    let ids = projected
+        .iter()
+        .filter_map(|row| Uuid::parse_str(&row.id).ok())
+        .collect::<Vec<_>>();
+    let Ok(relations) = repositories
+        .activity_external_events_for_server_events(&ids)
+        .await
+    else {
+        return projected;
+    };
+    let relations = relations.into_iter().collect::<HashMap<_, _>>();
+    for row in &mut projected {
+        let Ok(server_event_id) = Uuid::parse_str(&row.id) else {
+            continue;
+        };
+        if let Some(event_id) = relations.get(&server_event_id) {
+            row.external_event_id = Some(event_id.to_string());
+            row.external_event_code = Some(typed_code("EV", *event_id));
+        }
+    }
+    projected
+}
+
+#[utoipa::path(summary = "Get Server Event", description = "Public HTTP operation.", get, path = "/api/events/{server_event_id}", responses((status = 200, body = super::dto::EventResponse), (status = 400), (status = 404), (status = 500)))]
+async fn get_event_handler(
+    Path(server_event_id): Path<String>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    let server_event_id = match Uuid::parse_str(&server_event_id) {
+        Ok(id) => id,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "invalid server event id"})),
+            )
+                .into_response()
+        }
+    };
+    match state.repositories.event(server_event_id).await {
+        Ok(Some(row)) => {
+            let mut rows = project_event_rows_with_activity(vec![row], &state.repositories).await;
+            Json(rows.remove(0)).into_response()
+        }
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(error) => {
+            eprintln!("get_event_handler: projection read failed: {error}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "events projection unavailable"})),
+            )
+                .into_response()
+        }
+    }
 }
 
 /// Handler for `GET /api/workflows/instances/{id}/events?after=<seq>`. The
@@ -3065,7 +3620,11 @@ async fn list_workflow_instance_events_handler(
         )
         .await
     {
-        Ok(rows) => (StatusCode::OK, Json(project_event_rows(rows))).into_response(),
+        Ok(rows) => (
+            StatusCode::OK,
+            Json(project_event_rows_with_activity(rows, &state.repositories).await),
+        )
+            .into_response(),
         Err(e) => {
             eprintln!("list_workflow_instance_events_handler: projection read failed: {e}");
             (
@@ -3107,7 +3666,11 @@ async fn list_task_instance_events_handler(
         )
         .await
     {
-        Ok(rows) => (StatusCode::OK, Json(project_event_rows(rows))).into_response(),
+        Ok(rows) => (
+            StatusCode::OK,
+            Json(project_event_rows_with_activity(rows, &state.repositories).await),
+        )
+            .into_response(),
         Err(e) => {
             eprintln!("list_task_instance_events_handler: projection read failed: {e}");
             (
@@ -3505,6 +4068,11 @@ fn documented_router() -> OpenApiRouter<Arc<AppState>> {
         .routes(routes!(dashboard_clock_handler))
         .routes(routes!(dashboard_upcoming_handler))
         .routes(routes!(list_events_handler))
+        .routes(routes!(get_event_handler))
+        .routes(routes!(list_activity_events_handler))
+        .routes(routes!(get_activity_event_handler))
+        .routes(routes!(list_activity_signals_handler))
+        .routes(routes!(get_activity_signal_handler))
         .routes(routes!(get_task_logs_handler))
         .routes(routes!(list_terminal_runs_handler))
 }

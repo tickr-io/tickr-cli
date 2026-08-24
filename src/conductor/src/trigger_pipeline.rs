@@ -52,6 +52,12 @@ const DEFAULT_CTX_NAMESPACE: &str = "default";
 ///   in-band, so two envelopes with the same idempotency key but different
 ///   workflows are different logical requests and must surface as a
 ///   Collision rather than a Dedup).
+#[derive(Debug, Clone)]
+pub struct HttpTriggerActivity {
+    pub event_id: Uuid,
+    pub received_at: DateTime<Utc>,
+}
+
 pub struct TriggerRequest {
     pub workflow_id: Uuid,
     pub scheduled_at: Option<DateTime<Utc>>,
@@ -70,6 +76,9 @@ pub struct TriggerRequest {
     /// `Signal::Trigger` only; deliberately NOT folded into `hash_payload`, so
     /// a retry that differs only in name still dedups to the first instance.
     pub name: Option<String>,
+    /// Present only for the admitted HTTP command path. Other ingress
+    /// transports keep their existing persistence contract.
+    pub activity: Option<HttpTriggerActivity>,
 }
 
 /// Outcome of `process_trigger`. The pipeline applies all side effects
@@ -84,13 +93,17 @@ pub enum TriggerOutcome {
         signal_id: Uuid,
         signal: sp::Signal,
         event_results: Vec<u8>,
+        event_id: Option<Uuid>,
     },
     /// Same idempotency key, byte-identical canonical-JSON payload — an
     /// idempotent retry. No work happened; the cached `signal_id` is what
     /// the original arrival produced. Caller surfaces this to its
     /// transport (HTTP returns 200 + `deduplicated: true`; NATS acks the
     /// inbound message and increments the dedup counter).
-    Deduplicated { original_signal_id: Uuid },
+    Deduplicated {
+        original_signal_id: Uuid,
+        event_id: Option<Uuid>,
+    },
     /// Same idempotency key, different canonical-JSON payload — a
     /// publisher bug. No work happened; the cached entry stays. Caller
     /// surfaces this to its transport (HTTP returns 409; NATS acks and
@@ -155,6 +168,18 @@ pub async fn process_trigger(
     req: TriggerRequest,
 ) -> Result<TriggerOutcome, TriggerError> {
     process_trigger_with_working_set(repositories, Some(nats), None, req, None).await
+}
+/// Run an ordinary HTTP Trigger through the formation-selected ScopeStore.
+///
+/// Unlike all-NATS, the all-Redis formation has no producer idempotency cache
+/// on this path; SQL remains authoritative and Scope persistence follows the
+/// atomic Activity/capture commit.
+pub async fn process_trigger_with_scope_store(
+    repositories: &WriterRepositoryBundle,
+    scope_store: &dyn ScopeStore,
+    req: TriggerRequest,
+) -> Result<TriggerOutcome, TriggerError> {
+    process_trigger_with_working_set(repositories, None, Some(scope_store), req, None).await
 }
 
 /// Tickr Lite Trigger ingress keeps the SQL capture archive and published
@@ -238,8 +263,12 @@ async fn process_trigger_with_working_set(
     req: TriggerRequest,
     reserved_signal_id: Option<Uuid>,
 ) -> Result<TriggerOutcome, TriggerError> {
+    let activity = req.activity.clone();
     let inputs_provided = req.inputs.is_some();
-    let payload = req.inputs.unwrap_or(Value::Object(Default::default()));
+    let payload = req
+        .inputs
+        .clone()
+        .unwrap_or(Value::Object(Default::default()));
     let input_hash = canonical_json::hash(Some(&req.hash_payload));
 
     // 1. Workflow definition lookup, resolved to the live version — the
@@ -247,12 +276,17 @@ async fn process_trigger_with_working_set(
     //    re-registered with changed capture declarations extracts under the
     //    new declarations on the very next trigger. A missing row is a 404 /
     //    structured error; an I/O failure is a 5xx.
-    let workflow = load_live_workflow_definition(repositories, req.workflow_id)
-        .await
-        .map_err(TriggerError::WorkflowLookup)?
-        .ok_or(TriggerError::WorkflowNotFound {
-            workflow_id: req.workflow_id,
-        })?;
+    let workflow = match load_live_workflow_definition(repositories, req.workflow_id).await {
+        Ok(Some(workflow)) => workflow,
+        Ok(None) => {
+            record_http_rejection(repositories, activity.as_ref(), &req, "WorkflowNotFound")
+                .await?;
+            return Err(TriggerError::WorkflowNotFound {
+                workflow_id: req.workflow_id,
+            });
+        }
+        Err(error) => return Err(TriggerError::WorkflowLookup(error)),
+    };
 
     // Capture the live version the resolver landed on so the persisted capture
     // row can stamp it — a future version/Event-variable mismatch then shows up
@@ -263,6 +297,7 @@ async fn process_trigger_with_working_set(
     // 2. Inputs vs declared captures. Silently dropping inputs is the
     //    worst failure mode for retried producers; refuse loudly.
     if inputs_provided && declared_captures.is_empty() {
+        record_http_rejection(repositories, activity.as_ref(), &req, "InputValidation").await?;
         return Err(TriggerError::InputsProvidedButNoCaptures);
     }
 
@@ -284,7 +319,19 @@ async fn process_trigger_with_working_set(
             match outcome {
                 idempotency::CacheOutcome::Fresh => {}
                 idempotency::CacheOutcome::DeduplicatedSameHash { original_signal_id } => {
-                    return Ok(TriggerOutcome::Deduplicated { original_signal_id });
+                    let event_id = if activity.is_some() {
+                        repositories
+                            .activity_event_for_signal(original_signal_id)
+                            .await
+                            .ok()
+                            .flatten()
+                    } else {
+                        None
+                    };
+                    return Ok(TriggerOutcome::Deduplicated {
+                        original_signal_id,
+                        event_id,
+                    });
                 }
                 idempotency::CacheOutcome::ConflictDifferentHash {
                     original_signal_id,
@@ -300,23 +347,26 @@ async fn process_trigger_with_working_set(
         }
     }
 
-    // 5. JSONPath captures extraction. Registration-time validation
-    //    rejected malformed paths; an error here is reachable only via a
-    //    corrupted persisted workflow definition.
-    let extracted = extract_captures(&payload, declared_captures, signal_id, req.source.clone())
-        .map_err(
-            |ExtractionError::JsonPathParseError {
-                 name,
-                 jsonpath,
-                 message,
-             }| {
-                TriggerError::CapturesExtractionFailed {
+    // 5. JSONPath captures extraction. Registration-time validation rejected
+    // malformed paths; a corrupt stored declaration is a typed rejection for
+    // an otherwise admitted HTTP occurrence.
+    let extracted =
+        match extract_captures(&payload, declared_captures, signal_id, req.source.clone()) {
+            Ok(extracted) => extracted,
+            Err(ExtractionError::JsonPathParseError {
+                name,
+                jsonpath,
+                message,
+            }) => {
+                record_http_rejection(repositories, activity.as_ref(), &req, "CaptureExtraction")
+                    .await?;
+                return Err(TriggerError::CapturesExtractionFailed {
                     name,
                     jsonpath,
                     message,
-                }
-            },
-        )?;
+                });
+            }
+        };
 
     // 6. Repository write first — durable source of truth. NATS comes after
     //    so a later read-side miss can rehydrate from the SQL archive.
@@ -327,15 +377,35 @@ async fn process_trigger_with_working_set(
             envelope: e.envelope.clone(),
         })
         .collect();
-    signal_captures::insert(
-        repositories,
-        signal_id,
-        req.workflow_id,
-        Some(workflow_version),
-        &row_envelopes,
-    )
-    .await
-    .map_err(TriggerError::RepositoryWrite)?;
+    if let Some(activity) = activity.as_ref() {
+        let captures =
+            serde_json::to_value(&row_envelopes).map_err(TriggerError::EffectsEncoding)?;
+        repositories
+            .record_http_activity_accepted(
+                &tickr_migrations::activity_repository::HttpActivityAcceptedInput {
+                    event_id: activity.event_id,
+                    signal_id,
+                    received_at: activity.received_at,
+                    workflow_id: req.workflow_id,
+                    workflow_version: Some(workflow_version),
+                    trigger_name: req.name.clone(),
+                    idempotency_key: req.idempotency_key.clone(),
+                    captures,
+                },
+            )
+            .await
+            .map_err(|error| TriggerError::RepositoryWrite(error.into()))?;
+    } else {
+        signal_captures::insert(
+            repositories,
+            signal_id,
+            req.workflow_id,
+            Some(workflow_version),
+            &row_envelopes,
+        )
+        .await
+        .map_err(TriggerError::RepositoryWrite)?;
+    }
     let event_results = if reserved {
         serde_json::to_vec(&row_envelopes).map_err(TriggerError::EffectsEncoding)?
     } else {
@@ -426,7 +496,32 @@ async fn process_trigger_with_working_set(
         signal_id,
         signal,
         event_results,
+        event_id: activity.map(|activity| activity.event_id),
     })
+}
+
+async fn record_http_rejection(
+    repositories: &WriterRepositoryBundle,
+    activity: Option<&HttpTriggerActivity>,
+    req: &TriggerRequest,
+    reason: &'static str,
+) -> Result<(), TriggerError> {
+    let Some(activity) = activity else {
+        return Ok(());
+    };
+    repositories
+        .record_http_activity_rejected(
+            &tickr_migrations::activity_repository::HttpActivityRejectedInput {
+                event_id: activity.event_id,
+                received_at: activity.received_at,
+                workflow_id: req.workflow_id,
+                trigger_name: req.name.clone(),
+                idempotency_key: req.idempotency_key.clone(),
+                reason,
+            },
+        )
+        .await
+        .map_err(|error| TriggerError::RepositoryWrite(error.into()))
 }
 
 /// Load the **live** workflow definition — the one canonical "the version we

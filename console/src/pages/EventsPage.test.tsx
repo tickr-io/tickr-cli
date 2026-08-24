@@ -1,15 +1,18 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, within } from '@testing-library/react';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import type { Event } from '@/api/client';
+import type { UseQueryResult } from '@tanstack/react-query';
 import { EventsPage } from './EventsPage';
 
 vi.mock('@/api/hooks', async () => {
   const actual = await vi.importActual<typeof import('@/api/hooks')>('@/api/hooks');
-  return { ...actual, useEventTail: vi.fn() };
+  return { ...actual, useEventTail: vi.fn(), useServerEvent: vi.fn() };
 });
-import { useEventTail } from '@/api/hooks';
+import { useEventTail, useServerEvent, type EventTail } from '@/api/hooks';
 
 const mockTail = vi.mocked(useEventTail);
+const mockServerEvent = vi.mocked(useServerEvent);
 
 let seqCounter = 0;
 function ev(event_type: string, over: Partial<Event> = {}): Event {
@@ -25,7 +28,7 @@ function ev(event_type: string, over: Partial<Event> = {}): Event {
   };
 }
 
-function setTail(events: Event[], over: Partial<ReturnType<typeof useEventTail>> = {}) {
+function setTail(events: Event[], over: Partial<EventTail> = {}) {
   mockTail.mockReturnValue({
     events,
     newSeqs: new Set<number>(),
@@ -35,15 +38,28 @@ function setTail(events: Event[], over: Partial<ReturnType<typeof useEventTail>>
   });
 }
 
+function renderPage() {
+  return render(
+    <MemoryRouter>
+      <EventsPage />
+    </MemoryRouter>,
+  );
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   seqCounter = 0;
+  mockServerEvent.mockReturnValue({
+    data: undefined,
+    isLoading: false,
+    error: null,
+  } as UseQueryResult<Event, Error>);
 });
 
 describe('EventsPage', () => {
   it('renders real event rows newest-first with vocabulary intact', () => {
     setTail([ev('WorkflowCompleted'), ev('TaskQueued'), ev('GateDispatched')]);
-    render(<EventsPage />);
+    renderPage();
     const rows = screen.getAllByTestId('event-row');
     expect(rows).toHaveLength(3);
     expect(within(rows[0]).getByText('WorkflowCompleted')).toBeInTheDocument();
@@ -52,7 +68,7 @@ describe('EventsPage', () => {
 
   it('category filters isolate the matching slice; Cluster filter does not exist', () => {
     setTail([ev('WorkflowTriggered'), ev('TaskQueued'), ev('GateOutcome')]);
-    render(<EventsPage />);
+    renderPage();
     expect(screen.queryByRole('button', { name: 'Cluster' })).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: 'Task' }));
@@ -66,7 +82,7 @@ describe('EventsPage', () => {
 
   it('pause flips the tail inactive and resume re-activates it', () => {
     setTail([ev('TaskStarted')]);
-    render(<EventsPage />);
+    renderPage();
     expect(mockTail).toHaveBeenLastCalledWith(true);
     expect(screen.getByText(/Live · polling/)).toBeInTheDocument();
 
@@ -80,7 +96,7 @@ describe('EventsPage', () => {
 
   it('states the liveness story in the footer', () => {
     setTail([ev('TaskStarted')]);
-    render(<EventsPage />);
+    renderPage();
     expect(screen.getByText(/~10–17s of occurring/)).toBeInTheDocument();
     expect(screen.getByText(/history is durable/)).toBeInTheDocument();
     expect(screen.getByText(/Showing 1 of 1 buffered/)).toBeInTheDocument();
@@ -88,19 +104,50 @@ describe('EventsPage', () => {
 
   it('shows the error state only when there is nothing buffered to show', () => {
     setTail([], { error: new Error('events projection unavailable') });
-    render(<EventsPage />);
+    renderPage();
     expect(screen.getByText(/events projection unavailable/)).toBeInTheDocument();
 
     // With a buffer, a transient poll failure degrades silently (stale tail
     // beats an error wall).
     setTail([ev('TaskStarted')], { error: new Error('boom') });
-    render(<EventsPage />);
+    renderPage();
     expect(screen.getAllByTestId('event-row').length).toBeGreaterThan(0);
   });
 
   it('renders the empty state before any events exist', () => {
     setTail([]);
-    render(<EventsPage />);
+    renderPage();
     expect(screen.getByText('No events yet')).toBeInTheDocument();
+  });
+
+  it('makes routed Server Event evidence focusable and Escape-closeable', () => {
+    const serverEvent = ev('WorkflowInstanceCreated', {
+      external_event_id: '123e4567-e89b-12d3-a456-426614174000',
+      external_event_code: 'EV-41JVPA',
+    });
+    setTail([serverEvent]);
+    mockServerEvent.mockReturnValue({
+      data: serverEvent,
+      isLoading: false,
+      error: null,
+    } as UseQueryResult<Event, Error>);
+    render(
+      <MemoryRouter initialEntries={[`/events/${serverEvent.id}`]}>
+        <Routes>
+          <Route path="/events" element={<EventsPage />} />
+          <Route path="/events/:serverEventId" element={<EventsPage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByRole('dialog', { name: 'Server Event detail' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Close detail' })).toHaveFocus();
+    expect(screen.getByRole('button', { name: 'Reveal full Event UUID' }).closest('a')).toBeNull();
+    expect(screen.getByRole('link', { name: 'Open External Event' })).toHaveAttribute(
+      'href',
+      `/activity/events/${serverEvent.external_event_id}`,
+    );
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByRole('dialog', { name: 'Server Event detail' })).not.toBeInTheDocument();
   });
 });

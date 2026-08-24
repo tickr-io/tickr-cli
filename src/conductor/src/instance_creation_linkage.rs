@@ -48,6 +48,15 @@ pub async fn link_and_rehydrate(
     signal_captures::mark_materialized(repositories, signal_id, workflow_instance_id)
         .await
         .context("mark signal_captures materialized")?;
+    if let Err(error) = repositories
+        .record_activity_workflow_effect(signal_id, workflow_instance_id, None)
+        .await
+    {
+        eprintln!(
+            "Activity effect linkage failed for signal {} and workflow instance {}: {}",
+            signal_id, workflow_instance_id, error
+        );
+    }
 
     // 2. Read the archived captures so we know which keys must exist in NATS.
     let row = match signal_captures::read(repositories, signal_id)
@@ -137,6 +146,15 @@ pub async fn backfill_pending_schedule_linkage(
     signal_captures::mark_materialized(repositories, signal_id, run_id)
         .await
         .context("back-fill pending-schedule linkage")?;
+    if let Err(error) = repositories
+        .record_activity_workflow_effect(signal_id, run_id, None)
+        .await
+    {
+        eprintln!(
+            "Activity pending effect linkage failed for signal {} and workflow instance {}: {}",
+            signal_id, run_id, error
+        );
+    }
     Ok(run_id)
 }
 
