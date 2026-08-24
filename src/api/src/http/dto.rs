@@ -178,6 +178,8 @@ pub struct WorkflowDetailResponse {
 #[schema(as = WorkflowInstance)]
 pub struct WorkflowInstanceResponse {
     pub id: String,
+    #[serde(default)]
+    #[schema(required = true)]
     pub workflow_instance_code: String,
     pub workflow_id: String,
     /// The workflow definition version this run materialized under (the
@@ -207,6 +209,8 @@ pub struct WorkflowInstanceResponse {
 #[schema(as = UpcomingInstance)]
 pub struct UpcomingInstanceResponse {
     pub workflow_instance_id: String,
+    #[serde(default)]
+    #[schema(required = true)]
     pub workflow_instance_code: String,
     pub workflow_id: String,
     pub workflow_name: String,
@@ -294,9 +298,13 @@ pub struct TaskLogBatchResponse {
 #[schema(as = TaskInstance)]
 pub struct TaskInstanceResponse {
     pub id: String,
+    #[serde(default)]
+    #[schema(required = true)]
     pub task_instance_code: String,
     pub task_id: String,
     pub workflow_instance_id: String,
+    #[serde(default)]
+    #[schema(required = true)]
     pub workflow_instance_code: String,
     pub workflow_id: String,
     pub name: String,
@@ -320,6 +328,8 @@ pub struct TaskInstanceResponse {
 #[derive(Serialize, Deserialize, ToSchema, Debug, Clone, PartialEq, Eq)]
 pub struct ClockInstance {
     pub id: String,
+    #[serde(default)]
+    #[schema(required = true)]
     pub workflow_instance_code: String,
     pub workflow_id: String,
     /// Run name — the Workflow instance's human-readable primary identity.
@@ -544,5 +554,57 @@ mod tests {
             serde_json::to_value(response).unwrap()["task_type"],
             json!("SensorTask")
         );
+    }
+
+    #[test]
+    fn control_plane_rows_decode_without_operator_codes() {
+        let workflow: WorkflowInstanceResponse = serde_json::from_value(json!({
+            "id": "instance",
+            "workflow_id": "workflow",
+            "workflow_version": 1,
+            "name": "run",
+            "state": "InProgress",
+            "scheduled_at": null,
+            "task_count": 2,
+            "completed_tasks": 1
+        }))
+        .unwrap();
+        assert!(workflow.workflow_instance_code.is_empty());
+
+        let task: TaskInstanceResponse = serde_json::from_value(json!({
+            "id": "task-instance",
+            "task_id": "task",
+            "workflow_instance_id": "instance",
+            "workflow_id": "workflow",
+            "name": "run",
+            "task_type": "RegularTask",
+            "state": "Running",
+            "executor_id": null,
+            "attempt": 0
+        }))
+        .unwrap();
+        assert!(task.task_instance_code.is_empty());
+        assert!(task.workflow_instance_code.is_empty());
+
+        let clock: ClockInstance = serde_json::from_value(json!({
+            "id": "instance",
+            "workflow_id": "workflow",
+            "name": "run",
+            "workflow_name": "workflow",
+            "scheduled_at": null,
+            "state": "InProgress"
+        }))
+        .unwrap();
+        assert!(clock.workflow_instance_code.is_empty());
+
+        let upcoming: UpcomingInstanceResponse = serde_json::from_value(json!({
+            "workflow_instance_id": "instance",
+            "workflow_id": "workflow",
+            "workflow_name": "workflow",
+            "name": "run",
+            "next_run_at": null
+        }))
+        .unwrap();
+        assert!(upcoming.workflow_instance_code.is_empty());
     }
 }
