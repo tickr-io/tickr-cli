@@ -79,4 +79,26 @@ describe('Clock — DC-0002 fidelity', () => {
     );
     expect(strokeWidths).toContain('3.25');
   });
+
+  it('uses a shared logarithmic depth scale across AM and PM', () => {
+    const svg = renderClock({
+      am: ringWith(0, 'completed', 1),
+      pm: ringWith(4, 'failed', 32),
+      viewMode: 'past',
+    });
+    const line = svg.querySelector(
+      'g[aria-label="completed hour 0"] path[fill="none"]',
+    );
+    expect(line).not.toBeNull();
+
+    const coordinates = (line?.getAttribute('d')?.match(/-?\d+(?:\.\d+)?/g) ?? []).map(Number);
+    const radii = [];
+    for (let i = 0; i < coordinates.length; i += 2) {
+      radii.push(Math.hypot(coordinates[i] - 100, coordinates[i + 1] - 100));
+    }
+
+    const logarithmicDepth = Math.log1p(1) / Math.log1p(32);
+    const expectedRadius = 57.1 - (57.1 - 45) * logarithmicDepth;
+    expect(Math.min(...radii)).toBeCloseTo(expectedRadius, 5);
+  });
 });

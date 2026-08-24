@@ -105,7 +105,7 @@ interface HourBand<K> {
   t: number;
 }
 
-/** Collapse a 144-slot ring into per-hour, per-status bands (count > 0 only). */
+/** Collapse a 144-slot ring into per-hour, per-status bands on a shared log scale. */
 function hourBands<K extends SeriesKey>(
   data: ReadonlyArray<RadialBucket<K>>,
   series: ReadonlyArray<SeriesDescriptor<K>>,
@@ -119,7 +119,12 @@ function hourBands<K extends SeriesKey>(
       let count = 0;
       for (let i = start; i <= end; i++) count += data[i]?.counts[s.key] ?? 0;
       if (count > 0) {
-        bands.push({ status: s.key, start, end, t: count / maxValue });
+        bands.push({
+          status: s.key,
+          start,
+          end,
+          t: Math.log1p(count) / Math.log1p(maxValue),
+        });
       }
     }
   }
@@ -222,7 +227,8 @@ export function Clock<K extends SeriesKey>({
   const cx = R;
   const cy = R;
 
-  // Shared scale across both rings so AM and PM hump heights are comparable.
+  // Shared logarithmic scale across both rings: sparse hours stay legible while
+  // AM and PM remain comparable against the same day-wide maximum.
   const maxValue = useMemo(
     () => Math.max(ringMax(am, series), ringMax(pm, series)),
     [am, pm, series],
