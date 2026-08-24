@@ -62,7 +62,7 @@ migrate:
 
 # Start PostgreSQL, NATS/JetStream, MinIO, and the idempotent bucket provisioner.
 infra-up:
-    mkdir -p infra logs
+    mkdir -p logs
     bash -c 'source .envrc; exec docker compose --project-name tickr-cli-dev --file docker-compose-infra.yml up -d'
 
 infra-down:
@@ -88,9 +88,9 @@ down:
 # Destructive greenfield reset of this repository's development state.
 fresh:
     -overmind quit
-    bash -c 'source .envrc; exec docker compose --project-name tickr-cli-dev --file docker-compose-infra.yml down'
+    bash -c 'source .envrc; exec docker compose --project-name tickr-cli-dev --file docker-compose-infra.yml down --volumes'
     rm -rf infra logs
-    mkdir -p infra/postgres-data/data infra/jetstream-data infra/minio-data logs
+    mkdir -p logs
     just infra-up
     just _wait-migrate
     bash -c 'source .envrc; exec overmind start -D'

@@ -16,7 +16,7 @@ services:
     ports:
       - "127.0.0.1:5432:5432"
     volumes:
-      - ./infra/postgres-data/data:/var/lib/postgresql/data
+      - postgres-data:/var/lib/postgresql/data
     security_opt:
       - no-new-privileges:true
     networks:
@@ -30,7 +30,7 @@ services:
       - "127.0.0.1:8222:8222"
     volumes:
       - ./docker/nats/nats-server.conf:/etc/nats/nats-server.conf:ro
-      - ./infra/jetstream-data:/data/jetstream
+      - jetstream-data:/data/jetstream
     security_opt:
       - no-new-privileges:true
     networks:
@@ -46,7 +46,7 @@ services:
       - "127.0.0.1:9000:9000"
       - "127.0.0.1:9001:9001"
     volumes:
-      - ./infra/minio-data:/data
+      - minio-data:/data
     security_opt:
       - no-new-privileges:true
     networks:
@@ -71,3 +71,8 @@ services:
 
 networks:
   infra:
+
+volumes:
+  postgres-data:
+  jetstream-data:
+  minio-data:
