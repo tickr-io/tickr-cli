@@ -440,6 +440,8 @@ components:
           type: string
         id:
           type: string
+        normalized:
+          $ref: '#/components/schemas/NormalizedEvent'
         payload: {}
         seq:
           format: int64
@@ -455,7 +457,596 @@ components:
       - ts
       - event_type
       - payload
+      - normalized
       type: object
+    EventCancelReason:
+      enum:
+      - User
+      - Timeout
+      - External
+      - Dependency
+      - Executor
+      type: string
+    EventEntityKind:
+      enum:
+      - Tenant
+      - Workflow
+      - WorkflowInstance
+      - Task
+      - TaskInstance
+      - Edge
+      - Signal
+      - Executor
+      - Patch
+      - ExternalEvent
+      type: string
+    EventFacts:
+      oneOf:
+      - properties:
+          kind:
+            enum:
+            - create_workflow_instance
+            type: string
+          replay_seed_present:
+            type: boolean
+          requested_workflow_instance_id:
+            format: uuid
+            type:
+            - string
+            - 'null'
+          scheduled_at:
+            format: date-time
+            type:
+            - string
+            - 'null'
+          trigger_provenance:
+            $ref: '#/components/schemas/EventTriggerProvenance'
+          workflow_id:
+            format: uuid
+            type: string
+        required:
+        - workflow_id
+        - trigger_provenance
+        - replay_seed_present
+        - kind
+        type: object
+      - properties:
+          kind:
+            enum:
+            - cancel_workflow_instance
+            type: string
+          node_id:
+            format: uuid
+            type:
+            - string
+            - 'null'
+          reason:
+            $ref: '#/components/schemas/EventCancelReason'
+          workflow_instance_id:
+            format: uuid
+            type: string
+        required:
+        - workflow_instance_id
+        - reason
+        - kind
+        type: object
+      - properties:
+          kind:
+            enum:
+            - workflow_submitted
+            type: string
+          workflow_id:
+            format: uuid
+            type: string
+          workflow_version:
+            format: int64
+            type: integer
+        required:
+        - workflow_id
+        - workflow_version
+        - kind
+        type: object
+      - properties:
+          kind:
+            enum:
+            - workflow_instance_created
+            type: string
+          originating_signal_id:
+            format: uuid
+            type:
+            - string
+            - 'null'
+          workflow_instance_id:
+            format: uuid
+            type: string
+        required:
+        - workflow_instance_id
+        - kind
+        type: object
+      - properties:
+          kind:
+            enum:
+            - workflow_triggered
+            type: string
+          workflow_instance_id:
+            format: uuid
+            type: string
+        required:
+        - workflow_instance_id
+        - kind
+        type: object
+      - properties:
+          kind:
+            enum:
+            - workflow_completed
+            type: string
+          workflow_instance_id:
+            format: uuid
+            type: string
+        required:
+        - workflow_instance_id
+        - kind
+        type: object
+      - properties:
+          kind:
+            enum:
+            - workflow_failed
+            type: string
+          workflow_instance_id:
+            format: uuid
+            type: string
+        required:
+        - workflow_instance_id
+        - kind
+        type: object
+      - properties:
+          kind:
+            enum:
+            - workflow_cancelled
+            type: string
+          workflow_instance_id:
+            format: uuid
+            type: string
+        required:
+        - workflow_instance_id
+        - kind
+        type: object
+      - properties:
+          kind:
+            enum:
+            - workflow_instance_patched
+            type: string
+          patch_id:
+            format: uuid
+            type: string
+          resulting_version:
+            format: int32
+            minimum: 0
+            type: integer
+          workflow_instance_id:
+            format: uuid
+            type: string
+        required:
+        - workflow_instance_id
+        - patch_id
+        - resulting_version
+        - kind
+        type: object
+      - properties:
+          kind:
+            enum:
+            - task_instance_created
+            type: string
+          task_instance_id:
+            format: uuid
+            type: string
+        required:
+        - task_instance_id
+        - kind
+        type: object
+      - properties:
+          kind:
+            enum:
+            - task_queued
+            type: string
+          task_instance_id:
+            format: uuid
+            type: string
+        required:
+        - task_instance_id
+        - kind
+        type: object
+      - properties:
+          kind:
+            enum:
+            - task_delivered
+            type: string
+          task_id:
+            format: uuid
+            type: string
+          task_instance_id:
+            format: uuid
+            type: string
+          workflow_instance_id:
+            format: uuid
+            type: string
+        required:
+        - task_instance_id
+        - workflow_instance_id
+        - task_id
+        - kind
+        type: object
+      - properties:
+          executor_id:
+            format: uuid
+            type: string
+          kind:
+            enum:
+            - task_assigned
+            type: string
+          task_id:
+            format: uuid
+            type: string
+          task_instance_id:
+            format: uuid
+            type: string
+          workflow_instance_id:
+            format: uuid
+            type: string
+        required:
+        - task_instance_id
+        - workflow_instance_id
+        - task_id
+        - executor_id
+        - kind
+        type: object
+      - properties:
+          executor_id:
+            format: uuid
+            type: string
+          kind:
+            enum:
+            - task_started
+            type: string
+          task_id:
+            format: uuid
+            type: string
+          task_instance_id:
+            format: uuid
+            type: string
+          workflow_instance_id:
+            format: uuid
+            type: string
+        required:
+        - task_instance_id
+        - workflow_instance_id
+        - task_id
+        - executor_id
+        - kind
+        type: object
+      - properties:
+          executor_id:
+            format: uuid
+            type: string
+          kind:
+            enum:
+            - task_completed
+            type: string
+          routing_variable_names:
+            items:
+              type: string
+            type: array
+          self_patch_id:
+            format: uuid
+            type:
+            - string
+            - 'null'
+          self_patch_stall_ttl_seconds:
+            format: int64
+            type:
+            - integer
+            - 'null'
+          task_id:
+            format: uuid
+            type: string
+          task_instance_id:
+            format: uuid
+            type: string
+          workflow_instance_id:
+            format: uuid
+            type: string
+        required:
+        - task_instance_id
+        - workflow_instance_id
+        - task_id
+        - executor_id
+        - routing_variable_names
+        - kind
+        type: object
+      - properties:
+          executor_id:
+            format: uuid
+            type: string
+          kind:
+            enum:
+            - task_failed
+            type: string
+          reason:
+            $ref: '#/components/schemas/EventTaskFailureReason'
+          task_id:
+            format: uuid
+            type: string
+          task_instance_id:
+            format: uuid
+            type: string
+          workflow_instance_id:
+            format: uuid
+            type: string
+        required:
+        - task_instance_id
+        - workflow_instance_id
+        - task_id
+        - executor_id
+        - reason
+        - kind
+        type: object
+      - properties:
+          executor_id:
+            format: uuid
+            type: string
+          kind:
+            enum:
+            - task_parked
+            type: string
+          routing_variable_names:
+            items:
+              type: string
+            type: array
+          task_id:
+            format: uuid
+            type: string
+          task_instance_id:
+            format: uuid
+            type: string
+          workflow_instance_id:
+            format: uuid
+            type: string
+        required:
+        - task_instance_id
+        - workflow_instance_id
+        - task_id
+        - executor_id
+        - routing_variable_names
+        - kind
+        type: object
+      - properties:
+          kind:
+            enum:
+            - task_cancelled
+            type: string
+          reason:
+            $ref: '#/components/schemas/EventCancelReason'
+          task_id:
+            format: uuid
+            type: string
+          task_instance_id:
+            format: uuid
+            type:
+            - string
+            - 'null'
+          workflow_instance_id:
+            format: uuid
+            type: string
+        required:
+        - workflow_instance_id
+        - task_id
+        - reason
+        - kind
+        type: object
+      - properties:
+          edge_id:
+            format: uuid
+            type: string
+          kind:
+            enum:
+            - gate_dispatched
+            type: string
+          workflow_instance_id:
+            format: uuid
+            type: string
+        required:
+        - workflow_instance_id
+        - edge_id
+        - kind
+        type: object
+      - properties:
+          edge_id:
+            format: uuid
+            type: string
+          kind:
+            enum:
+            - gate_outcome
+            type: string
+          signal_id:
+            format: uuid
+            type: string
+          workflow_instance_id:
+            format: uuid
+            type: string
+        required:
+        - workflow_instance_id
+        - edge_id
+        - signal_id
+        - kind
+        type: object
+      - properties:
+          edge_id:
+            format: uuid
+            type: string
+          kind:
+            enum:
+            - gate_timeout_fired
+            type: string
+          workflow_instance_id:
+            format: uuid
+            type: string
+        required:
+        - workflow_instance_id
+        - edge_id
+        - kind
+        type: object
+      - properties:
+          kind:
+            enum:
+            - unknown
+            type: string
+          raw_event_type:
+            type: string
+        required:
+        - raw_event_type
+        - kind
+        type: object
+    EventReference:
+      properties:
+        code:
+          type:
+          - string
+          - 'null'
+        id:
+          format: uuid
+          type: string
+        kind:
+          $ref: '#/components/schemas/EventEntityKind'
+        name:
+          type:
+          - string
+          - 'null'
+        workflow_id:
+          format: uuid
+          type:
+          - string
+          - 'null'
+        workflow_instance_id:
+          format: uuid
+          type:
+          - string
+          - 'null'
+      required:
+      - kind
+      - id
+      type: object
+    EventSubject:
+      properties:
+        code:
+          type:
+          - string
+          - 'null'
+        id:
+          format: uuid
+          type: string
+        kind:
+          $ref: '#/components/schemas/EventEntityKind'
+        name:
+          type:
+          - string
+          - 'null'
+        workflow_id:
+          format: uuid
+          type:
+          - string
+          - 'null'
+        workflow_instance_id:
+          format: uuid
+          type:
+          - string
+          - 'null'
+      required:
+      - kind
+      - id
+      type: object
+    EventTaskFailureReason:
+      enum:
+      - ExecutorReported
+      - ExecutionTimeout
+      - LivenessTimeout
+      type: string
+    EventTriggerProvenance:
+      oneOf:
+      - properties:
+          kind:
+            enum:
+            - cron
+            type: string
+        required:
+        - kind
+        type: object
+      - properties:
+          kind:
+            enum:
+            - manual
+            type: string
+          signal_id:
+            format: uuid
+            type: string
+        required:
+        - signal_id
+        - kind
+        type: object
+      - properties:
+          kind:
+            enum:
+            - external
+            type: string
+          signal_id:
+            format: uuid
+            type: string
+        required:
+        - signal_id
+        - kind
+        type: object
+      - properties:
+          kind:
+            enum:
+            - wakeup
+            type: string
+          name:
+            type: string
+          signal_id:
+            format: uuid
+            type: string
+        required:
+        - signal_id
+        - name
+        - kind
+        type: object
+      - properties:
+          kind:
+            enum:
+            - replay
+            type: string
+          pre_grounded:
+            items:
+              format: uuid
+              type: string
+            type: array
+          resume_from:
+            items:
+              format: uuid
+              type: string
+            type: array
+          signal_id:
+            format: uuid
+            type: string
+          source_instance_id:
+            format: uuid
+            type: string
+        required:
+        - signal_id
+        - source_instance_id
+        - resume_from
+        - pre_grounded
+        - kind
+        type: object
     ExecutorCapacityInterpretation:
       description: Public API contract.
       enum:
@@ -946,6 +1537,22 @@ components:
       - task_instances
       - graph
       - routing_variables
+      type: object
+    NormalizedEvent:
+      properties:
+        facts:
+          $ref: '#/components/schemas/EventFacts'
+        references:
+          items:
+            $ref: '#/components/schemas/EventReference'
+          type: array
+        subject:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/EventSubject'
+      required:
+      - references
+      - facts
       type: object
     PatchAcceptedResponse:
       properties:

@@ -820,11 +820,250 @@ export interface components {
         Event: {
             event_type: string;
             id: string;
+            normalized: components["schemas"]["NormalizedEvent"];
             payload: unknown;
             /** Format: int64 */
             seq: number;
             server_event_code: string;
             ts: string;
+        };
+        /** @enum {string} */
+        EventCancelReason: "User" | "Timeout" | "External" | "Dependency" | "Executor";
+        /** @enum {string} */
+        EventEntityKind: "Tenant" | "Workflow" | "WorkflowInstance" | "Task" | "TaskInstance" | "Edge" | "Signal" | "Executor" | "Patch" | "ExternalEvent";
+        EventFacts: {
+            /** @enum {string} */
+            kind: "create_workflow_instance";
+            replay_seed_present: boolean;
+            /** Format: uuid */
+            requested_workflow_instance_id?: string | null;
+            /** Format: date-time */
+            scheduled_at?: string | null;
+            trigger_provenance: components["schemas"]["EventTriggerProvenance"];
+            /** Format: uuid */
+            workflow_id: string;
+        } | {
+            /** @enum {string} */
+            kind: "cancel_workflow_instance";
+            /** Format: uuid */
+            node_id?: string | null;
+            reason: components["schemas"]["EventCancelReason"];
+            /** Format: uuid */
+            workflow_instance_id: string;
+        } | {
+            /** @enum {string} */
+            kind: "workflow_submitted";
+            /** Format: uuid */
+            workflow_id: string;
+            /** Format: int64 */
+            workflow_version: number;
+        } | {
+            /** @enum {string} */
+            kind: "workflow_instance_created";
+            /** Format: uuid */
+            originating_signal_id?: string | null;
+            /** Format: uuid */
+            workflow_instance_id: string;
+        } | {
+            /** @enum {string} */
+            kind: "workflow_triggered";
+            /** Format: uuid */
+            workflow_instance_id: string;
+        } | {
+            /** @enum {string} */
+            kind: "workflow_completed";
+            /** Format: uuid */
+            workflow_instance_id: string;
+        } | {
+            /** @enum {string} */
+            kind: "workflow_failed";
+            /** Format: uuid */
+            workflow_instance_id: string;
+        } | {
+            /** @enum {string} */
+            kind: "workflow_cancelled";
+            /** Format: uuid */
+            workflow_instance_id: string;
+        } | {
+            /** @enum {string} */
+            kind: "workflow_instance_patched";
+            /** Format: uuid */
+            patch_id: string;
+            /** Format: int32 */
+            resulting_version: number;
+            /** Format: uuid */
+            workflow_instance_id: string;
+        } | {
+            /** @enum {string} */
+            kind: "task_instance_created";
+            /** Format: uuid */
+            task_instance_id: string;
+        } | {
+            /** @enum {string} */
+            kind: "task_queued";
+            /** Format: uuid */
+            task_instance_id: string;
+        } | {
+            /** @enum {string} */
+            kind: "task_delivered";
+            /** Format: uuid */
+            task_id: string;
+            /** Format: uuid */
+            task_instance_id: string;
+            /** Format: uuid */
+            workflow_instance_id: string;
+        } | {
+            /** Format: uuid */
+            executor_id: string;
+            /** @enum {string} */
+            kind: "task_assigned";
+            /** Format: uuid */
+            task_id: string;
+            /** Format: uuid */
+            task_instance_id: string;
+            /** Format: uuid */
+            workflow_instance_id: string;
+        } | {
+            /** Format: uuid */
+            executor_id: string;
+            /** @enum {string} */
+            kind: "task_started";
+            /** Format: uuid */
+            task_id: string;
+            /** Format: uuid */
+            task_instance_id: string;
+            /** Format: uuid */
+            workflow_instance_id: string;
+        } | {
+            /** Format: uuid */
+            executor_id: string;
+            /** @enum {string} */
+            kind: "task_completed";
+            routing_variable_names: string[];
+            /** Format: uuid */
+            self_patch_id?: string | null;
+            /** Format: int64 */
+            self_patch_stall_ttl_seconds?: number | null;
+            /** Format: uuid */
+            task_id: string;
+            /** Format: uuid */
+            task_instance_id: string;
+            /** Format: uuid */
+            workflow_instance_id: string;
+        } | {
+            /** Format: uuid */
+            executor_id: string;
+            /** @enum {string} */
+            kind: "task_failed";
+            reason: components["schemas"]["EventTaskFailureReason"];
+            /** Format: uuid */
+            task_id: string;
+            /** Format: uuid */
+            task_instance_id: string;
+            /** Format: uuid */
+            workflow_instance_id: string;
+        } | {
+            /** Format: uuid */
+            executor_id: string;
+            /** @enum {string} */
+            kind: "task_parked";
+            routing_variable_names: string[];
+            /** Format: uuid */
+            task_id: string;
+            /** Format: uuid */
+            task_instance_id: string;
+            /** Format: uuid */
+            workflow_instance_id: string;
+        } | {
+            /** @enum {string} */
+            kind: "task_cancelled";
+            reason: components["schemas"]["EventCancelReason"];
+            /** Format: uuid */
+            task_id: string;
+            /** Format: uuid */
+            task_instance_id?: string | null;
+            /** Format: uuid */
+            workflow_instance_id: string;
+        } | {
+            /** Format: uuid */
+            edge_id: string;
+            /** @enum {string} */
+            kind: "gate_dispatched";
+            /** Format: uuid */
+            workflow_instance_id: string;
+        } | {
+            /** Format: uuid */
+            edge_id: string;
+            /** @enum {string} */
+            kind: "gate_outcome";
+            /** Format: uuid */
+            signal_id: string;
+            /** Format: uuid */
+            workflow_instance_id: string;
+        } | {
+            /** Format: uuid */
+            edge_id: string;
+            /** @enum {string} */
+            kind: "gate_timeout_fired";
+            /** Format: uuid */
+            workflow_instance_id: string;
+        } | {
+            /** @enum {string} */
+            kind: "unknown";
+            raw_event_type: string;
+        };
+        EventReference: {
+            code?: string | null;
+            /** Format: uuid */
+            id: string;
+            kind: components["schemas"]["EventEntityKind"];
+            name?: string | null;
+            /** Format: uuid */
+            workflow_id?: string | null;
+            /** Format: uuid */
+            workflow_instance_id?: string | null;
+        };
+        EventSubject: {
+            code?: string | null;
+            /** Format: uuid */
+            id: string;
+            kind: components["schemas"]["EventEntityKind"];
+            name?: string | null;
+            /** Format: uuid */
+            workflow_id?: string | null;
+            /** Format: uuid */
+            workflow_instance_id?: string | null;
+        };
+        /** @enum {string} */
+        EventTaskFailureReason: "ExecutorReported" | "ExecutionTimeout" | "LivenessTimeout";
+        EventTriggerProvenance: {
+            /** @enum {string} */
+            kind: "cron";
+        } | {
+            /** @enum {string} */
+            kind: "manual";
+            /** Format: uuid */
+            signal_id: string;
+        } | {
+            /** @enum {string} */
+            kind: "external";
+            /** Format: uuid */
+            signal_id: string;
+        } | {
+            /** @enum {string} */
+            kind: "wakeup";
+            name: string;
+            /** Format: uuid */
+            signal_id: string;
+        } | {
+            /** @enum {string} */
+            kind: "replay";
+            pre_grounded: string[];
+            resume_from: string[];
+            /** Format: uuid */
+            signal_id: string;
+            /** Format: uuid */
+            source_instance_id: string;
         };
         /**
          * @description Public API contract.
@@ -1011,6 +1250,11 @@ export interface components {
             workflow_name: string;
             /** Format: int64 */
             workflow_version: number;
+        };
+        NormalizedEvent: {
+            facts: components["schemas"]["EventFacts"];
+            references: components["schemas"]["EventReference"][];
+            subject?: null | components["schemas"]["EventSubject"];
         };
         PatchAcceptedResponse: {
             patch_id: string;

@@ -25,7 +25,7 @@ import type {
 } from './client';
 import { normalizeState } from './normalize';
 import { normalizeWorkflowDetail } from './workflowDefinition';
-import { displayOrdered } from '@/lib/events';
+import { displayOrdered, mergeEventPage } from '@/lib/events';
 import {
   reduceHealth,
   initialHealthState,
@@ -490,7 +490,7 @@ function useEventPoll(fetchPage: EventPager, active: boolean): EventTail {
         setError(null);
         if (fresh.length > 0) {
           cursorRef.current = fresh[0].seq; // newest-first: [0] is the max
-          setEvents((prev) => [...fresh, ...prev].slice(0, EVENT_BUFFER_CAP));
+          setEvents((prev) => mergeEventPage(fresh, prev, EVENT_BUFFER_CAP));
           setNewSeqs(isFirst ? new Set() : new Set(fresh.map((e) => e.seq)));
         }
       } catch (e) {

@@ -1,13 +1,12 @@
-// Event log — the cross-workflow live tail (DC-0007). Polls
-// GET /api/events?after=<seq> every 5s while open, buffers the newest ~200
-// rows, and renders each as the real event vocabulary: time · category dot ·
-// event_type · summary · typed id-chips · relative age. Non-tenant data
-// never reach the data plane, so there is no Cluster filter here.
+// System Event log live head. Polling and the bounded arrival buffer remain
+// unchanged; generated normalized evidence now drives dense rows and the side
+// inspector while raw payloads stay collapsed until requested.
 
 import { useEffect, useState } from 'react';
 import { useEventTail, EVENT_BUFFER_CAP } from '@/api/hooks';
 import { FILTERS, type EventFilter, matchesFilter } from '@/lib/events';
 import { EventRow } from '@/components/EventRow';
+import { EventInspector } from '@/components/EventInspector';
 import { Button } from '@/components/ui/button';
 import { QueryError, EmptyState, TableLoading } from '@/components/QueryStates';
 import { cn } from '@/lib/utils';
@@ -15,6 +14,7 @@ import { cn } from '@/lib/utils';
 export function EventsPage() {
   const [paused, setPaused] = useState(false);
   const [filter, setFilter] = useState<EventFilter>('All');
+  const [selectedSeq, setSelectedSeq] = useState<number | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const { events, newSeqs, isLoading, error } = useEventTail(!paused);
 
@@ -25,13 +25,14 @@ export function EventsPage() {
   }, []);
 
   const shown = events.filter((e) => matchesFilter(e.event_type, filter));
+  const selectedEvent = events.find((event) => event.seq === selectedSeq) ?? null;
 
   return (
     <div className="space-y-6">
       <div>
         <h1 className="text-2xl font-semibold tracking-tight">Event log</h1>
         <p className="text-sm text-muted-foreground">
-          Cross-workflow event stream — the newest-first activity feed for the whole system.
+          Tenant-visible Server Event chronology across Workflows, newest occurrence first.
         </p>
       </div>
 
@@ -94,7 +95,14 @@ export function EventsPage() {
         ) : (
           <div className="max-h-[65vh] overflow-y-auto" data-testid="event-stream">
             {shown.map((ev) => (
-              <EventRow key={ev.seq} ev={ev} nowMs={nowMs} isNew={newSeqs.has(ev.seq)} />
+              <EventRow
+                key={ev.seq}
+                ev={ev}
+                nowMs={nowMs}
+                isNew={newSeqs.has(ev.seq)}
+                selected={selectedSeq === ev.seq}
+                onSelect={() => setSelectedSeq(ev.seq)}
+              />
             ))}
           </div>
         )}
@@ -109,6 +117,12 @@ export function EventsPage() {
           </span>
         </div>
       </div>
+      <EventInspector
+        event={selectedEvent}
+        onOpenChange={(open) => {
+          if (!open) setSelectedSeq(null);
+        }}
+      />
     </div>
   );
 }

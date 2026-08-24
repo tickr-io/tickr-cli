@@ -3001,7 +3001,17 @@ async fn list_events_handler(
         )
         .await
     {
-        Ok(rows) => (StatusCode::OK, Json(project_event_rows(rows))).into_response(),
+        Ok(rows) => match project_event_rows(rows, state.repositories.as_ref()).await {
+            Ok(rows) => (StatusCode::OK, Json(rows)).into_response(),
+            Err(error) => {
+                eprintln!("list_events_handler: Event normalization failed: {error}");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({"error": "events projection unavailable"})),
+                )
+                    .into_response()
+            }
+        },
         Err(e) => {
             eprintln!("list_events_handler: projection read failed: {e}");
             (
@@ -3015,17 +3025,34 @@ async fn list_events_handler(
 
 /// Project repository Event rows into the wire shape. Shared by the unscoped
 /// Event log and per-instance reads so every Event surface returns one shape.
-fn project_event_rows(
+async fn project_event_rows(
     rows: Vec<tickr_migrations::event_repository::EventProjectionRow>,
+    repositories: &tickr_migrations::backend::ReadOnlyRepositoryBundle,
+) -> Result<Vec<super::dto::EventResponse>> {
+    let mut normalized = super::event_enrichment::normalized_rows(&rows)?;
+    let (workflow_instance_ids, task_instance_ids) =
+        super::event_enrichment::decoration_ids(&normalized);
+    let decorations = repositories
+        .event_decorations(&workflow_instance_ids, &task_instance_ids)
+        .await?;
+    super::event_enrichment::enrich_events(&mut normalized, &decorations);
+    Ok(project_normalized_event_rows(rows, normalized))
+}
+
+fn project_normalized_event_rows(
+    rows: Vec<tickr_migrations::event_repository::EventProjectionRow>,
+    normalized: Vec<super::event_normalization::NormalizedEvent>,
 ) -> Vec<super::dto::EventResponse> {
     rows.into_iter()
-        .map(|r| super::dto::EventResponse {
+        .zip(normalized)
+        .map(|(r, normalized)| super::dto::EventResponse {
             seq: r.seq,
             id: r.id.to_string(),
             server_event_code: typed_code("SE", r.id),
             ts: r.ts.to_rfc3339(),
             event_type: r.event_type,
             payload: r.payload,
+            normalized,
         })
         .collect()
 }
@@ -3065,7 +3092,19 @@ async fn list_workflow_instance_events_handler(
         )
         .await
     {
-        Ok(rows) => (StatusCode::OK, Json(project_event_rows(rows))).into_response(),
+        Ok(rows) => match project_event_rows(rows, state.repositories.as_ref()).await {
+            Ok(rows) => (StatusCode::OK, Json(rows)).into_response(),
+            Err(error) => {
+                eprintln!(
+                    "list_workflow_instance_events_handler: Event normalization failed: {error}"
+                );
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({"error": "events projection unavailable"})),
+                )
+                    .into_response()
+            }
+        },
         Err(e) => {
             eprintln!("list_workflow_instance_events_handler: projection read failed: {e}");
             (
@@ -3107,7 +3146,17 @@ async fn list_task_instance_events_handler(
         )
         .await
     {
-        Ok(rows) => (StatusCode::OK, Json(project_event_rows(rows))).into_response(),
+        Ok(rows) => match project_event_rows(rows, state.repositories.as_ref()).await {
+            Ok(rows) => (StatusCode::OK, Json(rows)).into_response(),
+            Err(error) => {
+                eprintln!("list_task_instance_events_handler: Event normalization failed: {error}");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({"error": "events projection unavailable"})),
+                )
+                    .into_response()
+            }
+        },
         Err(e) => {
             eprintln!("list_task_instance_events_handler: projection read failed: {e}");
             (
@@ -3860,16 +3909,95 @@ pub async fn start_http_server_with_fleet_status(
 #[cfg(test)]
 mod tests {
     use super::{
-        lite_admits_request, logs_error_response, order_upcoming, project_event_rows,
+        lite_admits_request, logs_error_response, order_upcoming, project_normalized_event_rows,
         public_http_error, readiness_status, run_name_within_cap, PatchAcceptedResponse,
         PatchAcceptedStatus, PatchRejectedResponse, PatchRejectedStatus, PatchStatusResponse,
         RegisterQueuedResponse, RegisterQueuedStatus, RegisterSettledResponse,
         RegisterSettledStatus, ReplayBody, TenantInfoResponse, TriggerBody, RUN_NAME_MAX_CHARS,
     };
-    use crate::http::{dto::UpcomingInstanceResponse, logs_resolver::LogsError};
+    use crate::http::{
+        dto::UpcomingInstanceResponse, event_enrichment::normalized_rows, logs_resolver::LogsError,
+    };
     use axum::{body::to_bytes, http::StatusCode};
     use tickr_proto::tickr_api as api;
     use uuid::Uuid;
+
+    #[derive(Clone, Copy)]
+    enum SchemaShape {
+        Bool,
+        DateTimeNullable,
+        I64,
+        I64Nullable,
+        U32,
+        String,
+        StringArray,
+        Uuid,
+        UuidNullable,
+        UuidArray,
+        CancelReason,
+        FailureReason,
+        TriggerProvenance,
+    }
+
+    fn schema_for(shape: SchemaShape) -> serde_json::Value {
+        match shape {
+            SchemaShape::Bool => serde_json::json!({"type": "boolean"}),
+            SchemaShape::DateTimeNullable => {
+                serde_json::json!({"format": "date-time", "type": ["string", "null"]})
+            }
+            SchemaShape::I64 => serde_json::json!({"format": "int64", "type": "integer"}),
+            SchemaShape::I64Nullable => {
+                serde_json::json!({"format": "int64", "type": ["integer", "null"]})
+            }
+            SchemaShape::U32 => {
+                serde_json::json!({"format": "int32", "minimum": 0, "type": "integer"})
+            }
+            SchemaShape::String => serde_json::json!({"type": "string"}),
+            SchemaShape::StringArray => {
+                serde_json::json!({"items": {"type": "string"}, "type": "array"})
+            }
+            SchemaShape::UuidArray => {
+                serde_json::json!({
+                    "items": {"format": "uuid", "type": "string"},
+                    "type": "array"
+                })
+            }
+            SchemaShape::Uuid => serde_json::json!({"format": "uuid", "type": "string"}),
+            SchemaShape::UuidNullable => {
+                serde_json::json!({"format": "uuid", "type": ["string", "null"]})
+            }
+            SchemaShape::CancelReason => {
+                serde_json::json!({"$ref": "#/components/schemas/EventCancelReason"})
+            }
+            SchemaShape::FailureReason => {
+                serde_json::json!({"$ref": "#/components/schemas/EventTaskFailureReason"})
+            }
+            SchemaShape::TriggerProvenance => {
+                serde_json::json!({"$ref": "#/components/schemas/EventTriggerProvenance"})
+            }
+        }
+    }
+
+    fn tagged_schema(kind: &str, fields: &[(&str, SchemaShape, bool)]) -> serde_json::Value {
+        let mut properties = serde_json::Map::new();
+        properties.insert(
+            "kind".to_owned(),
+            serde_json::json!({"enum": [kind], "type": "string"}),
+        );
+        let mut required = Vec::new();
+        for (name, shape, is_required) in fields {
+            properties.insert((*name).to_owned(), schema_for(*shape));
+            if *is_required {
+                required.push(serde_json::Value::String((*name).to_owned()));
+            }
+        }
+        required.push(serde_json::Value::String("kind".to_owned()));
+        serde_json::json!({
+            "properties": properties,
+            "required": required,
+            "type": "object",
+        })
+    }
 
     #[test]
     fn event_projection_discloses_colliding_uuids_without_changing_codes() {
@@ -3879,15 +4007,21 @@ mod tests {
             seq,
             id,
             ts: "2026-08-23T00:00:00Z".parse().unwrap(),
-            event_type: "TaskCompleted".to_string(),
-            payload: serde_json::json!({}),
+            event_type: "SomeFutureEvent".to_string(),
+            payload: serde_json::json!({"SomeFutureEvent": {"evidence": seq}}),
         };
 
-        let projected = project_event_rows(vec![row(1, first), row(2, second)]);
+        let rows = vec![row(1, first), row(2, second)];
+        let normalized = normalized_rows(&rows).unwrap();
+        let projected = project_normalized_event_rows(rows, normalized);
         assert_eq!(projected[0].server_event_code, "SE-CX8BJJ");
         assert_eq!(projected[1].server_event_code, "SE-CX8BJJ");
         assert_eq!(projected[0].id, first.to_string());
         assert_eq!(projected[1].id, second.to_string());
+        assert_eq!(
+            projected[0].payload,
+            serde_json::json!({"SomeFutureEvent": {"evidence": 1}})
+        );
     }
 
     #[test]
@@ -3907,6 +4041,250 @@ mod tests {
             document["paths"]["/api/compaction/quarantine/{id}/redrive"]["post"]["responses"]
                 .get("202")
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn event_openapi_exposes_the_exact_normalized_union_shapes() {
+        use SchemaShape::{
+            Bool, CancelReason, DateTimeNullable, FailureReason, I64Nullable, String, StringArray,
+            TriggerProvenance, Uuid, UuidArray, UuidNullable, I64, U32,
+        };
+
+        let document = serde_json::to_value(super::openapi_document()).unwrap();
+        let schemas = &document["components"]["schemas"];
+        assert_eq!(
+            schemas["Event"]["properties"]["normalized"]["$ref"],
+            "#/components/schemas/NormalizedEvent"
+        );
+        assert_eq!(
+            schemas["NormalizedEvent"],
+            serde_json::json!({
+                "properties": {
+                    "facts": {"$ref": "#/components/schemas/EventFacts"},
+                    "references": {
+                        "items": {"$ref": "#/components/schemas/EventReference"},
+                        "type": "array"
+                    },
+                    "subject": {
+                        "oneOf": [
+                            {"type": "null"},
+                            {"$ref": "#/components/schemas/EventSubject"}
+                        ]
+                    }
+                },
+                "required": ["references", "facts"],
+                "type": "object"
+            })
+        );
+        let entity_schema = serde_json::json!({
+            "properties": {
+                "code": {"type": ["string", "null"]},
+                "id": {"format": "uuid", "type": "string"},
+                "kind": {"$ref": "#/components/schemas/EventEntityKind"},
+                "name": {"type": ["string", "null"]},
+                "workflow_id": {"format": "uuid", "type": ["string", "null"]},
+                "workflow_instance_id": {"format": "uuid", "type": ["string", "null"]}
+            },
+            "required": ["kind", "id"],
+            "type": "object"
+        });
+        assert_eq!(schemas["EventSubject"], entity_schema);
+        assert_eq!(schemas["EventReference"], entity_schema);
+
+        let expected_facts = vec![
+            tagged_schema(
+                "create_workflow_instance",
+                &[
+                    ("workflow_id", Uuid, true),
+                    ("scheduled_at", DateTimeNullable, false),
+                    ("trigger_provenance", TriggerProvenance, true),
+                    ("requested_workflow_instance_id", UuidNullable, false),
+                    ("replay_seed_present", Bool, true),
+                ],
+            ),
+            tagged_schema(
+                "cancel_workflow_instance",
+                &[
+                    ("workflow_instance_id", Uuid, true),
+                    ("node_id", UuidNullable, false),
+                    ("reason", CancelReason, true),
+                ],
+            ),
+            tagged_schema(
+                "workflow_submitted",
+                &[("workflow_id", Uuid, true), ("workflow_version", I64, true)],
+            ),
+            tagged_schema(
+                "workflow_instance_created",
+                &[
+                    ("workflow_instance_id", Uuid, true),
+                    ("originating_signal_id", UuidNullable, false),
+                ],
+            ),
+            tagged_schema(
+                "workflow_triggered",
+                &[("workflow_instance_id", Uuid, true)],
+            ),
+            tagged_schema(
+                "workflow_completed",
+                &[("workflow_instance_id", Uuid, true)],
+            ),
+            tagged_schema("workflow_failed", &[("workflow_instance_id", Uuid, true)]),
+            tagged_schema(
+                "workflow_cancelled",
+                &[("workflow_instance_id", Uuid, true)],
+            ),
+            tagged_schema(
+                "workflow_instance_patched",
+                &[
+                    ("workflow_instance_id", Uuid, true),
+                    ("patch_id", Uuid, true),
+                    ("resulting_version", U32, true),
+                ],
+            ),
+            tagged_schema("task_instance_created", &[("task_instance_id", Uuid, true)]),
+            tagged_schema("task_queued", &[("task_instance_id", Uuid, true)]),
+            tagged_schema(
+                "task_delivered",
+                &[
+                    ("task_instance_id", Uuid, true),
+                    ("workflow_instance_id", Uuid, true),
+                    ("task_id", Uuid, true),
+                ],
+            ),
+            tagged_schema(
+                "task_assigned",
+                &[
+                    ("task_instance_id", Uuid, true),
+                    ("workflow_instance_id", Uuid, true),
+                    ("task_id", Uuid, true),
+                    ("executor_id", Uuid, true),
+                ],
+            ),
+            tagged_schema(
+                "task_started",
+                &[
+                    ("task_instance_id", Uuid, true),
+                    ("workflow_instance_id", Uuid, true),
+                    ("task_id", Uuid, true),
+                    ("executor_id", Uuid, true),
+                ],
+            ),
+            tagged_schema(
+                "task_completed",
+                &[
+                    ("task_instance_id", Uuid, true),
+                    ("workflow_instance_id", Uuid, true),
+                    ("task_id", Uuid, true),
+                    ("executor_id", Uuid, true),
+                    ("routing_variable_names", StringArray, true),
+                    ("self_patch_id", UuidNullable, false),
+                    ("self_patch_stall_ttl_seconds", I64Nullable, false),
+                ],
+            ),
+            tagged_schema(
+                "task_failed",
+                &[
+                    ("task_instance_id", Uuid, true),
+                    ("workflow_instance_id", Uuid, true),
+                    ("task_id", Uuid, true),
+                    ("executor_id", Uuid, true),
+                    ("reason", FailureReason, true),
+                ],
+            ),
+            tagged_schema(
+                "task_parked",
+                &[
+                    ("task_instance_id", Uuid, true),
+                    ("workflow_instance_id", Uuid, true),
+                    ("task_id", Uuid, true),
+                    ("executor_id", Uuid, true),
+                    ("routing_variable_names", StringArray, true),
+                ],
+            ),
+            tagged_schema(
+                "task_cancelled",
+                &[
+                    ("task_instance_id", UuidNullable, false),
+                    ("workflow_instance_id", Uuid, true),
+                    ("task_id", Uuid, true),
+                    ("reason", CancelReason, true),
+                ],
+            ),
+            tagged_schema(
+                "gate_dispatched",
+                &[
+                    ("workflow_instance_id", Uuid, true),
+                    ("edge_id", Uuid, true),
+                ],
+            ),
+            tagged_schema(
+                "gate_outcome",
+                &[
+                    ("workflow_instance_id", Uuid, true),
+                    ("edge_id", Uuid, true),
+                    ("signal_id", Uuid, true),
+                ],
+            ),
+            tagged_schema(
+                "gate_timeout_fired",
+                &[
+                    ("workflow_instance_id", Uuid, true),
+                    ("edge_id", Uuid, true),
+                ],
+            ),
+            tagged_schema("unknown", &[("raw_event_type", String, true)]),
+        ];
+        assert_eq!(
+            schemas["EventFacts"]["oneOf"],
+            serde_json::Value::Array(expected_facts)
+        );
+
+        let expected_provenance = vec![
+            tagged_schema("cron", &[]),
+            tagged_schema("manual", &[("signal_id", Uuid, true)]),
+            tagged_schema("external", &[("signal_id", Uuid, true)]),
+            tagged_schema(
+                "wakeup",
+                &[("signal_id", Uuid, true), ("name", String, true)],
+            ),
+            tagged_schema(
+                "replay",
+                &[
+                    ("signal_id", Uuid, true),
+                    ("source_instance_id", Uuid, true),
+                    ("resume_from", UuidArray, true),
+                    ("pre_grounded", UuidArray, true),
+                ],
+            ),
+        ];
+        assert_eq!(
+            schemas["EventTriggerProvenance"]["oneOf"],
+            serde_json::Value::Array(expected_provenance)
+        );
+        assert_eq!(
+            schemas["EventEntityKind"]["enum"],
+            serde_json::json!([
+                "Tenant",
+                "Workflow",
+                "WorkflowInstance",
+                "Task",
+                "TaskInstance",
+                "Edge",
+                "Signal",
+                "Executor",
+                "Patch",
+                "ExternalEvent"
+            ])
+        );
+        assert_eq!(
+            schemas["EventCancelReason"]["enum"],
+            serde_json::json!(["User", "Timeout", "External", "Dependency", "Executor"])
+        );
+        assert_eq!(
+            schemas["EventTaskFailureReason"]["enum"],
+            serde_json::json!(["ExecutorReported", "ExecutionTimeout", "LivenessTimeout"])
         );
     }
 

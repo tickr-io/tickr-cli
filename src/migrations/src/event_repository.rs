@@ -4,9 +4,12 @@
 //! `(archived_at, id)` is derived from committed rows for Pull cycles, while
 //! `seq` is assigned atomically for public newest-first pagination.
 
+use std::collections::{BTreeSet, HashMap};
+
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::{PgPool, Row, SqlitePool};
+use tickr_proto::workflow as wf;
 use uuid::Uuid;
 
 use crate::backend::{
@@ -42,6 +45,38 @@ pub struct EventProjectionRow {
     pub ts: DateTime<Utc>,
     pub event_type: String,
     pub payload: Value,
+}
+/// Tenant-local archive and exact-version definition evidence used to decorate
+/// one Workflow-instance identity in an Event page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventWorkflowDecoration {
+    pub workflow_instance_id: Uuid,
+    pub workflow_id: Uuid,
+    pub workflow_version: i64,
+    pub workflow_instance_name: Option<String>,
+    pub workflow_name: Option<String>,
+    pub task_names: HashMap<Uuid, String>,
+}
+
+/// Tenant-local archive and exact-version definition evidence used to decorate
+/// one Task-instance identity in an Event page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventTaskDecoration {
+    pub task_instance_id: Uuid,
+    pub workflow_instance_id: Uuid,
+    pub workflow_id: Uuid,
+    pub task_id: Uuid,
+    pub task_instance_name: Option<String>,
+    pub workflow_instance_name: Option<String>,
+}
+
+/// Set-based decoration result for one Event page. `query_count` is explicit
+/// instrumentation for the page-size-independent repository bound.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EventDecorationBatch {
+    pub workflow_instances: Vec<EventWorkflowDecoration>,
+    pub task_instances: Vec<EventTaskDecoration>,
+    pub query_count: usize,
 }
 
 /// Optional public Event scope. All variants retain the same `seq` cursor law.
@@ -120,6 +155,54 @@ impl ReadOnlyRepositoryBundle {
             BackendPool::Postgres(pool) => events_postgres(pool, filter, after, limit).await,
             BackendPool::Sqlite(pool) => events_sqlite(pool, filter, after, limit).await,
         }
+    }
+
+    /// Resolve all retained Workflow-instance and Task-instance decoration for
+    /// an Event page. Each non-empty identity class costs exactly one set query;
+    /// matching Workflow definitions are joined by the archived version rather
+    /// than falling forward to a newer definition.
+    pub async fn event_decorations(
+        &self,
+        workflow_instance_ids: &[Uuid],
+        task_instance_ids: &[Uuid],
+    ) -> Result<EventDecorationBatch, RepositoryError> {
+        let task_instances = if task_instance_ids.is_empty() {
+            Vec::new()
+        } else {
+            match &self.pool {
+                BackendPool::Postgres(pool) => {
+                    event_task_decorations_postgres(pool, task_instance_ids).await?
+                }
+                BackendPool::Sqlite(pool) => {
+                    event_task_decorations_sqlite(pool, task_instance_ids).await?
+                }
+            }
+        };
+        let workflow_ids = workflow_instance_ids
+            .iter()
+            .copied()
+            .chain(task_instances.iter().map(|task| task.workflow_instance_id))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let workflow_instances = if workflow_ids.is_empty() {
+            Vec::new()
+        } else {
+            match &self.pool {
+                BackendPool::Postgres(pool) => {
+                    event_workflow_decorations_postgres(pool, &workflow_ids).await?
+                }
+                BackendPool::Sqlite(pool) => {
+                    event_workflow_decorations_sqlite(pool, &workflow_ids).await?
+                }
+            }
+        };
+        Ok(EventDecorationBatch {
+            workflow_instances,
+            task_instances,
+            query_count: usize::from(!task_instance_ids.is_empty())
+                + usize::from(!workflow_ids.is_empty()),
+        })
     }
 
     /// Count public Events under the same filter used by [`Self::events`].
@@ -390,6 +473,194 @@ async fn events_sqlite(
     rows.into_iter().map(decode_sqlite_event).collect()
 }
 
+async fn event_workflow_decorations_postgres(
+    pool: &PgPool,
+    ids: &[Uuid],
+) -> Result<Vec<EventWorkflowDecoration>, RepositoryError> {
+    type Row = (Uuid, Uuid, i64, String, Option<String>, Option<Value>);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT wi.id, wi.workflow_id, \
+                (wi.instance->>'workflow_version')::bigint, wi.name, w.name, w.definition \
+         FROM workflow_instances wi \
+         LEFT JOIN workflows w ON w.id = wi.workflow_id \
+          AND w.version = (wi.instance->>'workflow_version')::bigint \
+         WHERE wi.id = ANY($1) ORDER BY wi.id",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+    .map_err(repository_sqlx_error)?;
+    rows.into_iter()
+        .map(
+            |(
+                workflow_instance_id,
+                workflow_id,
+                workflow_version,
+                instance_name,
+                workflow_name,
+                definition,
+            )| {
+                Ok(EventWorkflowDecoration {
+                    workflow_instance_id,
+                    workflow_id,
+                    workflow_version,
+                    workflow_instance_name: nonempty(instance_name),
+                    workflow_name: workflow_name.and_then(nonempty),
+                    task_names: definition_task_names(definition)?,
+                })
+            },
+        )
+        .collect()
+}
+
+async fn event_workflow_decorations_sqlite(
+    pool: &SqlitePool,
+    ids: &[Uuid],
+) -> Result<Vec<EventWorkflowDecoration>, RepositoryError> {
+    type Row = (String, String, i64, String, Option<String>, Option<String>);
+    let encoded_ids = serde_json::to_string(&ids.iter().map(Uuid::to_string).collect::<Vec<_>>())
+        .expect("UUID arrays serialize");
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT wi.id, wi.workflow_id, \
+                json_extract(wi.instance, '$.workflow_version'), wi.name, w.name, w.definition \
+         FROM workflow_instances wi \
+         LEFT JOIN workflows w ON w.id = wi.workflow_id \
+          AND w.version = json_extract(wi.instance, '$.workflow_version') \
+         WHERE wi.id IN (SELECT value FROM json_each(?1)) ORDER BY wi.id",
+    )
+    .bind(encoded_ids)
+    .fetch_all(pool)
+    .await
+    .map_err(repository_sqlx_error)?;
+    rows.into_iter()
+        .map(
+            |(
+                workflow_instance_id,
+                workflow_id,
+                workflow_version,
+                instance_name,
+                workflow_name,
+                definition,
+            )| {
+                Ok(EventWorkflowDecoration {
+                    workflow_instance_id: decode_uuid(&workflow_instance_id)
+                        .map_err(corrupt_value)?,
+                    workflow_id: decode_uuid(&workflow_id).map_err(corrupt_value)?,
+                    workflow_version,
+                    workflow_instance_name: nonempty(instance_name),
+                    workflow_name: workflow_name.and_then(nonempty),
+                    task_names: definition_task_names(
+                        definition
+                            .map(|value| decode_json(&value).map_err(corrupt_value))
+                            .transpose()?,
+                    )?,
+                })
+            },
+        )
+        .collect()
+}
+
+async fn event_task_decorations_postgres(
+    pool: &PgPool,
+    ids: &[Uuid],
+) -> Result<Vec<EventTaskDecoration>, RepositoryError> {
+    type Row = (Uuid, Uuid, Uuid, Uuid, String, String);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT ti.id, ti.workflow_instance_id, ti.workflow_id, ti.task_id, ti.name, wi.name \
+         FROM task_instances ti \
+         JOIN workflow_instances wi ON wi.id = ti.workflow_instance_id \
+         WHERE ti.id = ANY($1) ORDER BY ti.id",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+    .map_err(repository_sqlx_error)?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(
+                task_instance_id,
+                workflow_instance_id,
+                workflow_id,
+                task_id,
+                task_name,
+                instance_name,
+            )| EventTaskDecoration {
+                task_instance_id,
+                workflow_instance_id,
+                workflow_id,
+                task_id,
+                task_instance_name: nonempty(task_name),
+                workflow_instance_name: nonempty(instance_name),
+            },
+        )
+        .collect())
+}
+
+async fn event_task_decorations_sqlite(
+    pool: &SqlitePool,
+    ids: &[Uuid],
+) -> Result<Vec<EventTaskDecoration>, RepositoryError> {
+    type Row = (String, String, String, String, String, String);
+    let encoded_ids = serde_json::to_string(&ids.iter().map(Uuid::to_string).collect::<Vec<_>>())
+        .expect("UUID arrays serialize");
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT ti.id, ti.workflow_instance_id, ti.workflow_id, ti.task_id, ti.name, wi.name \
+         FROM task_instances ti \
+         JOIN workflow_instances wi ON wi.id = ti.workflow_instance_id \
+         WHERE ti.id IN (SELECT value FROM json_each(?1)) ORDER BY ti.id",
+    )
+    .bind(encoded_ids)
+    .fetch_all(pool)
+    .await
+    .map_err(repository_sqlx_error)?;
+    rows.into_iter()
+        .map(
+            |(
+                task_instance_id,
+                workflow_instance_id,
+                workflow_id,
+                task_id,
+                task_name,
+                instance_name,
+            )| {
+                Ok(EventTaskDecoration {
+                    task_instance_id: decode_uuid(&task_instance_id).map_err(corrupt_value)?,
+                    workflow_instance_id: decode_uuid(&workflow_instance_id)
+                        .map_err(corrupt_value)?,
+                    workflow_id: decode_uuid(&workflow_id).map_err(corrupt_value)?,
+                    task_id: decode_uuid(&task_id).map_err(corrupt_value)?,
+                    task_instance_name: nonempty(task_name),
+                    workflow_instance_name: nonempty(instance_name),
+                })
+            },
+        )
+        .collect()
+}
+
+fn nonempty(value: String) -> Option<String> {
+    (!value.trim().is_empty()).then_some(value)
+}
+
+fn definition_task_names(
+    definition: Option<Value>,
+) -> Result<HashMap<Uuid, String>, RepositoryError> {
+    let Some(definition) = definition else {
+        return Ok(HashMap::new());
+    };
+    let definition: wf::WorkflowDefinition =
+        serde_json::from_value(definition).map_err(corrupt_value)?;
+    definition
+        .tasks
+        .into_iter()
+        .filter(|task| !task.name.trim().is_empty())
+        .map(|task| {
+            let id = decode_uuid(&task.id).map_err(corrupt_value)?;
+            Ok((id, task.name))
+        })
+        .collect()
+}
+
 async fn event_count_postgres(pool: &PgPool, filter: EventFilter) -> Result<i64, RepositoryError> {
     let result = match filter {
         EventFilter::All => {
@@ -487,7 +758,7 @@ mod tests {
     use tempfile::TempDir;
     use testcontainers_modules::postgres::Postgres;
     use testcontainers_modules::testcontainers::{runners::AsyncRunner, ImageExt};
-    use tickr_proto::config::DataPlaneSql;
+    use tickr_proto::{config::DataPlaneSql, workflow as wf};
 
     use super::*;
     use crate::backend::RepositoryFactory;
@@ -570,6 +841,173 @@ mod tests {
                     .unwrap();
             }
         }
+    }
+
+    async fn run_decoration_laws(selection: DataPlaneSql) {
+        let factory = RepositoryFactory::new(selection);
+        let writer = factory.open_writer().await.unwrap();
+        let reader = factory.open_read_only().await.unwrap();
+        let workflow_id = Uuid::from_u128(40_000);
+        let workflow_instance_id = Uuid::from_u128(40_001);
+        let task_id = Uuid::from_u128(40_002);
+        let task_instance_id = Uuid::from_u128(40_003);
+        let definition = |version, name: &str, task_name: &str| {
+            serde_json::to_value(wf::WorkflowDefinition {
+                id: workflow_id.to_string(),
+                tenant_id: Uuid::from_u128(99).to_string(),
+                namespace: "default".into(),
+                slug: "event-decoration".into(),
+                name: name.into(),
+                version,
+                tasks: vec![wf::TaskDefinition {
+                    id: task_id.to_string(),
+                    workflow_id: workflow_id.to_string(),
+                    name: task_name.into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .unwrap()
+        };
+
+        let missing = reader
+            .event_decorations(&[workflow_instance_id], &[task_instance_id])
+            .await
+            .unwrap();
+        assert!(missing.workflow_instances.is_empty());
+        assert!(missing.task_instances.is_empty());
+        assert_eq!(missing.query_count, 2);
+
+        match &writer.pool {
+            BackendPool::Postgres(pool) => {
+                for (version, name, task_name) in [
+                    (7_i64, "version seven", "definition task seven"),
+                    (8_i64, "newer version", "wrong newer task"),
+                ] {
+                    sqlx::query(
+                        "INSERT INTO workflows \
+                         (id, version, namespace, slug, name, status, content_hash, cosmetic_hash, definition, nickel_source) \
+                         VALUES ($1, $2, 'default', 'event-decoration', $3, 'Submitted', $4, $5, $6, '')",
+                    )
+                    .bind(workflow_id)
+                    .bind(version)
+                    .bind(name)
+                    .bind(format!("content-{version}"))
+                    .bind(format!("cosmetic-{version}"))
+                    .bind(definition(version, name, task_name))
+                    .execute(pool)
+                    .await
+                    .unwrap();
+                }
+                sqlx::query(
+                    "INSERT INTO workflow_instances \
+                     (id, workflow_id, name, state, instance) \
+                     VALUES ($1, $2, 'archived run', 'Completed', $3)",
+                )
+                .bind(workflow_instance_id)
+                .bind(workflow_id)
+                .bind(serde_json::json!({"workflow_version": 7}))
+                .execute(pool)
+                .await
+                .unwrap();
+                sqlx::query(
+                    "INSERT INTO task_instances \
+                     (id, workflow_instance_id, workflow_id, task_id, name, state, task_instance) \
+                     VALUES ($1, $2, $3, $4, 'archived task', 'Completed', $5)",
+                )
+                .bind(task_instance_id)
+                .bind(workflow_instance_id)
+                .bind(workflow_id)
+                .bind(task_id)
+                .bind(serde_json::json!({}))
+                .execute(pool)
+                .await
+                .unwrap();
+            }
+            BackendPool::Sqlite(pool) => {
+                for (version, name, task_name) in [
+                    (7_i64, "version seven", "definition task seven"),
+                    (8_i64, "newer version", "wrong newer task"),
+                ] {
+                    sqlx::query(
+                        "INSERT INTO workflows \
+                         (id, version, namespace, slug, name, status, content_hash, cosmetic_hash, definition, nickel_source) \
+                         VALUES (?1, ?2, 'default', 'event-decoration', ?3, 'Submitted', ?4, ?5, ?6, '')",
+                    )
+                    .bind(encode_uuid(workflow_id))
+                    .bind(version)
+                    .bind(name)
+                    .bind(format!("content-{version}"))
+                    .bind(format!("cosmetic-{version}"))
+                    .bind(encode_json(&definition(version, name, task_name)))
+                    .execute(pool)
+                    .await
+                    .unwrap();
+                }
+                sqlx::query(
+                    "INSERT INTO workflow_instances \
+                     (id, workflow_id, name, state, instance) \
+                     VALUES (?1, ?2, 'archived run', 'Completed', ?3)",
+                )
+                .bind(encode_uuid(workflow_instance_id))
+                .bind(encode_uuid(workflow_id))
+                .bind(encode_json(&serde_json::json!({"workflow_version": 7})))
+                .execute(pool)
+                .await
+                .unwrap();
+                sqlx::query(
+                    "INSERT INTO task_instances \
+                     (id, workflow_instance_id, workflow_id, task_id, name, state, task_instance) \
+                     VALUES (?1, ?2, ?3, ?4, 'archived task', 'Completed', ?5)",
+                )
+                .bind(encode_uuid(task_instance_id))
+                .bind(encode_uuid(workflow_instance_id))
+                .bind(encode_uuid(workflow_id))
+                .bind(encode_uuid(task_id))
+                .bind(encode_json(&serde_json::json!({})))
+                .execute(pool)
+                .await
+                .unwrap();
+            }
+        }
+
+        let decorated = reader
+            .event_decorations(&[workflow_instance_id], &[task_instance_id])
+            .await
+            .unwrap();
+        assert_eq!(decorated.query_count, 2);
+        assert_eq!(decorated.workflow_instances.len(), 1);
+        assert_eq!(decorated.task_instances.len(), 1);
+        assert_eq!(
+            decorated.workflow_instances[0].workflow_name.as_deref(),
+            Some("version seven")
+        );
+        assert_eq!(
+            decorated.workflow_instances[0]
+                .task_names
+                .get(&task_id)
+                .map(String::as_str),
+            Some("definition task seven")
+        );
+        assert_eq!(
+            decorated.task_instances[0].task_instance_name.as_deref(),
+            Some("archived task")
+        );
+
+        let mut many_workflows = vec![workflow_instance_id];
+        let mut many_tasks = vec![task_instance_id];
+        many_workflows.extend((50_000..50_199).map(Uuid::from_u128));
+        many_tasks.extend((60_000..60_199).map(Uuid::from_u128));
+        let many = reader
+            .event_decorations(&many_workflows, &many_tasks)
+            .await
+            .unwrap();
+        assert_eq!(many.query_count, decorated.query_count);
+        assert_eq!(many.workflow_instances, decorated.workflow_instances);
+        assert_eq!(many.task_instances, decorated.task_instances);
+
+        reader.close().await;
+        writer.close().await;
     }
 
     async fn run_laws(selection: DataPlaneSql) {
@@ -855,7 +1293,8 @@ mod tests {
             .await
             .unwrap();
         migration_pool.close().await;
-        run_laws(DataPlaneSql::Postgres { url }).await;
+        run_laws(DataPlaneSql::Postgres { url: url.clone() }).await;
+        run_decoration_laws(DataPlaneSql::Postgres { url }).await;
     }
 
     fn sqlite_url(path: &Path) -> String {
@@ -875,6 +1314,7 @@ mod tests {
             .await
             .unwrap();
         migration_pool.close().await;
-        run_laws(DataPlaneSql::Sqlite { url }).await;
+        run_laws(DataPlaneSql::Sqlite { url: url.clone() }).await;
+        run_decoration_laws(DataPlaneSql::Sqlite { url }).await;
     }
 }

@@ -1,5 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { MemoryRouter } from 'react-router-dom';
+import browserFixture from '@/test/fixtures/event-log-enrichment.json';
 import type { Event } from '@/api/client';
 import { EventsPage } from './EventsPage';
 
@@ -11,15 +14,51 @@ import { useEventTail } from '@/api/hooks';
 
 const mockTail = vi.mocked(useEventTail);
 
+
+function factsFor(eventType: string, identity: string): Event['normalized']['facts'] {
+  switch (eventType) {
+    case 'WorkflowCompleted':
+      return { kind: 'workflow_completed', workflow_instance_id: identity };
+    case 'WorkflowTriggered':
+      return { kind: 'workflow_triggered', workflow_instance_id: identity };
+    case 'TaskQueued':
+      return { kind: 'task_queued', task_instance_id: identity };
+    case 'TaskStarted':
+      return {
+        kind: 'task_started',
+        task_instance_id: identity,
+        workflow_instance_id: identity,
+        task_id: identity,
+        executor_id: identity,
+      };
+    case 'GateDispatched':
+      return { kind: 'gate_dispatched', workflow_instance_id: identity, edge_id: identity };
+    case 'GateOutcome':
+      return {
+        kind: 'gate_outcome',
+        workflow_instance_id: identity,
+        edge_id: identity,
+        signal_id: identity,
+      };
+    default:
+      return { kind: 'unknown', raw_event_type: eventType };
+  }
+}
 let seqCounter = 0;
 function ev(event_type: string, over: Partial<Event> = {}): Event {
   seqCounter += 1;
+  const id = `00000000-0000-0000-0000-${String(seqCounter).padStart(12, '0')}`;
   return {
     seq: seqCounter,
-    id: `00000000-0000-0000-0000-${String(seqCounter).padStart(12, '0')}`,
+    id,
     ts: new Date(Date.now() - 5_000).toISOString(),
     event_type,
     payload: { [event_type]: {} },
+    normalized: {
+      subject: null,
+      references: [],
+      facts: factsFor(event_type, id),
+    },
     ...over,
     server_event_code: over.server_event_code ?? `SE-${String(seqCounter).padStart(6, '0')}`,
   };
@@ -50,18 +89,65 @@ describe('EventsPage', () => {
     expect(screen.getByText('workflow completed')).toBeInTheDocument();
   });
 
-  it('category filters isolate the matching slice; Cluster filter does not exist', () => {
-    setTail([ev('WorkflowTriggered'), ev('TaskQueued'), ev('GateOutcome')]);
+  it('opens the evidence inspector from keyboard selection and preserves selected-row treatment', async () => {
+    setTail([ev('WorkflowCompleted')]);
+    const user = userEvent.setup();
+    render(<EventsPage />);
+    const row = screen.getByTestId('event-row');
+    const inspect = screen.getByRole('button', { name: /Inspect workflow completed/ });
+    inspect.focus();
+    await user.keyboard('{Enter}');
+    expect(inspect).toHaveAttribute('aria-pressed', 'true');
+    expect(row).toHaveAttribute('data-selected', 'true');
+    expect(screen.getByRole('heading', { name: 'workflow completed' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    expect(inspect).toHaveAttribute('aria-pressed', 'false');
+  });
+
+  it('renders the dense browser fixture and opens large evidence without clipping it from the inspector', () => {
+    setTail(browserFixture as unknown as Event[]);
+    render(
+      <MemoryRouter>
+        <EventsPage />
+      </MemoryRouter>,
+    );
+    expect(screen.getAllByTestId('event-row')).toHaveLength(browserFixture.length);
+    expect(screen.getByText(/Extract and reconcile every outstanding order/)).toBeInTheDocument();
+    expect(screen.getByText(/reason LivenessTimeout/)).toBeInTheDocument();
+    expect(screen.getByText(/routing alpha, very_large_value/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Inspect task completed/ }));
+    fireEvent.click(screen.getByText('Raw payload · unchanged evidence'));
+    expect(screen.getByText(/collapsed until opened/)).toBeInTheDocument();
+  });
+
+  it('category filters expose entity families and every lifecycle outcome', () => {
+    setTail([
+      ev('WorkflowTriggered'),
+      ev('TaskQueued'),
+      ev('GateOutcome'),
+      ev('WorkflowCompleted'),
+      ev('TaskFailed'),
+      ev('TaskCancelled'),
+      ev('TaskParked'),
+    ]);
     render(<EventsPage />);
     expect(screen.queryByRole('button', { name: 'Cluster' })).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Task' }));
-    const rows = screen.getAllByTestId('event-row');
-    expect(rows).toHaveLength(1);
-    expect(within(rows[0]).getByText('TaskQueued')).toBeInTheDocument();
+    const expectedCounts = {
+      Task: 4,
+      Gate: 1,
+      Success: 1,
+      Failure: 1,
+      Cancelled: 1,
+      Waiting: 1,
+    };
+    for (const [filter, count] of Object.entries(expectedCounts)) {
+      fireEvent.click(screen.getByRole('button', { name: filter }));
+      expect(screen.getAllByTestId('event-row')).toHaveLength(count);
+    }
 
     fireEvent.click(screen.getByRole('button', { name: 'All' }));
-    expect(screen.getAllByTestId('event-row')).toHaveLength(3);
+    expect(screen.getAllByTestId('event-row')).toHaveLength(7);
   });
 
   it('pause flips the tail inactive and resume re-activates it', () => {

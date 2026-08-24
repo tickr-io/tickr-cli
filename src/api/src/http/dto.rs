@@ -354,6 +354,7 @@ pub struct EventResponse {
     pub ts: String,
     pub event_type: String,
     pub payload: serde_json::Value,
+    pub normalized: super::event_normalization::NormalizedEvent,
 }
 
 /// One structure's identity for the reverse-link list: the full UUID
