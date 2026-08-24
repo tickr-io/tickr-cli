@@ -161,6 +161,7 @@ async fn spawn_api(nats: NatsClient, pool: Arc<sqlx::PgPool>, control_plane_url:
 fn live_instance(id: Uuid, workflow_id: Uuid, scheduled_at: &str) -> WorkflowInstanceResponse {
     WorkflowInstanceResponse {
         id: id.to_string(),
+        workflow_instance_code: String::new(),
         workflow_id: workflow_id.to_string(),
         workflow_version: 0,
         name: format!("live-{id}"),

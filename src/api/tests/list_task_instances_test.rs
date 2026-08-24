@@ -230,8 +230,10 @@ fn routed_task(
 ) -> TaskInstanceResponse {
     TaskInstanceResponse {
         id: id.to_string(),
+        task_instance_code: String::new(),
         task_id: task_id.to_string(),
         workflow_instance_id: workflow_instance_id.to_string(),
+        workflow_instance_code: String::new(),
         workflow_id: workflow_id.to_string(),
         name: format!("task-{task_id}"),
         task_type: "RegularTask".to_string(),
