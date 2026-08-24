@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom';
 import {
   useActivityEvent,
@@ -6,19 +6,59 @@ import {
   useActivitySignal,
   useActivitySignals,
 } from '@/api/hooks';
-import type { ActivityEvent, ActivitySignal } from '@/api/client';
+import type {
+  ActivityEvent,
+  ActivityEventQuery,
+  ActivityEventResult,
+  ActivityEventState,
+  ActivitySignal,
+  ActivitySignalQuery,
+  ActivitySignalResult,
+  ActivitySignalSourceKind,
+  ActivitySignalState,
+  ActivitySignalVariant,
+  ActivityTransport,
+} from '@/api/client';
 import { OperatorCode } from '@/components/OperatorCode';
 import { EmptyState, QueryError, TableLoading } from '@/components/QueryStates';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
 import { cn } from '@/lib/utils';
 import { useRoutedInspectorFocus } from '@/lib/routedInspector';
 
 const ACTIVITY_TAB_STORAGE_KEY = 'tickr.activity.tab';
-
+const EVENT_STATES = ['Received', 'Translating', 'Settled'] satisfies readonly ActivityEventState[];
+const EVENT_RESULTS = [
+  'Translated',
+  'Unmatched',
+  'PartiallyTranslated',
+  'Rejected',
+] satisfies readonly ActivityEventResult[];
+const TRANSPORTS = ['Http', 'Nats', 'Redis'] satisfies readonly ActivityTransport[];
+const SIGNAL_STATES = ['Minted', 'Dispatching', 'Settled'] satisfies readonly ActivitySignalState[];
+const SIGNAL_RESULTS = [
+  'Applied',
+  'NoEffect',
+  'PartiallyApplied',
+  'Failed',
+] satisfies readonly ActivitySignalResult[];
+const SIGNAL_VARIANTS = ['Trigger', 'Wakeup', 'Cancel', 'Resume'] satisfies readonly ActivitySignalVariant[];
+const SIGNAL_SOURCES = [
+  'ExternalEvent',
+  'OperatorCommand',
+  'Internal',
+] satisfies readonly ActivitySignalSourceKind[];
 
 function StateLabel({ state, result }: { state: string; result?: string | null }) {
   return (
-    <span className="rounded-full border border-border bg-muted/40 px-2 py-0.5 text-xs">
-      {result ?? state}
+    <span className="inline-flex w-fit flex-wrap items-center gap-1 rounded-full border border-border bg-muted/40 px-2 py-0.5 text-xs">
+      <span>{state}</span>
+      {result && (
+        <>
+          <span aria-hidden className="text-muted-foreground">·</span>
+          <span>{result}</span>
+        </>
+      )}
     </span>
   );
 }
@@ -32,23 +72,240 @@ function duplicateCodes(rows: Array<{ event_code?: string | null; signal_code?: 
   return counts;
 }
 
+function matchesLocalFind(values: Array<string | null | undefined>, find: string) {
+  const needle = find.trim().toLocaleLowerCase();
+  return !needle || values.some((value) => value?.toLocaleLowerCase().includes(needle));
+}
+
+function toggleSelected<T extends string>(selected: T[] | null | undefined, value: T) {
+  const current = selected ?? [];
+  return current.includes(value) ? current.filter((item) => item !== value) : [...current, value];
+}
+
+function hasFilters(filters: ActivityEventQuery | ActivitySignalQuery) {
+  return Object.entries(filters).some(
+    ([key, value]) => key !== 'cursor' && (Array.isArray(value) ? value.length > 0 : Boolean(value)),
+  );
+}
+
+function toDateTimeInput(value?: string | null) {
+  if (!value) return '';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  const local = new Date(date.getTime() - date.getTimezoneOffset() * 60_000);
+  return local.toISOString().slice(0, 16);
+}
+
+function fromDateTimeInput(value: string) {
+  return value ? new Date(value).toISOString() : undefined;
+}
+
+function FilterCheckboxes<T extends string>({
+  legend,
+  options,
+  selected,
+  onToggle,
+}: {
+  legend: string;
+  options: readonly T[];
+  selected?: T[] | null;
+  onToggle: (value: T) => void;
+}) {
+  return (
+    <fieldset className="min-w-0 space-y-2">
+      <legend className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+        {legend}
+      </legend>
+      <div className="flex flex-wrap gap-x-3 gap-y-2">
+        {options.map((option) => (
+          <label key={option} className="inline-flex min-h-8 items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              className="h-4 w-4 rounded border-input accent-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              checked={selected?.includes(option) ?? false}
+              onChange={() => onToggle(option)}
+            />
+            <span>{option}</span>
+          </label>
+        ))}
+      </div>
+    </fieldset>
+  );
+}
+
+function TimeFilters({
+  after,
+  before,
+  onAfter,
+  onBefore,
+}: {
+  after?: string | null;
+  before?: string | null;
+  onAfter: (value: string | undefined) => void;
+  onBefore: (value: string | undefined) => void;
+}) {
+  return (
+    <fieldset className="grid min-w-0 gap-3 sm:grid-cols-2">
+      <legend className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+        Occurred time
+      </legend>
+      <label className="min-w-0 text-xs font-medium text-muted-foreground">
+        After
+        <Input
+          type="datetime-local"
+          value={toDateTimeInput(after)}
+          onChange={(event) => onAfter(fromDateTimeInput(event.target.value))}
+          className="mt-1"
+        />
+      </label>
+      <label className="min-w-0 text-xs font-medium text-muted-foreground">
+        Before
+        <Input
+          type="datetime-local"
+          value={toDateTimeInput(before)}
+          onChange={(event) => onBefore(fromDateTimeInput(event.target.value))}
+          className="mt-1"
+        />
+      </label>
+    </fieldset>
+  );
+}
+
+function EventFilterPanel({
+  filters,
+  onChange,
+}: {
+  filters: ActivityEventQuery;
+  onChange: (filters: ActivityEventQuery) => void;
+}) {
+  return (
+    <div className="grid gap-5 border-t border-border px-4 py-4 lg:grid-cols-2">
+      <TimeFilters
+        after={filters.occurred_after}
+        before={filters.occurred_before}
+        onAfter={(occurred_after) => onChange({ ...filters, occurred_after })}
+        onBefore={(occurred_before) => onChange({ ...filters, occurred_before })}
+      />
+      <div className="grid gap-5 sm:grid-cols-2 lg:grid-cols-1">
+        <FilterCheckboxes
+          legend="State"
+          options={EVENT_STATES}
+          selected={filters.state}
+          onToggle={(state) => onChange({ ...filters, state: toggleSelected(filters.state, state) })}
+        />
+        <FilterCheckboxes
+          legend="Result"
+          options={EVENT_RESULTS}
+          selected={filters.result}
+          onToggle={(result) => onChange({ ...filters, result: toggleSelected(filters.result, result) })}
+        />
+        <FilterCheckboxes
+          legend="Transport"
+          options={TRANSPORTS}
+          selected={filters.transport}
+          onToggle={(transport) =>
+            onChange({ ...filters, transport: toggleSelected(filters.transport, transport) })
+          }
+        />
+      </div>
+    </div>
+  );
+}
+
+function SignalFilterPanel({
+  filters,
+  onChange,
+}: {
+  filters: ActivitySignalQuery;
+  onChange: (filters: ActivitySignalQuery) => void;
+}) {
+  return (
+    <div className="grid gap-5 border-t border-border px-4 py-4 lg:grid-cols-2">
+      <TimeFilters
+        after={filters.occurred_after}
+        before={filters.occurred_before}
+        onAfter={(occurred_after) => onChange({ ...filters, occurred_after })}
+        onBefore={(occurred_before) => onChange({ ...filters, occurred_before })}
+      />
+      <div className="grid gap-5 sm:grid-cols-2 lg:grid-cols-1">
+        <FilterCheckboxes
+          legend="State"
+          options={SIGNAL_STATES}
+          selected={filters.state}
+          onToggle={(state) => onChange({ ...filters, state: toggleSelected(filters.state, state) })}
+        />
+        <FilterCheckboxes
+          legend="Result"
+          options={SIGNAL_RESULTS}
+          selected={filters.result}
+          onToggle={(result) => onChange({ ...filters, result: toggleSelected(filters.result, result) })}
+        />
+        <FilterCheckboxes
+          legend="Variant"
+          options={SIGNAL_VARIANTS}
+          selected={filters.variant}
+          onToggle={(variant) =>
+            onChange({ ...filters, variant: toggleSelected(filters.variant, variant) })
+          }
+        />
+        <FilterCheckboxes
+          legend="Source"
+          options={SIGNAL_SOURCES}
+          selected={filters.source_kind}
+          onToggle={(source_kind) =>
+            onChange({
+              ...filters,
+              source_kind: toggleSelected(filters.source_kind, source_kind),
+            })
+          }
+        />
+      </div>
+    </div>
+  );
+}
+
+function LocalFind({
+  value,
+  onChange,
+  tab,
+}: {
+  value: string;
+  onChange: (value: string) => void;
+  tab: 'Events' | 'Signals';
+}) {
+  return (
+    <label className="block min-w-0 flex-1 text-xs font-medium text-muted-foreground">
+      Find on this page
+      <span className="ml-1 font-normal">— local to the loaded 200 rows</span>
+      <Input
+        type="search"
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+        placeholder={tab === 'Events' ? 'Event name or code' : 'Signal code'}
+        aria-label={`Find ${tab} on this page (local)`}
+        className="mt-1"
+      />
+    </label>
+  );
+}
+
 function EventRows({ rows }: { rows: ActivityEvent[] }) {
   const collisions = duplicateCodes(rows);
   return (
     <div className="divide-y divide-border" role="list" aria-label="External Events">
       {rows.map((row) => (
-        <div
+        <article
           key={row.event_id}
-          className="grid gap-2 px-4 py-3 sm:grid-cols-[minmax(11rem,1fr)_minmax(9rem,1fr)_auto]"
+          className="grid min-w-0 gap-3 px-4 py-3 sm:grid-cols-[minmax(11rem,1fr)_minmax(9rem,1fr)_auto]"
           role="listitem"
         >
           <div className="min-w-0">
             <div className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-              HTTP Trigger
+              {row.transport} Event
             </div>
             <OperatorCode code={row.event_code} uuid={row.event_id} label="Event" />
             {(collisions.get(row.event_code) ?? 0) > 1 && (
-              <div className="break-all font-mono text-[11px] text-muted-foreground">
+              <div className="break-all font-mono text-xs text-muted-foreground">
                 Duplicate code · {row.event_id}
               </div>
             )}
@@ -57,19 +314,31 @@ function EventRows({ rows }: { rows: ActivityEvent[] }) {
             <Link
               to={`/activity/events/${row.event_id}`}
               aria-label={`Open Event ${row.event_code} detail`}
-              className="block truncate rounded font-medium hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="block break-words rounded font-medium hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
-              {row.trigger_name || 'Unnamed Trigger'}
+              {row.trigger_name || 'Event name unavailable'}
             </Link>
             <time className="text-xs text-muted-foreground" dateTime={row.received_at}>
               {new Date(row.received_at).toLocaleString()}
             </time>
           </div>
           <StateLabel state={row.state} result={row.result} />
-        </div>
+        </article>
       ))}
     </div>
   );
+}
+
+function parentEventCopy(signal: ActivitySignal) {
+  if (signal.source_kind === 'OperatorCommand') return 'No parent Event — minted by an operator command.';
+  if (signal.source_kind === 'Internal') return 'No parent Event — minted by an internal release.';
+  return 'External Event relation unavailable.';
+}
+
+function effectProgress(signal: ActivitySignal) {
+  if (signal.result === 'NoEffect') return 'Settled with zero effects.';
+  if (signal.expected_effect_count == null) return 'Effect evidence unavailable.';
+  return `${signal.applied_effect_count} of ${signal.expected_effect_count} effects applied.`;
 }
 
 function SignalRows({ rows }: { rows: ActivitySignal[] }) {
@@ -77,14 +346,14 @@ function SignalRows({ rows }: { rows: ActivitySignal[] }) {
   return (
     <div className="divide-y divide-border" role="list" aria-label="Signals">
       {rows.map((row) => (
-        <div
+        <article
           key={row.signal_id}
-          className="grid gap-2 px-4 py-3 sm:grid-cols-[minmax(11rem,1fr)_minmax(9rem,1fr)_auto]"
+          className="grid min-w-0 gap-3 px-4 py-3 sm:grid-cols-[minmax(11rem,1fr)_minmax(9rem,1fr)_auto]"
           role="listitem"
         >
           <div className="min-w-0">
             <div className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-              Trigger Signal
+              {row.variant} · {row.source_kind}
             </div>
             <OperatorCode code={row.signal_code} uuid={row.signal_id} label="Signal" />
             <Link
@@ -95,7 +364,7 @@ function SignalRows({ rows }: { rows: ActivitySignal[] }) {
               Open Signal detail
             </Link>
             {(collisions.get(row.signal_code) ?? 0) > 1 && (
-              <div className="break-all font-mono text-[11px] text-muted-foreground">
+              <div className="break-all font-mono text-xs text-muted-foreground">
                 Duplicate code · {row.signal_id}
               </div>
             )}
@@ -112,14 +381,79 @@ function SignalRows({ rows }: { rows: ActivitySignal[] }) {
                 </Link>
               </div>
             ) : (
-              <span className="text-muted-foreground">Event relation unavailable</span>
+              <span className="text-muted-foreground">{parentEventCopy(row)}</span>
             )}
+            <div className="mt-1 text-xs text-muted-foreground">{effectProgress(row)}</div>
           </div>
           <StateLabel state={row.state} result={row.result} />
-        </div>
+        </article>
       ))}
     </div>
   );
+}
+
+function PayloadEvidence({
+  availability,
+  payload,
+  transport,
+}: {
+  availability: ActivityEvent['payload_availability'];
+  payload: unknown;
+  transport: ActivityTransport;
+}) {
+  const [revealed, setRevealed] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const retained = typeof payload === 'string' ? payload : payload == null ? null : JSON.stringify(payload, null, 2);
+
+  if (availability === 'Unavailable') {
+    return (
+      <p className="break-words text-sm text-muted-foreground">
+        Raw {transport} payload is unavailable at read time. Captures and result bytes are not raw
+        payload and are not shown here.
+      </p>
+    );
+  }
+
+  if (retained == null) {
+    return (
+      <p className="text-sm text-muted-foreground">
+        Payload retention is reported available, but no retained bytes were returned.
+      </p>
+    );
+  }
+
+  return (
+    <div className="space-y-2">
+      <Button type="button" size="sm" variant="outline" onClick={() => setRevealed((value) => !value)} aria-expanded={revealed}>
+        {revealed ? 'Hide raw payload' : 'Reveal raw payload'}
+      </Button>
+      {revealed && (
+        <div className="min-w-0 space-y-2">
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            onClick={() => {
+              void navigator.clipboard?.writeText(retained);
+              setCopied(true);
+              window.setTimeout(() => setCopied(false), 1_500);
+            }}
+          >
+            {copied ? 'Raw payload copied' : 'Copy raw payload'}
+          </Button>
+          <pre className="max-w-full overflow-x-auto whitespace-pre-wrap break-all rounded-md border border-border bg-muted/40 p-3 text-xs">
+            {retained}
+          </pre>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function noSignalCopy(event: ActivityEvent) {
+  if (event.state !== 'Settled') return 'Translation is still processing; no child Signal is recorded yet.';
+  if (event.result === 'Rejected') return 'This Event was rejected before a Signal could be minted.';
+  return 'The child Signal relation is missing from the recorded Activity history.';
 }
 
 function EventInspector({ eventId, onClose }: { eventId: string; onClose: () => void }) {
@@ -127,7 +461,7 @@ function EventInspector({ eventId, onClose }: { eventId: string; onClose: () => 
   const closeButtonRef = useRoutedInspectorFocus(onClose);
   return (
     <aside
-      className="fixed inset-0 z-40 overflow-y-auto bg-background p-5 md:static md:z-auto md:max-h-[calc(100vh-8rem)] md:rounded-lg md:border md:border-border md:bg-card"
+      className="fixed inset-0 z-40 min-w-0 overflow-y-auto bg-background p-5 md:static md:z-auto md:max-h-[calc(100vh-8rem)] md:rounded-lg md:border md:border-border md:bg-card"
       aria-label="External Event detail"
       aria-modal="false"
       role="dialog"
@@ -145,61 +479,74 @@ function EventInspector({ eventId, onClose }: { eventId: string; onClose: () => 
       ) : error ? (
         <QueryError error={error} />
       ) : data ? (
-        <div className="space-y-5">
+        <div className="min-w-0 space-y-5">
           <div>
             <div className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-              HTTP Trigger Event
+              {data.event.transport} Event
             </div>
             <OperatorCode code={data.event.event_code} uuid={data.event.event_id} label="Event" />
+            <div className="mt-2"><StateLabel state={data.event.state} result={data.event.result} /></div>
           </div>
-          <dl className="grid gap-3 text-sm">
+          <dl className="grid min-w-0 gap-3 text-sm sm:grid-cols-2 md:grid-cols-1">
             <div>
-              <dt className="text-muted-foreground">State</dt>
-              <dd>{data.event.result ?? data.event.state}</dd>
+              <dt className="text-muted-foreground">Name</dt>
+              <dd className="break-words">{data.event.trigger_name || 'Unavailable'}</dd>
             </div>
-            {data.event.rejection_reason && (
-              <div>
-                <dt className="text-muted-foreground">Rejection</dt>
-                <dd>{data.event.rejection_reason}</dd>
-              </div>
-            )}
+            <div>
+              <dt className="text-muted-foreground">Transport</dt>
+              <dd>{data.event.transport}</dd>
+            </div>
             <div>
               <dt className="text-muted-foreground">Received</dt>
               <dd>{new Date(data.event.received_at).toLocaleString()}</dd>
             </div>
-            <div>
-              <dt className="text-muted-foreground">Payload</dt>
-              <dd>
-                Unavailable after processing. Declared captures are retained separately and are not
-                the raw HTTP payload.
-              </dd>
-            </div>
+            {data.event.idempotency_key && (
+              <div>
+                <dt className="text-muted-foreground">Idempotency key</dt>
+                <dd className="break-all font-mono text-xs">{data.event.idempotency_key}</dd>
+              </div>
+            )}
+            {data.event.rejection_reason && (
+              <div>
+                <dt className="text-muted-foreground">Rejection reason</dt>
+                <dd>{data.event.rejection_reason}</dd>
+              </div>
+            )}
           </dl>
-          <section>
-            <h2 className="mb-2 text-sm font-semibold">Trigger Signal</h2>
+          <section className="min-w-0">
+            <h2 className="mb-2 text-sm font-semibold">Raw payload</h2>
+            <PayloadEvidence
+              availability={data.event.payload_availability}
+              payload={data.payload}
+              transport={data.event.transport}
+            />
+          </section>
+          <section className="min-w-0">
+            <h2 className="mb-2 text-sm font-semibold">Child Signals</h2>
             {data.signals.length === 0 ? (
-              <p className="text-sm text-muted-foreground">No Signal relation is recorded.</p>
+              <p className="text-sm text-muted-foreground">{noSignalCopy(data.event)}</p>
             ) : (
               <div className="space-y-2">
                 {data.signals.map((signal) => (
-                  <div
-                    key={signal.signal_id}
-                    className="rounded border border-border p-3"
-                  >
-                    <OperatorCode
-                      code={signal.signal_code}
-                      uuid={signal.signal_id}
-                      label="Signal"
-                    />
+                  <div key={signal.signal_id} className="min-w-0 rounded border border-border p-3">
+                    <div className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+                      {signal.variant} · {signal.source_kind}
+                    </div>
+                    <OperatorCode code={signal.signal_code} uuid={signal.signal_id} label="Signal" />
                     <Link
                       to={`/activity/signals/${signal.signal_id}`}
                       className="mt-1 block w-fit rounded text-xs font-medium hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     >
                       Open Signal detail
                     </Link>
-                    <div className="mt-1 text-xs text-muted-foreground">
-                      {signal.result ?? signal.state}
-                    </div>
+                    <div className="mt-2"><StateLabel state={signal.state} result={signal.result} /></div>
+                    <p className="mt-2 text-xs text-muted-foreground">
+                      {signal.result === 'NoEffect'
+                        ? 'Settled with zero effects.'
+                        : signal.expected_effect_count == null
+                          ? 'Effect evidence unavailable.'
+                          : `${signal.applied_effect_count} of ${signal.expected_effect_count} effects applied.`}
+                    </p>
                   </div>
                 ))}
               </div>
@@ -211,12 +558,19 @@ function EventInspector({ eventId, onClose }: { eventId: string; onClose: () => 
   );
 }
 
+function noEffectsCopy(signal: ActivitySignal) {
+  if (signal.result === 'NoEffect') return 'Settled with zero effects; no target was affected.';
+  if (signal.state !== 'Settled') return 'Application evidence has not settled; effect relations may still arrive.';
+  if (signal.expected_effect_count == null) return 'Effect evidence is unavailable for this Signal.';
+  return 'Expected effect relations are missing from the recorded Activity history.';
+}
+
 function SignalInspector({ signalId, onClose }: { signalId: string; onClose: () => void }) {
   const { data, isLoading, error } = useActivitySignal(signalId);
   const closeButtonRef = useRoutedInspectorFocus(onClose);
   return (
     <aside
-      className="fixed inset-0 z-40 overflow-y-auto bg-background p-5 md:static md:z-auto md:max-h-[calc(100vh-8rem)] md:rounded-lg md:border md:border-border md:bg-card"
+      className="fixed inset-0 z-40 min-w-0 overflow-y-auto bg-background p-5 md:static md:z-auto md:max-h-[calc(100vh-8rem)] md:rounded-lg md:border md:border-border md:bg-card"
       aria-label="Signal detail"
       aria-modal="false"
       role="dialog"
@@ -234,29 +588,31 @@ function SignalInspector({ signalId, onClose }: { signalId: string; onClose: () 
       ) : error ? (
         <QueryError error={error} />
       ) : data ? (
-        <div className="space-y-5">
+        <div className="min-w-0 space-y-5">
           <div>
             <div className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-              Trigger Signal
+              {data.signal.variant} Signal
             </div>
-            <OperatorCode
-              code={data.signal.signal_code}
-              uuid={data.signal.signal_id}
-              label="Signal"
-            />
-            <div className="mt-2">
-              <StateLabel state={data.signal.state} result={data.signal.result} />
-            </div>
+            <OperatorCode code={data.signal.signal_code} uuid={data.signal.signal_id} label="Signal" />
+            <div className="mt-2"><StateLabel state={data.signal.state} result={data.signal.result} /></div>
           </div>
-          <section>
-            <h2 className="mb-2 text-sm font-semibold">External Event</h2>
+          <dl className="grid min-w-0 gap-3 text-sm sm:grid-cols-2 md:grid-cols-1">
+            <div><dt className="text-muted-foreground">Variant</dt><dd>{data.signal.variant}</dd></div>
+            <div><dt className="text-muted-foreground">Source</dt><dd>{data.signal.source_kind}</dd></div>
+            <div>
+              <dt className="text-muted-foreground">Minted</dt>
+              <dd>{new Date(data.signal.minted_at).toLocaleString()}</dd>
+            </div>
+            <div>
+              <dt className="text-muted-foreground">Effect evidence</dt>
+              <dd>{effectProgress(data.signal)}</dd>
+            </div>
+          </dl>
+          <section className="min-w-0">
+            <h2 className="mb-2 text-sm font-semibold">Parent Event</h2>
             {data.signal.event_id && data.signal.event_code ? (
               <div className="space-y-1">
-                <OperatorCode
-                  code={data.signal.event_code}
-                  uuid={data.signal.event_id}
-                  label="Event"
-                />
+                <OperatorCode code={data.signal.event_code} uuid={data.signal.event_id} label="Event" />
                 <Link
                   to={`/activity/events/${data.signal.event_id}`}
                   className="block w-fit rounded text-xs font-medium hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -265,38 +621,82 @@ function SignalInspector({ signalId, onClose }: { signalId: string; onClose: () 
                 </Link>
               </div>
             ) : (
-              <p className="text-sm text-muted-foreground">Event relation unavailable.</p>
+              <p className="text-sm text-muted-foreground">{parentEventCopy(data.signal)}</p>
             )}
           </section>
-          <section>
+          <section className="min-w-0">
             <h2 className="mb-2 text-sm font-semibold">Effects</h2>
             {data.effects.length === 0 ? (
-              <p className="text-sm text-muted-foreground">
-                No effect relation is recorded yet. The Signal may still be processing.
-              </p>
+              <p className="text-sm text-muted-foreground">{noEffectsCopy(data.signal)}</p>
             ) : (
               <div className="space-y-3">
-                {data.effects.map((effect) => (
-                  <div
-                    key={effect.workflow_instance_id}
-                    className="space-y-2 rounded border border-border p-3"
+                {data.effects.map((effect, index) => (
+                  <article
+                    key={`${effect.kind}:${effect.target ?? ''}:${effect.workflow_instance_id ?? ''}:${effect.server_event_id ?? ''}:${index}`}
+                    className="min-w-0 space-y-3 border-l-2 border-border pl-3"
                   >
-                    <div className="space-y-1">
-                      <OperatorCode
-                        code={effect.workflow_instance_code}
-                        uuid={effect.workflow_instance_id}
-                        label="Workflow instance"
-                      />
-                      {effect.workflow_id && (
-                        <Link
-                          to={`/workflows/${effect.workflow_id}/instances/${effect.workflow_instance_id}`}
-                          className="block w-fit rounded text-xs font-medium hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                        >
-                          Open Workflow instance
-                        </Link>
-                      )}
+                    <div>
+                      <div className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+                        {effect.kind}
+                      </div>
+                      <dl className="mt-1 grid min-w-0 gap-2 text-sm">
+                        {effect.target_kind && (
+                          <div>
+                            <dt className="text-xs text-muted-foreground">Target kind</dt>
+                            <dd>{effect.target_kind}</dd>
+                          </div>
+                        )}
+                        {effect.target_id ? (
+                          <div>
+                            <dt className="text-xs text-muted-foreground">Target</dt>
+                            <dd>
+                              <OperatorCode
+                                code={effect.target ?? effect.target_kind ?? 'Target'}
+                                uuid={effect.target_id}
+                                label={`${effect.target_kind ?? 'Effect'} target`}
+                              />
+                            </dd>
+                          </div>
+                        ) : effect.target ? (
+                          <div>
+                            <dt className="text-xs text-muted-foreground">Target</dt>
+                            <dd className="break-all">{effect.target}</dd>
+                          </div>
+                        ) : null}
+                        {effect.edge_id && effect.edge_id !== effect.target_id && (
+                          <div>
+                            <dt className="text-xs text-muted-foreground">Edge UUID</dt>
+                            <dd className="break-all font-mono text-xs">{effect.edge_id}</dd>
+                          </div>
+                        )}
+                        {effect.authoritative_evidence_count != null && (
+                          <div>
+                            <dt className="text-xs text-muted-foreground">Authoritative evidence</dt>
+                            <dd>{effect.authoritative_evidence_count}</dd>
+                          </div>
+                        )}
+                      </dl>
                     </div>
-                    {effect.server_event_id && effect.server_event_code && (
+                    {effect.workflow_instance_id && effect.workflow_instance_code && (
+                      <div className="space-y-1">
+                        <OperatorCode
+                          code={effect.workflow_instance_code}
+                          uuid={effect.workflow_instance_id}
+                          label="Workflow instance"
+                        />
+                        {effect.workflow_id ? (
+                          <Link
+                            to={`/workflows/${effect.workflow_id}/instances/${effect.workflow_instance_id}`}
+                            className="block w-fit rounded text-xs font-medium hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                          >
+                            Open Workflow instance
+                          </Link>
+                        ) : (
+                          <p className="text-xs text-muted-foreground">Workflow route unavailable.</p>
+                        )}
+                      </div>
+                    )}
+                    {effect.server_event_id && effect.server_event_code ? (
                       <div className="space-y-1">
                         <OperatorCode
                           code={effect.server_event_code}
@@ -309,9 +709,26 @@ function SignalInspector({ signalId, onClose }: { signalId: string; onClose: () 
                         >
                           Open Server Event
                         </Link>
+                        {effect.server_event_occurred_at && (
+                          <time
+                            className="block text-xs text-muted-foreground"
+                            dateTime={effect.server_event_occurred_at}
+                          >
+                            Applied {new Date(effect.server_event_occurred_at).toLocaleString()}
+                          </time>
+                        )}
                       </div>
+                    ) : (
+                      <p className="text-xs text-muted-foreground">
+                        {data.signal.state === 'Settled'
+                          ? 'Applying Server Event unavailable.'
+                          : 'Applying Server Event is not recorded yet.'}
+                      </p>
                     )}
-                  </div>
+                    <time className="block text-xs text-muted-foreground" dateTime={effect.observed_at}>
+                      Activity observed {new Date(effect.observed_at).toLocaleString()}
+                    </time>
+                  </article>
                 ))}
               </div>
             )}
@@ -327,17 +744,40 @@ export function ActivityPage() {
   const navigate = useNavigate();
   const location = useLocation();
   const signalsTab = location.pathname.startsWith('/activity/signals');
+  const [eventFilters, setEventFilters] = useState<ActivityEventQuery>({});
+  const [signalFilters, setSignalFilters] = useState<ActivitySignalQuery>({});
   const [eventCursors, setEventCursors] = useState<Array<string | undefined>>([undefined]);
   const [signalCursors, setSignalCursors] = useState<Array<string | undefined>>([undefined]);
+  const [eventFind, setEventFind] = useState('');
+  const [signalFind, setSignalFind] = useState('');
   const eventCursor = eventCursors[eventCursors.length - 1];
   const signalCursor = signalCursors[signalCursors.length - 1];
-  const events = useActivityEvents(eventCursor, { enabled: !signalsTab });
-  const signals = useActivitySignals(signalCursor, { enabled: signalsTab });
+  const eventQuery = useMemo(
+    () => ({ ...eventFilters, ...(eventCursor ? { cursor: eventCursor } : {}) }),
+    [eventCursor, eventFilters],
+  );
+  const signalQuery = useMemo(
+    () => ({ ...signalFilters, ...(signalCursor ? { cursor: signalCursor } : {}) }),
+    [signalCursor, signalFilters],
+  );
+  const events = useActivityEvents(eventQuery, { enabled: !signalsTab });
+  const signals = useActivitySignals(signalQuery, { enabled: signalsTab });
   const detailOpen = !!eventId || !!signalId;
   const page = signalsTab ? signals.data : events.data;
   const loading = signalsTab ? signals.isLoading : events.isLoading;
   const error = signalsTab ? signals.error : events.error;
   const cursorDepth = signalsTab ? signalCursors.length : eventCursors.length;
+  const currentFilters = signalsTab ? signalFilters : eventFilters;
+  const currentFind = signalsTab ? signalFind : eventFind;
+  const filteredEvents = useMemo(
+    () => events.data?.items.filter((row) => matchesLocalFind([row.event_code, row.trigger_name], eventFind)) ?? [],
+    [eventFind, events.data?.items],
+  );
+  const filteredSignals = useMemo(
+    () => signals.data?.items.filter((row) => matchesLocalFind([row.signal_code], signalFind)) ?? [],
+    [signalFind, signals.data?.items],
+  );
+  const visibleRows = signalsTab ? filteredSignals.length : filteredEvents.length;
   const closeEvent = useCallback(() => navigate('/activity/events'), [navigate]);
   const closeSignal = useCallback(() => navigate('/activity/signals'), [navigate]);
 
@@ -345,38 +785,46 @@ export function ActivityPage() {
     sessionStorage.setItem(ACTIVITY_TAB_STORAGE_KEY, signalsTab ? 'signals' : 'events');
   }, [signalsTab]);
 
+  const changeEventFilters = (next: ActivityEventQuery) => {
+    setEventCursors([undefined]);
+    setEventFilters(next);
+  };
+  const changeSignalFilters = (next: ActivitySignalQuery) => {
+    setSignalCursors([undefined]);
+    setSignalFilters(next);
+  };
   const showOlder = () => {
     if (!page?.next_cursor) return;
-    if (signalsTab) {
-      setSignalCursors((current) => [...current, page.next_cursor ?? undefined]);
-    } else {
-      setEventCursors((current) => [...current, page.next_cursor ?? undefined]);
-    }
+    if (signalsTab) setSignalCursors((current) => [...current, page.next_cursor ?? undefined]);
+    else setEventCursors((current) => [...current, page.next_cursor ?? undefined]);
+  };
+  const showNewer = () => {
+    if (signalsTab) setSignalCursors((current) => current.slice(0, -1));
+    else setEventCursors((current) => current.slice(0, -1));
   };
 
-  const showNewer = () => {
-    if (signalsTab) {
-      setSignalCursors((current) => current.slice(0, -1));
-    } else {
-      setEventCursors((current) => current.slice(0, -1));
-    }
-  };
+  const authoritativeEmpty = page?.items.length === 0;
+  const localEmpty = !authoritativeEmpty && visibleRows === 0;
+  const filtersActive = hasFilters(currentFilters);
 
   return (
-    <div className={cn('grid gap-5', detailOpen && 'md:grid-cols-[minmax(0,1fr)_26rem]')}>
+    <div className={cn('grid min-w-0 gap-5', detailOpen && 'md:grid-cols-[minmax(0,1fr)_26rem]')}>
       <main className={cn('min-w-0 space-y-5', detailOpen && 'hidden md:block')}>
         <header>
           <h1 className="text-2xl font-semibold tracking-tight">Activity</h1>
           <p className="text-sm text-muted-foreground">
-            Forward-only external Event and Signal lineage from{' '}
-            {page?.history_started_at ? new Date(page.history_started_at).toLocaleString() : 'the migration boundary'}.
+            Forward-only Event and Signal lineage from{' '}
+            {page?.history_started_at
+              ? new Date(page.history_started_at).toLocaleString()
+              : 'the Activity history boundary'}.
           </p>
         </header>
-        <nav className="flex gap-1 border-b border-border" aria-label="Activity tabs">
+        <nav className="flex gap-1 overflow-x-auto border-b border-border" aria-label="Activity tabs">
           <Link
             to="/activity/events"
+            aria-current={signalsTab ? undefined : 'page'}
             className={cn(
-              'border-b-2 px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+              'shrink-0 border-b-2 px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
               signalsTab ? 'border-transparent text-muted-foreground' : 'border-primary font-medium',
             )}
           >
@@ -384,49 +832,77 @@ export function ActivityPage() {
           </Link>
           <Link
             to="/activity/signals"
+            aria-current={signalsTab ? 'page' : undefined}
             className={cn(
-              'border-b-2 px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+              'shrink-0 border-b-2 px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
               signalsTab ? 'border-primary font-medium' : 'border-transparent text-muted-foreground',
             )}
           >
             Signals
           </Link>
         </nav>
-        <section className="overflow-hidden rounded-lg border border-border bg-card">
+        <section className="min-w-0 overflow-hidden rounded-lg border border-border bg-card" aria-label={`${signalsTab ? 'Signal' : 'External Event'} Activity`}>
+          <div className="flex min-w-0 flex-col gap-3 p-4 sm:flex-row sm:items-end">
+            <LocalFind
+              value={currentFind}
+              onChange={signalsTab ? setSignalFind : setEventFind}
+              tab={signalsTab ? 'Signals' : 'Events'}
+            />
+            <Button
+              type="button"
+              variant="outline"
+              disabled={!filtersActive}
+              onClick={() => signalsTab ? changeSignalFilters({}) : changeEventFilters({})}
+            >
+              Clear server filters
+            </Button>
+          </div>
+          <details>
+            <summary className="cursor-pointer border-t border-border px-4 py-3 text-sm font-medium hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
+              Server filters{filtersActive ? ' · active' : ''}
+            </summary>
+            {signalsTab ? (
+              <SignalFilterPanel filters={signalFilters} onChange={changeSignalFilters} />
+            ) : (
+              <EventFilterPanel filters={eventFilters} onChange={changeEventFilters} />
+            )}
+          </details>
           {error ? (
-            <div className="p-6"><QueryError error={error} /></div>
+            <div className="border-t border-border p-6"><QueryError error={error} /></div>
           ) : loading ? (
-            <div className="p-4"><TableLoading rows={8} cols={3} /></div>
-          ) : signalsTab && signals.data?.items.length === 0 ? (
-            <EmptyState title="No Signals yet" description="Trigger Signals appear after accepted HTTP Events." />
-          ) : !signalsTab && events.data?.items.length === 0 ? (
-            <EmptyState title="No External Events yet" description="Activity is authoritative from the displayed history boundary." />
-          ) : signalsTab && signals.data ? (
-            <SignalRows rows={signals.data.items} />
-          ) : events.data ? (
-            <EventRows rows={events.data.items} />
-          ) : null}
-          {page && cursorDepth > 1 && (
-            <button
-              type="button"
-              onClick={showNewer}
-              className="m-3 rounded border border-border px-3 py-1.5 text-sm hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              Newer
-            </button>
-          )}
-          {page?.next_cursor && (
-            <button
-              type="button"
-              onClick={showOlder}
-              className="m-3 rounded border border-border px-3 py-1.5 text-sm hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              Older
-            </button>
+            <div className="border-t border-border p-4"><TableLoading rows={8} cols={3} /></div>
+          ) : authoritativeEmpty ? (
+            <div className="border-t border-border">
+              <EmptyState
+                title={filtersActive ? `No ${signalsTab ? 'Signals' : 'External Events'} match these filters` : `No ${signalsTab ? 'Signals' : 'External Events'} recorded`}
+                description={filtersActive ? 'Clear or broaden the server filters. This is an authoritative zero-match snapshot.' : 'Activity is forward-only from the displayed history boundary; earlier activity is not reconstructed.'}
+              />
+            </div>
+          ) : localEmpty ? (
+            <div className="border-t border-border">
+              <EmptyState
+                title="No loaded rows match Find on this page"
+                description="This search is local to names and codes in the current loaded page. Clear it or navigate to another snapshot page."
+              />
+            </div>
+          ) : signalsTab ? (
+            <SignalRows rows={filteredSignals} />
+          ) : (
+            <EventRows rows={filteredEvents} />
           )}
           {page && (
-            <div className="border-t border-border px-4 py-2 text-xs text-muted-foreground">
-              {page.matching_count} records in this snapshot
+            <div className="flex min-w-0 flex-col gap-2 border-t border-border px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="text-xs text-muted-foreground" role="status" aria-live="polite">
+                {visibleRows} loaded rows shown · {page.matching_count} records in this stable snapshot
+              </div>
+              <nav className="flex gap-2" aria-label="Activity snapshot pages">
+                <Button type="button" size="sm" variant="outline" onClick={showNewer} disabled={cursorDepth <= 1}>
+                  Newer
+                </Button>
+                <Button type="button" size="sm" variant="outline" onClick={showOlder} disabled={!page.next_cursor}>
+                  Older
+                </Button>
+              </nav>
             </div>
           )}
         </section>

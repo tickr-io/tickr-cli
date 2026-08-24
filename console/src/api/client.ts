@@ -47,6 +47,19 @@ export type ActivityEventsPage = components['schemas']['ActivityEventsPageRespon
 export type ActivitySignalsPage = components['schemas']['ActivitySignalsPageResponse'];
 export type ActivityEventDetail = components['schemas']['ActivityEventDetailResponse'];
 export type ActivitySignalDetail = components['schemas']['ActivitySignalDetailResponse'];
+export type ActivityEventState = components['schemas']['ActivityEventState'];
+export type ActivityEventResult = components['schemas']['ActivityEventResult'];
+export type ActivityTransport = components['schemas']['ActivityTransport'];
+export type ActivitySignalState = components['schemas']['ActivitySignalState'];
+export type ActivitySignalResult = components['schemas']['ActivitySignalResult'];
+export type ActivitySignalVariant = components['schemas']['ActivitySignalVariant'];
+export type ActivitySignalSourceKind = components['schemas']['ActivitySignalSourceKind'];
+export type ActivityEventQuery = NonNullable<
+  paths['/api/activity/events']['get']['parameters']['query']
+>;
+export type ActivitySignalQuery = NonNullable<
+  paths['/api/activity/signals']['get']['parameters']['query']
+>;
 
 export class ApiError extends Error {
   status: number;

@@ -728,6 +728,12 @@ async fn file_backed_crash_boundaries_recover_with_stable_effect_identities() {
         .await
         .unwrap(),
     );
+    let trigger_signal_id = writer
+        .replay_lifecycle(replay_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .signal_id;
     writer.close().await;
 
     // Crash before effects but after lease commit. Restart cannot race the live
@@ -832,6 +838,57 @@ async fn file_backed_crash_boundaries_recover_with_stable_effect_identities() {
     .await
     .unwrap();
     writer.close().await;
+    let reader = factory.open_read_only().await.unwrap();
+    let trigger_activity = reader
+        .activity_signal(trigger_signal_id)
+        .await
+        .unwrap()
+        .expect("replay Trigger Activity survives every drive boundary");
+    assert_eq!(trigger_activity.event_id, None);
+    assert_eq!(trigger_activity.variant, "Trigger");
+    assert_eq!(trigger_activity.source_kind, "OperatorCommand");
+    assert_eq!(trigger_activity.state, "Dispatching");
+    assert_eq!(trigger_activity.result, None);
+    assert_eq!(trigger_activity.expected_effect_count, Some(1));
+    let resume_signal_id = Uuid::new_v5(&replay_id, b"release");
+    let resume_activity = reader
+        .activity_signal(resume_signal_id)
+        .await
+        .unwrap()
+        .expect("deterministic replay release Activity");
+    assert_eq!(resume_activity.event_id, None);
+    assert_eq!(resume_activity.variant, "Resume");
+    assert_eq!(resume_activity.source_kind, "Internal");
+    assert_eq!(resume_activity.state, "Dispatching");
+    assert_eq!(resume_activity.result, None);
+    assert_eq!(resume_activity.expected_effect_count, Some(1));
+    let activity = reader.activity_signals_page(None, None, 10).await.unwrap();
+    assert_eq!(activity.matching_count, 2);
+    assert_eq!(
+        activity
+            .items
+            .iter()
+            .map(|row| row.signal_id)
+            .collect::<HashSet<_>>(),
+        HashSet::from([trigger_signal_id, resume_signal_id])
+    );
+    assert_eq!(
+        reader
+            .activity_effects(trigger_signal_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        reader
+            .activity_effects(resume_signal_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    reader.close().await;
 
     let effects = effects.lock().await;
     let trigger_ids = effects

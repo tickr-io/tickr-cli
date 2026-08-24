@@ -1,7 +1,27 @@
 components:
   schemas:
+    ActivityEffectKind:
+      enum:
+      - Trigger
+      - GateOutcome
+      - Cancel
+      - ReplayTrigger
+      - ReplayResume
+      type: string
     ActivityEffectResponse:
       properties:
+        authoritative_evidence_count:
+          format: int64
+          type:
+          - integer
+          - 'null'
+        edge_id:
+          format: uuid
+          type:
+          - string
+          - 'null'
+        kind:
+          $ref: '#/components/schemas/ActivityEffectKind'
         observed_at:
           type: string
         server_event_code:
@@ -13,21 +33,49 @@ components:
           type:
           - string
           - 'null'
+        server_event_occurred_at:
+          type:
+          - string
+          - 'null'
+        target:
+          type:
+          - string
+          - 'null'
+        target_id:
+          format: uuid
+          type:
+          - string
+          - 'null'
+        target_kind:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/ActivityEffectTargetKind'
         workflow_id:
           format: uuid
           type:
           - string
           - 'null'
         workflow_instance_code:
-          type: string
+          type:
+          - string
+          - 'null'
         workflow_instance_id:
           format: uuid
-          type: string
+          type:
+          - string
+          - 'null'
       required:
-      - workflow_instance_id
-      - workflow_instance_code
+      - kind
       - observed_at
       type: object
+    ActivityEffectTargetKind:
+      enum:
+      - Workflow
+      - WorkflowInstance
+      - Edge
+      - ByTag
+      - ReplayRun
+      type: string
     ActivityEventDetailResponse:
       properties:
         event:
@@ -128,6 +176,7 @@ components:
       - WorkflowNotFound
       - InputValidation
       - CaptureExtraction
+      - TranslationRejected
       type: string
     ActivitySignalDetailResponse:
       properties:
@@ -143,6 +192,14 @@ components:
       type: object
     ActivitySignalRefResponse:
       properties:
+        applied_effect_count:
+          format: int64
+          type: integer
+        expected_effect_count:
+          format: int64
+          type:
+          - integer
+          - 'null'
         result:
           oneOf:
           - type: 'null'
@@ -152,12 +209,19 @@ components:
         signal_id:
           format: uuid
           type: string
+        source_kind:
+          $ref: '#/components/schemas/ActivitySignalSourceKind'
         state:
           $ref: '#/components/schemas/ActivitySignalState'
+        variant:
+          $ref: '#/components/schemas/ActivitySignalVariant'
       required:
       - signal_id
       - signal_code
       - state
+      - variant
+      - source_kind
+      - applied_effect_count
       type: object
     ActivitySignalResponse:
       properties:
@@ -214,6 +278,8 @@ components:
     ActivitySignalSourceKind:
       enum:
       - ExternalEvent
+      - OperatorCommand
+      - Internal
       type: string
     ActivitySignalState:
       enum:
@@ -224,6 +290,9 @@ components:
     ActivitySignalVariant:
       enum:
       - Trigger
+      - Wakeup
+      - Cancel
+      - Resume
       type: string
     ActivitySignalsPageResponse:
       properties:
@@ -248,6 +317,8 @@ components:
     ActivityTransport:
       enum:
       - Http
+      - Nats
+      - Redis
       type: string
     AppliedPatchView:
       properties:
@@ -3008,9 +3079,40 @@ paths:
         name: cursor
         required: false
         schema:
-          type:
-          - string
-          - 'null'
+          type: string
+      - in: query
+        name: occurred_after
+        required: false
+        schema:
+          format: date-time
+          type: string
+      - in: query
+        name: occurred_before
+        required: false
+        schema:
+          format: date-time
+          type: string
+      - in: query
+        name: state
+        required: false
+        schema:
+          items:
+            $ref: '#/components/schemas/ActivityEventState'
+          type: array
+      - in: query
+        name: result
+        required: false
+        schema:
+          items:
+            $ref: '#/components/schemas/ActivityEventResult'
+          type: array
+      - in: query
+        name: transport
+        required: false
+        schema:
+          items:
+            $ref: '#/components/schemas/ActivityTransport'
+          type: array
       responses:
         '200':
           content:
@@ -3056,9 +3158,47 @@ paths:
         name: cursor
         required: false
         schema:
-          type:
-          - string
-          - 'null'
+          type: string
+      - in: query
+        name: occurred_after
+        required: false
+        schema:
+          format: date-time
+          type: string
+      - in: query
+        name: occurred_before
+        required: false
+        schema:
+          format: date-time
+          type: string
+      - in: query
+        name: state
+        required: false
+        schema:
+          items:
+            $ref: '#/components/schemas/ActivitySignalState'
+          type: array
+      - in: query
+        name: result
+        required: false
+        schema:
+          items:
+            $ref: '#/components/schemas/ActivitySignalResult'
+          type: array
+      - in: query
+        name: variant
+        required: false
+        schema:
+          items:
+            $ref: '#/components/schemas/ActivitySignalVariant'
+          type: array
+      - in: query
+        name: source_kind
+        required: false
+        schema:
+          items:
+            $ref: '#/components/schemas/ActivitySignalSourceKind'
+          type: array
       responses:
         '200':
           content:

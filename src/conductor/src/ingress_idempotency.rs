@@ -31,12 +31,42 @@ enum ProducerPhase {
     Rejected { reason: String },
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum IngressRejectionReason {
+    WorkflowNotFound,
+    InputValidation,
+    CaptureExtraction,
+}
+
+impl IngressRejectionReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WorkflowNotFound => "WorkflowNotFound",
+            Self::InputValidation => "InputValidation",
+            Self::CaptureExtraction => "CaptureExtraction",
+        }
+    }
+
+    pub fn from_code(value: &str) -> Option<Self> {
+        match value {
+            "WorkflowNotFound" => Some(Self::WorkflowNotFound),
+            "InputValidation" => Some(Self::InputValidation),
+            "CaptureExtraction" => Some(Self::CaptureExtraction),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct ProducerRecord {
     version: u8,
     producer_key_sha256: String,
     payload_sha256: String,
     signal_id: Uuid,
+    #[serde(default)]
+    event_id: Option<Uuid>,
+    #[serde(default)]
+    rejection_reason: Option<IngressRejectionReason>,
     lease_owner: Uuid,
     lease_expires_at: DateTime<Utc>,
     phase: ProducerPhase,
@@ -78,6 +108,9 @@ pub enum IngressTerminalOutcome {
 pub struct IngressOutcomeProof {
     producer_digest: String,
     payload_digest: String,
+    signal_id: Option<Uuid>,
+    event_id: Option<Uuid>,
+    rejection_reason: Option<IngressRejectionReason>,
     outcome: IngressTerminalOutcome,
 }
 
@@ -90,8 +123,20 @@ impl IngressOutcomeProof {
         Self {
             producer_digest: producer_digest.into(),
             payload_digest: payload_digest.into(),
+            signal_id: None,
+            event_id: None,
+            rejection_reason: None,
             outcome,
         }
+    }
+    pub fn with_activity_identity(mut self, event_id: Option<Uuid>, signal_id: Uuid) -> Self {
+        self.event_id = event_id;
+        self.signal_id = Some(signal_id);
+        self
+    }
+    pub fn with_rejection_reason(mut self, reason: Option<IngressRejectionReason>) -> Self {
+        self.rejection_reason = reason;
+        self
     }
 
     pub fn producer_digest(&self) -> &str {
@@ -104,6 +149,13 @@ impl IngressOutcomeProof {
 
     pub fn outcome(&self) -> IngressTerminalOutcome {
         self.outcome
+    }
+
+    pub fn rejection_reason(&self) -> Option<IngressRejectionReason> {
+        self.rejection_reason
+    }
+    pub fn activity_identity(&self) -> Option<(Uuid, Uuid)> {
+        Some((self.event_id?, self.signal_id?))
     }
 }
 
@@ -150,15 +202,21 @@ impl IngressCoordinator {
 
 #[async_trait]
 pub trait IngressOperation: Send + Sync {
+    async fn activity_identity(&self) -> Result<Option<(Uuid, Uuid)>>;
     async fn mark_relayed(&self) -> Result<IngressOutcomeProof>;
 }
 
 #[async_trait]
 pub trait IngressReservation: Send + Sync {
     fn signal_id(&self) -> Uuid;
+    fn event_id(&self) -> Option<Uuid>;
     fn operation(&self) -> Arc<dyn IngressOperation>;
     async fn persist_effects(&self, effects: IngressEffects) -> Result<IngressEffects>;
-    async fn reject(&self, reason: String) -> Result<IngressOutcomeProof>;
+    async fn reject(
+        &self,
+        reason: String,
+        rejection_reason: IngressRejectionReason,
+    ) -> Result<IngressOutcomeProof>;
     async fn abandon(&self) -> Result<()>;
 }
 
@@ -172,6 +230,7 @@ struct NatsIngressReservation {
     operation: NatsIngressOperation,
     owner: Uuid,
     signal_id: Uuid,
+    event_id: Option<Uuid>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -270,11 +329,14 @@ impl IngressIdempotencyStore for NatsIngressIdempotencyStore {
                 .with_context(|| format!("read ingress producer claim `{key}`"))?
             else {
                 let signal_id = Uuid::new_v4();
+                let event_id = Uuid::new_v4();
                 let record = ProducerRecord {
-                    version: 1,
+                    version: 2,
                     producer_key_sha256: producer_key_sha256.clone(),
                     payload_sha256: payload_sha256.clone(),
                     signal_id,
+                    event_id: Some(event_id),
+                    rejection_reason: None,
                     lease_owner: owner,
                     lease_expires_at: lease_deadline(),
                     phase: ProducerPhase::Reserved,
@@ -292,6 +354,7 @@ impl IngressIdempotencyStore for NatsIngressIdempotencyStore {
                             },
                             owner,
                             signal_id,
+                            event_id: Some(event_id),
                         },
                     )));
                 }
@@ -300,7 +363,13 @@ impl IngressIdempotencyStore for NatsIngressIdempotencyStore {
 
             let mut record: ProducerRecord = serde_json::from_slice(&entry.value)
                 .with_context(|| format!("decode ingress producer claim `{key}`"))?;
-            if record.version != 1 || record.producer_key_sha256 != producer_key_sha256 {
+            if !matches!(record.version, 1 | 2)
+                || record.producer_key_sha256 != producer_key_sha256
+                || (record.version == 2 && record.event_id.is_none())
+                || (record.version == 2
+                    && matches!(&record.phase, ProducerPhase::Rejected { .. })
+                    && record.rejection_reason.is_none())
+            {
                 return Err(anyhow!("invalid ingress producer claim `{key}`"));
             }
             if record.payload_sha256 != payload_sha256 {
@@ -355,6 +424,7 @@ impl IngressIdempotencyStore for NatsIngressIdempotencyStore {
                                 operation,
                                 owner,
                                 signal_id: record.signal_id,
+                                event_id: record.event_id,
                             },
                         )));
                     }
@@ -368,6 +438,10 @@ impl IngressIdempotencyStore for NatsIngressIdempotencyStore {
 
 #[async_trait]
 impl IngressOperation for NatsIngressOperation {
+    async fn activity_identity(&self) -> Result<Option<(Uuid, Uuid)>> {
+        let record = self.load().await?;
+        Ok(record.event_id.map(|event_id| (event_id, record.signal_id)))
+    }
     async fn mark_relayed(&self) -> Result<IngressOutcomeProof> {
         self.update(None, |record| match record.phase {
             ProducerPhase::Ready => {
@@ -386,6 +460,9 @@ impl IngressOperation for NatsIngressOperation {
 impl IngressReservation for NatsIngressReservation {
     fn signal_id(&self) -> Uuid {
         self.signal_id
+    }
+    fn event_id(&self) -> Option<Uuid> {
+        self.event_id
     }
 
     fn operation(&self) -> Arc<dyn IngressOperation> {
@@ -408,7 +485,11 @@ impl IngressReservation for NatsIngressReservation {
         Ok(self.operation.load().await?.effects())
     }
 
-    async fn reject(&self, reason: String) -> Result<IngressOutcomeProof> {
+    async fn reject(
+        &self,
+        reason: String,
+        rejection_reason: IngressRejectionReason,
+    ) -> Result<IngressOutcomeProof> {
         self.operation
             .update(Some(self.owner), |record| {
                 if record.phase != ProducerPhase::Reserved {
@@ -417,6 +498,7 @@ impl IngressReservation for NatsIngressReservation {
                 record.phase = ProducerPhase::Rejected {
                     reason: reason.clone(),
                 };
+                record.rejection_reason = Some(rejection_reason);
                 Ok(())
             })
             .await?;
@@ -500,11 +582,14 @@ impl ProducerRecord {
     }
 
     fn proof(&self, outcome: IngressTerminalOutcome) -> IngressOutcomeProof {
-        IngressOutcomeProof::new(
-            self.producer_key_sha256.clone(),
-            self.payload_sha256.clone(),
+        IngressOutcomeProof {
+            producer_digest: self.producer_key_sha256.clone(),
+            payload_digest: self.payload_sha256.clone(),
+            signal_id: Some(self.signal_id),
+            event_id: self.event_id,
+            rejection_reason: self.rejection_reason,
             outcome,
-        )
+        }
     }
 }
 
@@ -547,5 +632,98 @@ mod tests {
         let bytes = serde_json::to_vec(&intents).unwrap();
         let decoded: Vec<RelayIntent> = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(decoded, intents);
+    }
+
+    fn legacy_record(phase: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "version": 1,
+            "producer_key_sha256": "producer",
+            "payload_sha256": "payload",
+            "signal_id": Uuid::from_u128(1),
+            "lease_owner": Uuid::from_u128(2),
+            "lease_expires_at": "2026-08-24T00:00:00Z",
+            "phase": phase,
+            "signal_effect": [1, 2, 3],
+            "event_results": [4, 5],
+            "intents": [{"Signal": [6, 7]}]
+        })
+    }
+
+    #[test]
+    fn version_one_producer_phases_preserve_evidence_without_activity_identity() {
+        let phases = [
+            serde_json::json!("Reserved"),
+            serde_json::json!("Ready"),
+            serde_json::json!("Relayed"),
+            serde_json::json!({"Rejected": {"reason": "permanent"}}),
+        ];
+        for phase in phases {
+            let record: ProducerRecord = serde_json::from_value(legacy_record(phase)).unwrap();
+            assert_eq!(record.version, 1);
+            assert_eq!(record.signal_id, Uuid::from_u128(1));
+            assert_eq!(record.event_id, None);
+            assert_eq!(record.signal_effect, vec![1, 2, 3]);
+            assert_eq!(record.event_results, vec![4, 5]);
+            assert_eq!(record.intents, vec![RelayIntent::Signal(vec![6, 7])]);
+            assert_eq!(record.rejection_reason, None);
+        }
+    }
+
+    #[test]
+    fn version_two_producer_record_round_trips_one_event_identity() {
+        let event_id = Uuid::from_u128(3);
+        let record = ProducerRecord {
+            version: 2,
+            producer_key_sha256: "producer".to_string(),
+            payload_sha256: "payload".to_string(),
+            signal_id: Uuid::from_u128(1),
+            event_id: Some(event_id),
+            rejection_reason: None,
+            lease_owner: Uuid::from_u128(2),
+            lease_expires_at: Utc::now(),
+            phase: ProducerPhase::Ready,
+            signal_effect: vec![1],
+            event_results: vec![2],
+            intents: vec![RelayIntent::Signal(vec![3])],
+        };
+        let decoded: ProducerRecord =
+            serde_json::from_slice(&serde_json::to_vec(&record).unwrap()).unwrap();
+        assert_eq!(decoded.version, 2);
+        assert_eq!(decoded.event_id, Some(event_id));
+        assert_eq!(decoded.signal_id, record.signal_id);
+        assert_eq!(decoded.effects(), record.effects());
+        assert_eq!(decoded.rejection_reason, None);
+    }
+
+    #[test]
+    fn version_two_rejection_round_trips_closed_reason_in_terminal_proof() {
+        let event_id = Uuid::from_u128(3);
+        let record = ProducerRecord {
+            version: 2,
+            producer_key_sha256: "producer".to_string(),
+            payload_sha256: "payload".to_string(),
+            signal_id: Uuid::from_u128(1),
+            event_id: Some(event_id),
+            rejection_reason: Some(IngressRejectionReason::CaptureExtraction),
+            lease_owner: Uuid::from_u128(2),
+            lease_expires_at: Utc::now(),
+            phase: ProducerPhase::Rejected {
+                reason: "capture `payload` failed".to_string(),
+            },
+            signal_effect: vec![1],
+            event_results: vec![2],
+            intents: vec![RelayIntent::Signal(vec![3])],
+        };
+        let decoded: ProducerRecord =
+            serde_json::from_slice(&serde_json::to_vec(&record).unwrap()).unwrap();
+        let proof = decoded.proof(IngressTerminalOutcome::Rejected);
+        assert_eq!(
+            proof.activity_identity(),
+            Some((event_id, record.signal_id))
+        );
+        assert_eq!(
+            proof.rejection_reason(),
+            Some(IngressRejectionReason::CaptureExtraction)
+        );
     }
 }

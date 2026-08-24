@@ -28,6 +28,8 @@ import type {
   ActivitySignalsPage,
   ActivityEventDetail,
   ActivitySignalDetail,
+  ActivityEventQuery,
+  ActivitySignalQuery,
 } from './client';
 import { normalizeState } from './normalize';
 import { normalizeWorkflowDetail } from './workflowDefinition';
@@ -46,30 +48,36 @@ type Opts<T> = Omit<UseQueryOptions<T, Error, T, readonly unknown[]>, 'queryKey'
 const visiblePoll = () =>
   typeof document === 'undefined' || document.visibilityState === 'visible' ? 5_000 : false;
 
-export function useActivityEvents(cursor?: string, opts?: Opts<ActivityEventsPage>) {
+export function useActivityEvents(
+  query: ActivityEventQuery = {},
+  opts?: Opts<ActivityEventsPage>,
+) {
   return useQuery({
-    queryKey: ['activityEvents', cursor ?? null],
+    queryKey: ['activityEvents', query],
     queryFn: () =>
       unwrap(
         api.GET('/api/activity/events', {
-          params: { query: cursor ? { cursor } : {} },
+          params: { query },
         }),
       ),
-    refetchInterval: cursor ? false : visiblePoll,
+    refetchInterval: query.cursor ? false : visiblePoll,
     ...opts,
   });
 }
 
-export function useActivitySignals(cursor?: string, opts?: Opts<ActivitySignalsPage>) {
+export function useActivitySignals(
+  query: ActivitySignalQuery = {},
+  opts?: Opts<ActivitySignalsPage>,
+) {
   return useQuery({
-    queryKey: ['activitySignals', cursor ?? null],
+    queryKey: ['activitySignals', query],
     queryFn: () =>
       unwrap(
         api.GET('/api/activity/signals', {
-          params: { query: cursor ? { cursor } : {} },
+          params: { query },
         }),
       ),
-    refetchInterval: cursor ? false : visiblePoll,
+    refetchInterval: query.cursor ? false : visiblePoll,
     ...opts,
   });
 }

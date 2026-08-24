@@ -23,7 +23,7 @@ use testcontainers_modules::nats::{Nats, NatsServerCmd};
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use testcontainers_modules::testcontainers::ImageExt;
 use tickr_conductor::nats_ingress::{self, RelaySendOutcome, RelaySender};
-use tickr_migrations::backend::WriterRepositoryBundle;
+use tickr_migrations::backend::{ReadOnlyRepositoryBundle, WriterRepositoryBundle};
 use tickr_proto::codec::definition::definition_proto_to_json;
 use tickr_proto::signal as sp;
 use tickr_proto::workflow as wf;
@@ -112,6 +112,87 @@ impl RelaySender for CapturingRelaySender {
             }
         }
     }
+}
+
+/// Captures both root Signals and Wakeup-synthesized Signals without using the
+/// process-global relay sender. The direct `run_event_consumer` coverage below
+/// therefore remains isolated when this integration-test binary runs in
+/// parallel.
+struct CapturingActivityRelaySender {
+    tx: mpsc::Sender<sp::Signal>,
+}
+
+impl CapturingActivityRelaySender {
+    fn capture(&self, signal: &sp::Signal) -> RelaySendOutcome {
+        match self.tx.try_send(signal.clone()) {
+            Ok(()) => RelaySendOutcome::Sent,
+            Err(mpsc::error::TrySendError::Full(_)) => RelaySendOutcome::Saturated,
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                RelaySendOutcome::Error(anyhow::anyhow!("test channel closed"))
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl RelaySender for CapturingActivityRelaySender {
+    async fn try_send(&self, signal: &sp::Signal) -> RelaySendOutcome {
+        self.capture(signal)
+    }
+
+    async fn try_send_wakeup_signal(&self, signal: &sp::Signal) -> RelaySendOutcome {
+        self.capture(signal)
+    }
+}
+
+async fn spawn_real_nats_event_consumer(
+    nats: &async_nats::Client,
+    repositories: Arc<WriterRepositoryBundle>,
+    relay_sender: Arc<dyn RelaySender>,
+) -> (
+    CancellationToken,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
+    let event_ingress = Arc::new(
+        nats_ingress::NatsEventIngress::connect(nats)
+            .await
+            .expect("connect real NATS Event ingress"),
+    );
+    let ingress_coordinator = event_ingress.ingress_coordinator();
+    let working_set = Arc::new(nats_ingress::NatsIngressWorkingSet::new(nats.clone()));
+    let shutdown = CancellationToken::new();
+    let consumer = tokio::spawn(nats_ingress::run_event_consumer(
+        event_ingress,
+        ingress_coordinator,
+        repositories,
+        working_set,
+        relay_sender,
+        shutdown.clone(),
+    ));
+    (shutdown, consumer)
+}
+
+async fn wait_for_settled_activity_event(
+    reader: &ReadOnlyRepositoryBundle,
+    idempotency_key: &str,
+) -> Uuid {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let events = reader
+                .activity_events_page(None, None, 100)
+                .await
+                .expect("read Activity Events");
+            if let Some(event) = events.items.iter().find(|event| {
+                event.idempotency_key.as_deref() == Some(idempotency_key)
+                    && event.state == "Settled"
+            }) {
+                return event.event_id;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Activity Event did not settle")
 }
 
 /// Always-saturated relay sender for the buffer-saturation NAK test. Returns
@@ -231,6 +312,26 @@ async fn trigger_envelope_flows_end_to_end() {
         }
         other => panic!("expected Signal::Trigger, got {:?}", other),
     }
+    let activity_signal_id = Uuid::parse_str(&signal.signal_id).expect("Activity Signal UUID");
+    let reader = ReadOnlyRepositoryBundle::from_postgres_pool(pool_arc.as_ref().clone());
+    let activity_signal = reader
+        .activity_signal(activity_signal_id)
+        .await
+        .unwrap()
+        .expect("translated Trigger Activity Signal");
+    let activity_event = reader
+        .activity_event(activity_signal.event_id.expect("External Event parent"))
+        .await
+        .unwrap()
+        .expect("acquired NATS Activity Event");
+    assert_eq!(activity_event.transport, "Nats");
+    assert_eq!(activity_event.state, "Settled");
+    assert_eq!(activity_event.result.as_deref(), Some("Translated"));
+    assert_eq!(activity_signal.variant, "Trigger");
+    assert_eq!(activity_signal.source_kind, "ExternalEvent");
+    assert_eq!(activity_signal.state, "Dispatching");
+    assert_eq!(activity_signal.result, None);
+    assert_eq!(activity_signal.expected_effect_count, Some(1));
 
     shutdown.cancel();
     let _ = translator.await;
@@ -356,6 +457,24 @@ async fn cancel_envelope_flows_end_to_end() {
         }
         other => panic!("expected Signal::Cancel, got {:?}", other),
     }
+    let activity_signal_id = Uuid::parse_str(&signal.signal_id).expect("Activity Signal UUID");
+    let reader = ReadOnlyRepositoryBundle::from_postgres_pool(pool_arc.as_ref().clone());
+    let activity_signal = reader
+        .activity_signal(activity_signal_id)
+        .await
+        .unwrap()
+        .expect("translated Cancel Activity Signal");
+    let activity_event = reader
+        .activity_event(activity_signal.event_id.expect("External Event parent"))
+        .await
+        .unwrap()
+        .expect("acquired NATS Activity Event");
+    assert_eq!(activity_event.transport, "Nats");
+    assert_eq!(activity_event.result.as_deref(), Some("Translated"));
+    assert_eq!(activity_signal.variant, "Cancel");
+    assert_eq!(activity_signal.source_kind, "ExternalEvent");
+    assert_eq!(activity_signal.state, "Dispatching");
+    assert_eq!(activity_signal.expected_effect_count, Some(1));
 
     shutdown.cancel();
     let _ = translator.await;
@@ -668,17 +787,30 @@ async fn wakeup_envelope_with_no_subscribers_acks_without_forwarding() {
         "no subscribers must not surface any wire signal (got {:?})",
         nothing_forwarded
     );
+    let reader = ReadOnlyRepositoryBundle::from_postgres_pool(pool_arc.as_ref().clone());
+    let events = reader.activity_events_page(None, None, 10).await.unwrap();
+    assert_eq!(events.matching_count, 1);
+    assert_eq!(events.items[0].transport, "Nats");
+    assert_eq!(events.items[0].result.as_deref(), Some("Translated"));
+    let signals = reader.activity_signals_page(None, None, 10).await.unwrap();
+    assert_eq!(signals.matching_count, 1);
+    assert_eq!(signals.items[0].variant, "Wakeup");
+    assert_eq!(signals.items[0].source_kind, "ExternalEvent");
+    assert_eq!(signals.items[0].state, "Settled");
+    assert_eq!(signals.items[0].result.as_deref(), Some("NoEffect"));
+    assert_eq!(signals.items[0].expected_effect_count, Some(0));
 
     shutdown.cancel();
     let _ = translator.await;
 }
 
-/// A v=1 Wakeup envelope WITH a registered waits-on-signal subscriber
-/// produces exactly one `Signal::Trigger { source: TriggerSource::Wakeup }`
-/// on the relay outbound, addressed at the subscribing workflow_id.
-/// Mirrors the HTTP route's behaviour over the NATS transport.
+/// A v=1 Wakeup envelope with two Workflow matches and one Edge match crosses
+/// the real NATS handler as one authoritative Wakeup Activity Signal with three
+/// typed planned effects. All synthesized operations retain that Signal UUID.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wakeup_envelope_with_subscriber_forwards_trigger() {
+    use std::collections::HashSet;
+    use tickr_conductor::gate_index_lifecycle::gate_index;
     use tickr_conductor::waits_on_signal_lifecycle::{
         apply_workflow_state, signal_subscription_index,
     };
@@ -734,6 +866,28 @@ async fn wakeup_envelope_with_subscriber_forwards_trigger() {
     };
     apply_workflow_state(&wf).expect("register subscriber");
     let workflow_id = Uuid::parse_str(&wf.id).expect("workflow id");
+    let second_wf = wf::WorkflowDefinition {
+        id: Uuid::new_v4().to_string(),
+        tenant_id: tickr_proto::TenantId::from_slug("test").to_string(),
+        namespace: "default".to_string(),
+        slug: "nats-sub-two".to_string(),
+        name: "nats-sub-two".to_string(),
+        trigger: Some(wf::Trigger {
+            kind: Some(wf::trigger::Kind::WaitsOnSignal(wf::WaitsOnSignalConfig {
+                signal_name: signal_name.clone(),
+                predicate: None,
+                captures: vec![],
+            })),
+        }),
+        ..Default::default()
+    };
+    apply_workflow_state(&second_wf).expect("register second subscriber");
+    let second_workflow_id = Uuid::parse_str(&second_wf.id).expect("workflow id");
+    let workflow_instance_id = Uuid::new_v4();
+    let edge_id = Uuid::new_v4();
+    gate_index()
+        .register(workflow_instance_id, edge_id, &signal_name, None, vec![])
+        .expect("register dispatched Edge");
 
     let js = jetstream::new(nats.clone());
     let mut stream_ready = false;
@@ -765,29 +919,78 @@ async fn wakeup_envelope_with_subscriber_forwards_trigger() {
     .await
     .expect("publish wakeup ack");
 
-    let msg = tokio::time::timeout(Duration::from_secs(10), relay_global_rx.recv())
-        .await
-        .expect("NATS path forwards exactly one trigger")
-        .expect("relay channel still open");
-    assert_eq!(msg.entity_type, tickr_proto::EntityType::Signal as i32);
-    let signal = sp::Signal::decode(&msg.payload[..]).expect("decode forwarded signal");
-    match &signal.variant {
-        Some(sp::signal::Variant::Trigger(t)) => {
-            assert_eq!(t.workflow_id, workflow_id.to_string());
-            match t.source.as_ref().and_then(|s| s.source.as_ref()) {
-                Some(sp::trigger_source::Source::Wakeup(w)) => {
-                    assert_eq!(
-                        w.name, signal_name,
-                        "wakeup name must thread to TriggerSource"
-                    );
+    let mut workflow_targets = HashSet::new();
+    let mut gate_target = None;
+    let mut activity_signal_ids = HashSet::new();
+    for _ in 0..3 {
+        let msg = tokio::time::timeout(Duration::from_secs(10), relay_global_rx.recv())
+            .await
+            .expect("NATS Wakeup fan-out crosses relay")
+            .expect("relay channel still open");
+        if msg.entity_type == tickr_proto::EntityType::Signal as i32 {
+            let signal = sp::Signal::decode(&msg.payload[..]).expect("decode Trigger");
+            activity_signal_ids.insert(Uuid::parse_str(&signal.signal_id).unwrap());
+            match signal.variant {
+                Some(sp::signal::Variant::Trigger(trigger)) => {
+                    workflow_targets.insert(Uuid::parse_str(&trigger.workflow_id).unwrap());
+                    match trigger.source.and_then(|source| source.source) {
+                        Some(sp::trigger_source::Source::Wakeup(wakeup)) => {
+                            assert_eq!(wakeup.name, signal_name);
+                        }
+                        other => panic!("expected Wakeup source, got {other:?}"),
+                    }
                 }
-                other => panic!("expected Wakeup source, got {:?}", other),
+                other => panic!("expected Trigger variant, got {other:?}"),
             }
+        } else if msg.entity_type == tickr_proto::EntityType::GateOutcome as i32 {
+            let outcome = sp::GateOutcome::decode(&msg.payload[..]).expect("decode GateOutcome");
+            activity_signal_ids.insert(Uuid::parse_str(&outcome.signal_id).unwrap());
+            gate_target = Some((
+                Uuid::parse_str(&outcome.workflow_instance_id).unwrap(),
+                Uuid::parse_str(&outcome.edge_id).unwrap(),
+            ));
+        } else {
+            panic!("unexpected Wakeup relay entity type {}", msg.entity_type);
         }
-        other => panic!("expected Trigger variant, got {:?}", other),
     }
+    assert_eq!(
+        workflow_targets,
+        HashSet::from([workflow_id, second_workflow_id])
+    );
+    assert_eq!(gate_target, Some((workflow_instance_id, edge_id)));
+    assert_eq!(activity_signal_ids.len(), 1);
+    let activity_signal_id = *activity_signal_ids.iter().next().unwrap();
+    let reader = ReadOnlyRepositoryBundle::from_postgres_pool(pool_arc.as_ref().clone());
+    let activity_signal = reader
+        .activity_signal(activity_signal_id)
+        .await
+        .unwrap()
+        .expect("one authoritative Wakeup Activity Signal");
+    assert_eq!(activity_signal.variant, "Wakeup");
+    assert_eq!(activity_signal.source_kind, "ExternalEvent");
+    assert_eq!(activity_signal.state, "Dispatching");
+    assert_eq!(activity_signal.result, None);
+    assert_eq!(activity_signal.expected_effect_count, Some(3));
+    let effects = reader.activity_effects(activity_signal_id).await.unwrap();
+    assert_eq!(effects.len(), 3);
+    assert_eq!(
+        effects
+            .iter()
+            .filter(|effect| effect.kind == "Trigger")
+            .filter_map(|effect| effect.workflow_id)
+            .collect::<HashSet<_>>(),
+        HashSet::from([workflow_id, second_workflow_id])
+    );
+    let gate_effect = effects
+        .iter()
+        .find(|effect| effect.kind == "GateOutcome")
+        .expect("planned Edge effect");
+    assert_eq!(gate_effect.target_kind.as_deref(), Some("Edge"));
+    assert_eq!(gate_effect.workflow_instance_id, Some(workflow_instance_id));
+    assert_eq!(gate_effect.edge_id, Some(edge_id));
 
     signal_subscription_index().unregister(workflow_id);
+    signal_subscription_index().unregister(second_workflow_id);
     shutdown.cancel();
     let _ = translator.await;
 }
@@ -874,6 +1077,25 @@ async fn saturated_relay_buffer_results_in_nak_with_counter() {
         counter_bumped,
         "signals_relay_outbound_saturation counter must increment on saturation"
     );
+    let mut stream = js
+        .get_stream(nats_ingress::STREAM_NAME)
+        .await
+        .expect("ingress stream");
+    assert_eq!(
+        stream.info().await.unwrap().state.messages,
+        1,
+        "source acknowledgement must remain withheld across the relay gap"
+    );
+    let reader = ReadOnlyRepositoryBundle::from_postgres_pool(pool_arc.as_ref().clone());
+    let events = reader.activity_events_page(None, None, 10).await.unwrap();
+    let signals = reader.activity_signals_page(None, None, 10).await.unwrap();
+    assert_eq!(events.matching_count, 1);
+    assert_eq!(events.items[0].state, "Settled");
+    assert_eq!(events.items[0].result.as_deref(), Some("Translated"));
+    assert_eq!(signals.matching_count, 1);
+    assert_eq!(signals.items[0].state, "Dispatching");
+    assert_eq!(signals.items[0].result, None);
+    assert_eq!(signals.items[0].expected_effect_count, Some(1));
 
     shutdown.cancel();
     let _ = translator.await;
@@ -1079,6 +1301,375 @@ async fn translator_restart_picks_up_pending_messages() {
     let _ = t2.await;
 }
 
+/// A syntactically valid Trigger must acquire its durable reservation before a
+/// missing Workflow becomes a permanent typed rejection. The NATS receipt is
+/// acknowledged only after the rejected Activity Event is materialized, and a
+/// terminal redelivery must reuse that Event identity without minting a Signal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_event_consumer_materializes_typed_trigger_rejection_before_ack() {
+    let Some((_pg_container, pool)) = start_postgres_with_migrations().await else {
+        return;
+    };
+    let Some((_nats_container, nats)) = start_nats().await else {
+        return;
+    };
+
+    let pool = Arc::new(pool);
+    let repositories = Arc::new(WriterRepositoryBundle::from_postgres_pool(
+        pool.as_ref().clone(),
+    ));
+    let reader = ReadOnlyRepositoryBundle::from_postgres_pool(pool.as_ref().clone());
+    let (relay_tx, mut relay_rx) = mpsc::channel::<sp::Signal>(8);
+    let (shutdown, consumer) = spawn_real_nats_event_consumer(
+        &nats,
+        repositories,
+        Arc::new(CapturingActivityRelaySender { tx: relay_tx }),
+    )
+    .await;
+    let js = jetstream::new(nats.clone());
+
+    let idempotency_key = format!("nats-rejected-trigger-{}", Uuid::new_v4());
+    let envelope = json!({
+        "version": 1,
+        "variant": "Trigger",
+        "idempotency_key": idempotency_key,
+        "workflow_id": Uuid::new_v4(),
+    });
+    let bytes = serde_json::to_vec(&envelope).expect("encode rejected Trigger");
+    js.publish(nats_ingress::SUBJECT, bytes.clone().into())
+        .await
+        .expect("publish rejected Trigger")
+        .await
+        .expect("persist rejected Trigger");
+
+    let event_id = wait_for_settled_activity_event(&reader, &idempotency_key).await;
+    let event = reader
+        .activity_event(event_id)
+        .await
+        .unwrap()
+        .expect("rejected Activity Event");
+    assert_eq!(event.transport, "Nats");
+    assert_eq!(event.state, "Settled");
+    assert_eq!(event.result.as_deref(), Some("Rejected"));
+    assert_eq!(event.rejection_reason.as_deref(), Some("WorkflowNotFound"));
+    assert_eq!(
+        reader.activity_signals_for_event(event_id).await.unwrap(),
+        vec![],
+        "post-acquisition rejection must not mint a child Activity Signal"
+    );
+    assert!(
+        matches!(relay_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+        "permanently rejected Trigger must not reach the relay"
+    );
+
+    // The Activity settlement is observable before the source receipt reaches
+    // its terminal ACK. Once ACKed, a byte-identical producer redelivery must
+    // complete from the retained rejection proof without reminting lineage.
+    wait_until_ingress_delivery_is_acked(&js).await;
+    js.publish(nats_ingress::SUBJECT, bytes.into())
+        .await
+        .expect("publish terminal redelivery")
+        .await
+        .expect("persist terminal redelivery");
+    wait_until_ingress_delivery_is_acked(&js).await;
+
+    let events = reader.activity_events_page(None, None, 10).await.unwrap();
+    assert_eq!(events.matching_count, 1);
+    assert_eq!(events.items[0].event_id, event_id);
+    assert_eq!(events.items[0].result.as_deref(), Some("Rejected"));
+    assert_eq!(
+        events.items[0].rejection_reason.as_deref(),
+        Some("WorkflowNotFound")
+    );
+    assert_eq!(
+        reader
+            .activity_signals_page(None, None, 10)
+            .await
+            .unwrap()
+            .matching_count,
+        0,
+        "terminal rejection redelivery must not mint a Signal or effects"
+    );
+    assert!(
+        matches!(relay_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+        "terminal rejection redelivery must remain relay-silent"
+    );
+
+    shutdown.cancel();
+    consumer
+        .await
+        .expect("join real NATS Event consumer")
+        .expect("real NATS Event consumer");
+}
+
+/// One waits-on-signal match crosses the real NATS adapter and substrate-neutral
+/// handler as one root Wakeup Activity Signal and exactly one Trigger effect.
+/// The child remains Dispatching until authoritative downstream evidence exists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_event_consumer_records_one_match_wakeup_root_and_exact_effect() {
+    use tickr_conductor::waits_on_signal_lifecycle::{
+        apply_workflow_state, signal_subscription_index,
+    };
+
+    let Some((_pg_container, pool)) = start_postgres_with_migrations().await else {
+        return;
+    };
+    let Some((_nats_container, nats)) = start_nats().await else {
+        return;
+    };
+
+    let signal_name = format!("nats-one-match-{}", Uuid::new_v4());
+    let workflow = wf::WorkflowDefinition {
+        id: Uuid::new_v4().to_string(),
+        tenant_id: tickr_proto::TenantId::from_slug("test").to_string(),
+        namespace: "default".to_string(),
+        slug: format!("one-match-{}", Uuid::new_v4()),
+        name: "one-match".to_string(),
+        version: 1,
+        trigger: Some(wf::Trigger {
+            kind: Some(wf::trigger::Kind::WaitsOnSignal(wf::WaitsOnSignalConfig {
+                signal_name: signal_name.clone(),
+                predicate: None,
+                captures: vec![],
+            })),
+        }),
+        ..Default::default()
+    };
+    apply_workflow_state(&workflow).expect("register one Wakeup subscriber");
+    let workflow_id = Uuid::parse_str(&workflow.id).expect("workflow id");
+
+    let pool = Arc::new(pool);
+    let repositories = Arc::new(WriterRepositoryBundle::from_postgres_pool(
+        pool.as_ref().clone(),
+    ));
+    let reader = ReadOnlyRepositoryBundle::from_postgres_pool(pool.as_ref().clone());
+    let (relay_tx, mut relay_rx) = mpsc::channel::<sp::Signal>(8);
+    let (shutdown, consumer) = spawn_real_nats_event_consumer(
+        &nats,
+        repositories,
+        Arc::new(CapturingActivityRelaySender { tx: relay_tx }),
+    )
+    .await;
+    let js = jetstream::new(nats.clone());
+
+    let idempotency_key = format!("nats-wakeup-one-{}", Uuid::new_v4());
+    let envelope = json!({
+        "version": 1,
+        "variant": "Wakeup",
+        "idempotency_key": idempotency_key,
+        "name": signal_name,
+        "target": null,
+        "payload": { "order_id": "one" },
+    });
+    js.publish(
+        nats_ingress::SUBJECT,
+        serde_json::to_vec(&envelope).unwrap().into(),
+    )
+    .await
+    .expect("publish one-match Wakeup")
+    .await
+    .expect("persist one-match Wakeup");
+
+    let relay_signal = tokio::time::timeout(Duration::from_secs(10), relay_rx.recv())
+        .await
+        .expect("one Wakeup effect reaches relay")
+        .expect("relay remains open");
+    let root_signal_id =
+        Uuid::parse_str(&relay_signal.signal_id).expect("stable Wakeup Activity Signal id");
+    match relay_signal.variant {
+        Some(sp::signal::Variant::Trigger(trigger)) => {
+            assert_eq!(trigger.workflow_id, workflow_id.to_string());
+            match trigger.source.and_then(|source| source.source) {
+                Some(sp::trigger_source::Source::Wakeup(source)) => {
+                    assert_eq!(source.name, signal_name);
+                }
+                other => panic!("expected Wakeup Trigger source, got {other:?}"),
+            }
+        }
+        other => panic!("expected one synthesized Trigger, got {other:?}"),
+    }
+
+    let event_id = wait_for_settled_activity_event(&reader, &idempotency_key).await;
+    wait_until_ingress_delivery_is_acked(&js).await;
+    assert!(
+        matches!(relay_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+        "one match must emit exactly one relay effect"
+    );
+
+    let event = reader
+        .activity_event(event_id)
+        .await
+        .unwrap()
+        .expect("Wakeup Activity Event");
+    assert_eq!(event.transport, "Nats");
+    assert_eq!(event.state, "Settled");
+    assert_eq!(event.result.as_deref(), Some("Translated"));
+    assert_eq!(event.rejection_reason, None);
+    let children = reader.activity_signals_for_event(event_id).await.unwrap();
+    assert_eq!(children.len(), 1, "one authoritative Wakeup root");
+    let root = &children[0];
+    assert_eq!(root.signal_id, root_signal_id);
+    assert_eq!(root.variant, "Wakeup");
+    assert_eq!(root.source_kind, "ExternalEvent");
+    assert_eq!(root.state, "Dispatching");
+    assert_eq!(root.result, None);
+    assert_eq!(root.expected_effect_count, Some(1));
+    assert_eq!(root.applied_effect_count, 0);
+    let effects = reader.activity_effects(root.signal_id).await.unwrap();
+    assert_eq!(effects.len(), 1);
+    let effect = &effects[0];
+    assert_eq!(effect.signal_id, root.signal_id);
+    assert_eq!(effect.kind, "Trigger");
+    assert_eq!(effect.target_kind.as_deref(), Some("Workflow"));
+    assert_eq!(effect.target_id, Some(workflow_id));
+    assert_eq!(effect.workflow_id, Some(workflow_id));
+    assert_eq!(effect.workflow_instance_id, None);
+    assert_eq!(effect.edge_id, None);
+    assert_eq!(effect.server_event_id, None);
+    assert_eq!(effect.server_event_occurred_at, None);
+    assert_eq!(effect.authoritative_evidence_count, None);
+
+    shutdown.cancel();
+    consumer
+        .await
+        .expect("join real NATS Event consumer")
+        .expect("real NATS Event consumer");
+    signal_subscription_index().unregister(workflow_id);
+}
+
+/// External ByTag Cancel is one authoritative root operation: fan-out remains
+/// downstream of the conductor, so the Activity ledger closes over one ByTag
+/// effect and the relay receives exactly one Cancel with the persisted root id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_event_consumer_records_one_external_bytag_cancel_root() {
+    use std::collections::HashMap;
+
+    let Some((_pg_container, pool)) = start_postgres_with_migrations().await else {
+        return;
+    };
+    let Some((_nats_container, nats)) = start_nats().await else {
+        return;
+    };
+
+    let pool = Arc::new(pool);
+    let repositories = Arc::new(WriterRepositoryBundle::from_postgres_pool(
+        pool.as_ref().clone(),
+    ));
+    let reader = ReadOnlyRepositoryBundle::from_postgres_pool(pool.as_ref().clone());
+    let (relay_tx, mut relay_rx) = mpsc::channel::<sp::Signal>(8);
+    let (shutdown, consumer) = spawn_real_nats_event_consumer(
+        &nats,
+        repositories,
+        Arc::new(CapturingActivityRelaySender { tx: relay_tx }),
+    )
+    .await;
+    let js = jetstream::new(nats.clone());
+
+    let idempotency_key = format!("nats-cancel-bytag-{}", Uuid::new_v4());
+    let expected_filter = HashMap::from([
+        ("environment".to_string(), "production".to_string()),
+        ("team".to_string(), "payments".to_string()),
+    ]);
+    let envelope = json!({
+        "version": 1,
+        "variant": "Cancel",
+        "idempotency_key": idempotency_key,
+        "target": { "ByTag": { "filter": expected_filter } },
+        "reason": { "External": { "source": "incident-commander" } },
+        "note": "cancel matching runs",
+    });
+    let bytes = serde_json::to_vec(&envelope).expect("encode ByTag Cancel");
+    js.publish(nats_ingress::SUBJECT, bytes.clone().into())
+        .await
+        .expect("publish ByTag Cancel")
+        .await
+        .expect("persist ByTag Cancel");
+
+    let relay_signal = tokio::time::timeout(Duration::from_secs(10), relay_rx.recv())
+        .await
+        .expect("ByTag Cancel reaches relay")
+        .expect("relay remains open");
+    let root_signal_id =
+        Uuid::parse_str(&relay_signal.signal_id).expect("stable Cancel Activity Signal id");
+    assert_eq!(
+        relay_signal.idempotency_key.as_deref(),
+        Some(idempotency_key.as_str())
+    );
+    match relay_signal.variant {
+        Some(sp::signal::Variant::Cancel(cancel)) => {
+            match cancel.target.and_then(|target| target.addressing) {
+                Some(sp::target::Addressing::ByTag(target)) => {
+                    assert_eq!(target.filter, expected_filter);
+                }
+                other => panic!("expected exact ByTag Cancel target, got {other:?}"),
+            }
+            match cancel.reason.and_then(|reason| reason.reason) {
+                Some(sp::cancel_reason::Reason::External(reason)) => {
+                    assert_eq!(reason.source, "incident-commander");
+                }
+                other => panic!("expected External Cancel reason, got {other:?}"),
+            }
+            assert_eq!(cancel.note.as_deref(), Some("cancel matching runs"));
+        }
+        other => panic!("expected root Cancel Signal, got {other:?}"),
+    }
+
+    let event_id = wait_for_settled_activity_event(&reader, &idempotency_key).await;
+    wait_until_ingress_delivery_is_acked(&js).await;
+
+    // A terminal producer redelivery must not expand relay or Activity
+    // cardinality and must retain the authoritative root identity.
+    js.publish(nats_ingress::SUBJECT, bytes.into())
+        .await
+        .expect("publish terminal ByTag redelivery")
+        .await
+        .expect("persist terminal ByTag redelivery");
+    wait_until_ingress_delivery_is_acked(&js).await;
+    assert!(
+        matches!(relay_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+        "ByTag fan-out must not mint or relay per-target Signals"
+    );
+
+    let events = reader.activity_events_page(None, None, 10).await.unwrap();
+    assert_eq!(events.matching_count, 1);
+    assert_eq!(events.items[0].event_id, event_id);
+    assert_eq!(events.items[0].transport, "Nats");
+    assert_eq!(events.items[0].state, "Settled");
+    assert_eq!(events.items[0].result.as_deref(), Some("Translated"));
+    assert_eq!(events.items[0].rejection_reason, None);
+    let signals = reader.activity_signals_page(None, None, 10).await.unwrap();
+    assert_eq!(signals.matching_count, 1);
+    let children = reader.activity_signals_for_event(event_id).await.unwrap();
+    assert_eq!(children.len(), 1, "one authoritative Cancel root");
+    let root = &children[0];
+    assert_eq!(root.signal_id, root_signal_id);
+    assert_eq!(root.variant, "Cancel");
+    assert_eq!(root.source_kind, "ExternalEvent");
+    assert_eq!(root.state, "Dispatching");
+    assert_eq!(root.result, None);
+    assert_eq!(root.expected_effect_count, Some(1));
+    assert_eq!(root.applied_effect_count, 0);
+    let effects = reader.activity_effects(root.signal_id).await.unwrap();
+    assert_eq!(effects.len(), 1);
+    let effect = &effects[0];
+    assert_eq!(effect.signal_id, root.signal_id);
+    assert_eq!(effect.kind, "Cancel");
+    assert_eq!(effect.target_kind.as_deref(), Some("ByTag"));
+    assert_eq!(effect.target_id, None);
+    assert_eq!(effect.workflow_id, None);
+    assert_eq!(effect.workflow_instance_id, None);
+    assert_eq!(effect.edge_id, None);
+    assert_eq!(effect.server_event_id, None);
+    assert_eq!(effect.server_event_occurred_at, None);
+    assert_eq!(effect.authoritative_evidence_count, None);
+
+    shutdown.cancel();
+    consumer
+        .await
+        .expect("join real NATS Event consumer")
+        .expect("real NATS Event consumer");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "subprocess entrypoint for the real-process ingress crash matrix"]
 async fn ingress_crash_worker() {
@@ -1206,6 +1797,14 @@ async fn real_process_crash_matrix_recovers_every_ingress_boundary() {
             Some(86),
             "worker must exit at boundary {boundary}"
         );
+        let mut ingress_stream = js
+            .get_stream(nats_ingress::STREAM_NAME)
+            .await
+            .expect("ingress stream");
+        assert!(
+            ingress_stream.info().await.unwrap().state.messages > 0,
+            "boundary {boundary} acknowledged before required recovery"
+        );
 
         tokio::time::sleep(Duration::from_millis(250)).await;
         let (relay_tx, mut relay_rx) = mpsc::channel::<sp::Signal>(32);
@@ -1241,6 +1840,38 @@ async fn real_process_crash_matrix_recovers_every_ingress_boundary() {
             .expect("join recovery translator")
             .expect("recovery translator");
 
+        let reader = ReadOnlyRepositoryBundle::from_postgres_pool(pool.clone());
+        let expected_activity_rows = expected_capture_rows + i64::from(valid_trigger);
+        let events = reader.activity_events_page(None, None, 100).await.unwrap();
+        let signals = reader.activity_signals_page(None, None, 100).await.unwrap();
+        assert_eq!(events.matching_count, expected_activity_rows);
+        assert_eq!(signals.matching_count, expected_activity_rows);
+        if valid_trigger {
+            let event = events
+                .items
+                .iter()
+                .find(|event| event.idempotency_key.as_deref() == Some(producer_key.as_str()))
+                .expect("reclaim repairs Activity materialization");
+            assert_eq!(event.transport, "Nats");
+            assert_eq!(event.state, "Settled");
+            assert_eq!(event.result.as_deref(), Some("Translated"));
+            let children = reader
+                .activity_signals_for_event(event.event_id)
+                .await
+                .unwrap();
+            assert_eq!(children.len(), 1);
+            assert_eq!(children[0].variant, "Trigger");
+            assert_eq!(children[0].state, "Dispatching");
+            assert_eq!(children[0].expected_effect_count, Some(1));
+            assert_eq!(
+                reader
+                    .activity_effects(children[0].signal_id)
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
         if valid_trigger {
             expected_capture_rows += 1;
             let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM signal_captures")

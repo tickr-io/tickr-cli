@@ -22,6 +22,7 @@
 
 use anyhow::{anyhow, Context, Result};
 use async_nats::{jetstream, Client as NatsClient};
+use chrono::Utc;
 use serde_json::Value;
 use tickr_ctx::envelope::SignalSource;
 use tickr_migrations::backend::WriterRepositoryBundle;
@@ -102,12 +103,10 @@ impl WakeupRelaySender for DefaultRelaySender {
     }
 }
 
-/// Run the wakeup translation pipeline. Idempotency cache short-circuits
-/// before any side effect. On `Fresh`, N Triggers have already been
-/// forwarded over `sender` and the returned count reflects how many
-/// subscribers matched (after predicate eval); the parallel
-/// `gates_matched` count carries the second consumer arm's tally,
-/// i.e. how many dispatched hyperedge gates the wakeup satisfied.
+/// Run the wakeup translation pipeline. On `Fresh`, the closed predicate-match
+/// set is persisted before dispatch. Returned counts describe that planned set,
+/// including sends that remain unacknowledged; a keyed duplicate repairs the
+/// original Activity identity without dispatching it again.
 ///
 /// `gate_index` is the per-instance gate index. Callers pass the
 /// process-wide singleton in production and an isolated instance
@@ -202,7 +201,8 @@ async fn process_wakeup_with_working_set(
     let input_hash = crate::canonical_json::hash(Some(&hash_payload));
 
     let reserved = reserved_signal_id.is_some();
-    let signal_id = reserved_signal_id.unwrap_or_else(Uuid::new_v4);
+    let mut signal_id = reserved_signal_id.unwrap_or_else(Uuid::new_v4);
+    let mut deduplicated = false;
 
     // Producer idempotency is already decided by the outer reservation on
     // External Event ingress; HTTP/local callers retain the shared cache.
@@ -217,7 +217,8 @@ async fn process_wakeup_with_working_set(
             match outcome {
                 idempotency::CacheOutcome::Fresh => {}
                 idempotency::CacheOutcome::DeduplicatedSameHash { original_signal_id } => {
-                    return Ok(WakeupOutcome::Deduplicated { original_signal_id });
+                    signal_id = original_signal_id;
+                    deduplicated = true;
                 }
                 idempotency::CacheOutcome::ConflictDifferentHash {
                     original_signal_id,
@@ -233,10 +234,28 @@ async fn process_wakeup_with_working_set(
         }
     }
 
-    // 2. Subscription lookup. Each entry carries its parsed predicate
-    //    and pre-merged captures so the hot path doesn't re-parse.
-    let entries = signal_subscription_index().lookup(&req.name);
-    let gate_entries = gate_index.lookup_by_signal_name(&req.name);
+    // Resolve the whole closed match set before any capture, relay, or index
+    // mutation. Activity counts describe planned translation effects, not the
+    // subset whose best-effort send happened to succeed.
+    let mut entries = signal_subscription_index().lookup(&req.name);
+    entries.retain(|entry| predicate_matches(entry, &payload_value));
+    let mut gate_entries = gate_index.lookup_by_signal_name(&req.name);
+    gate_entries.retain(|entry| gate_predicate_matches(entry, &payload_value));
+    let matched_workflows = u32::try_from(entries.len()).unwrap_or(u32::MAX);
+    let gates_matched = u32::try_from(gate_entries.len()).unwrap_or(u32::MAX);
+
+    if !reserved {
+        record_operator_wakeup_activity(repositories, signal_id, &entries, &gate_entries)
+            .await
+            .context("record operator Wakeup Activity plan")?;
+    }
+
+    if deduplicated {
+        return Ok(WakeupOutcome::Deduplicated {
+            original_signal_id: signal_id,
+        });
+    }
+
     if entries.is_empty() && gate_entries.is_empty() {
         // Verified & recorded (gated-arm / SignalReceived re-arm window): an
         // unmatched wakeup is **dropped, not parked** — there is no buffer that
@@ -260,13 +279,9 @@ async fn process_wakeup_with_working_set(
         });
     }
 
-    // 3. Per-subscriber: predicate eval, captures extraction, persist,
-    //    synthesize Trigger, forward over relay.
-    let mut matched_workflows: u32 = 0;
+    // 3. Execute each already-closed subscriber plan. Send failures remain
+    // visible as unsettled Activity gaps and do not rewrite planned counts.
     for entry in entries {
-        if !predicate_matches(&entry, &payload_value) {
-            continue;
-        }
         if nats.is_some() || scope_store.is_some() {
             if let Err(e) = persist_subscriber_captures(
                 repositories,
@@ -324,20 +339,11 @@ async fn process_wakeup_with_working_set(
             );
             continue;
         }
-        matched_workflows = matched_workflows.saturating_add(1);
     }
 
-    // 4. Per-gate: predicate eval, captures extraction to NATS KV,
-    //    synthesize `GateOutcome`, forward over relay, drop entry
-    //    from the index. Runs in parallel with the subscriber arm —
-    //    a single wakeup can fire both a Trigger and a GateOutcome
-    //    on the same `signal_id`; downstream consumers disambiguate
-    //    via the typed envelope.
-    let mut gates_matched: u32 = 0;
+    // 4. Execute each already-closed gate plan. The GateOutcome identity is
+    // persisted before dispatch; send success does not change cardinality.
     for gate in gate_entries {
-        if !gate_predicate_matches(&gate, &payload_value) {
-            continue;
-        }
         if nats.is_some() || scope_store.is_some() {
             if let Err(e) = write_gate_captures(
                 nats,
@@ -384,7 +390,6 @@ async fn process_wakeup_with_working_set(
         // Gate satisfied — drop it from the index so a follow-up wakeup
         // on the same name doesn't double-fire against the same edge.
         gate_index.unregister(gate.workflow_instance_id, gate.edge_id);
-        gates_matched = gates_matched.saturating_add(1);
     }
 
     // Audit row: one per processed wakeup, written after the fan-out
@@ -410,6 +415,55 @@ async fn process_wakeup_with_working_set(
         matched_workflows,
         gates_matched,
     })
+}
+
+async fn record_operator_wakeup_activity(
+    repositories: &WriterRepositoryBundle,
+    signal_id: Uuid,
+    entries: &[Entry],
+    gate_entries: &[GateEntry],
+) -> Result<()> {
+    use tickr_migrations::activity_repository::{
+        ActivityEffectKind, ActivityEffectTargetKind, PlannedActivityEffectInput,
+        StandaloneActivitySignalInput,
+    };
+
+    let mut planned_effects = Vec::with_capacity(entries.len() + gate_entries.len());
+    planned_effects.extend(entries.iter().map(|entry| PlannedActivityEffectInput {
+        signal_id,
+        kind: ActivityEffectKind::Trigger,
+        target_kind: Some(ActivityEffectTargetKind::Workflow),
+        target_id: Some(entry.workflow_id),
+        workflow_id: Some(entry.workflow_id),
+        workflow_instance_id: None,
+        edge_id: None,
+    }));
+    planned_effects.extend(gate_entries.iter().map(|gate| PlannedActivityEffectInput {
+        signal_id,
+        kind: ActivityEffectKind::GateOutcome,
+        target_kind: Some(ActivityEffectTargetKind::Edge),
+        target_id: Some(gate.edge_id),
+        workflow_id: None,
+        workflow_instance_id: Some(gate.workflow_instance_id),
+        edge_id: Some(gate.edge_id),
+    }));
+    repositories
+        .record_standalone_activity_signal(
+            &StandaloneActivitySignalInput {
+                signal_id,
+                minted_at: Utc::now(),
+                variant: "Wakeup",
+                source_kind: "OperatorCommand",
+            },
+            &planned_effects,
+        )
+        .await?;
+    if !planned_effects.is_empty() {
+        let _ = repositories
+            .mark_activity_signal_dispatching(signal_id)
+            .await?;
+    }
+    Ok(())
 }
 
 fn gate_predicate_matches(entry: &GateEntry, payload: &Value) -> bool {

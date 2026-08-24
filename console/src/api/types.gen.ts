@@ -733,17 +733,31 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** @enum {string} */
+        ActivityEffectKind: "Trigger" | "GateOutcome" | "Cancel" | "ReplayTrigger" | "ReplayResume";
         ActivityEffectResponse: {
+            /** Format: int64 */
+            authoritative_evidence_count?: number | null;
+            /** Format: uuid */
+            edge_id?: string | null;
+            kind: components["schemas"]["ActivityEffectKind"];
             observed_at: string;
             server_event_code?: string | null;
             /** Format: uuid */
             server_event_id?: string | null;
+            server_event_occurred_at?: string | null;
+            target?: string | null;
+            /** Format: uuid */
+            target_id?: string | null;
+            target_kind?: null | components["schemas"]["ActivityEffectTargetKind"];
             /** Format: uuid */
             workflow_id?: string | null;
-            workflow_instance_code: string;
+            workflow_instance_code?: string | null;
             /** Format: uuid */
-            workflow_instance_id: string;
+            workflow_instance_id?: string | null;
         };
+        /** @enum {string} */
+        ActivityEffectTargetKind: "Workflow" | "WorkflowInstance" | "Edge" | "ByTag" | "ReplayRun";
         ActivityEventDetailResponse: {
             event: components["schemas"]["ActivityEventResponse"];
             payload?: unknown;
@@ -778,17 +792,23 @@ export interface components {
         /** @enum {string} */
         ActivityPayloadAvailability: "Available" | "Unavailable";
         /** @enum {string} */
-        ActivityRejectionReason: "WorkflowNotFound" | "InputValidation" | "CaptureExtraction";
+        ActivityRejectionReason: "WorkflowNotFound" | "InputValidation" | "CaptureExtraction" | "TranslationRejected";
         ActivitySignalDetailResponse: {
             effects: components["schemas"]["ActivityEffectResponse"][];
             signal: components["schemas"]["ActivitySignalResponse"];
         };
         ActivitySignalRefResponse: {
+            /** Format: int64 */
+            applied_effect_count: number;
+            /** Format: int64 */
+            expected_effect_count?: number | null;
             result?: null | components["schemas"]["ActivitySignalResult"];
             signal_code: string;
             /** Format: uuid */
             signal_id: string;
+            source_kind: components["schemas"]["ActivitySignalSourceKind"];
             state: components["schemas"]["ActivitySignalState"];
+            variant: components["schemas"]["ActivitySignalVariant"];
         };
         ActivitySignalResponse: {
             /** Format: int64 */
@@ -810,11 +830,11 @@ export interface components {
         /** @enum {string} */
         ActivitySignalResult: "Applied" | "NoEffect" | "PartiallyApplied" | "Failed";
         /** @enum {string} */
-        ActivitySignalSourceKind: "ExternalEvent";
+        ActivitySignalSourceKind: "ExternalEvent" | "OperatorCommand" | "Internal";
         /** @enum {string} */
         ActivitySignalState: "Minted" | "Dispatching" | "Settled";
         /** @enum {string} */
-        ActivitySignalVariant: "Trigger";
+        ActivitySignalVariant: "Trigger" | "Wakeup" | "Cancel" | "Resume";
         ActivitySignalsPageResponse: {
             history_started_at: string;
             items: components["schemas"]["ActivitySignalResponse"][];
@@ -823,7 +843,7 @@ export interface components {
             next_cursor?: string | null;
         };
         /** @enum {string} */
-        ActivityTransport: "Http";
+        ActivityTransport: "Http" | "Nats" | "Redis";
         AppliedPatchView: {
             applied_at: string;
             minted_map: {
@@ -1931,7 +1951,12 @@ export interface operations {
     list_activity_events_handler: {
         parameters: {
             query?: {
-                cursor?: string | null;
+                cursor?: string;
+                occurred_after?: string;
+                occurred_before?: string;
+                state?: components["schemas"]["ActivityEventState"][];
+                result?: components["schemas"]["ActivityEventResult"][];
+                transport?: components["schemas"]["ActivityTransport"][];
             };
             header?: never;
             path?: never;
@@ -2010,7 +2035,13 @@ export interface operations {
     list_activity_signals_handler: {
         parameters: {
             query?: {
-                cursor?: string | null;
+                cursor?: string;
+                occurred_after?: string;
+                occurred_before?: string;
+                state?: components["schemas"]["ActivitySignalState"][];
+                result?: components["schemas"]["ActivitySignalResult"][];
+                variant?: components["schemas"]["ActivitySignalVariant"][];
+                source_kind?: components["schemas"]["ActivitySignalSourceKind"][];
             };
             header?: never;
             path?: never;

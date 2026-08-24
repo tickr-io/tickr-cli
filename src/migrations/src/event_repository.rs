@@ -101,15 +101,44 @@ pub struct EventContextBackfillPage {
     pub checkpoint: Option<EventContextBackfillCheckpoint>,
 }
 
-fn activity_effect_link(event: &EventProjectionInput) -> Option<(Uuid, Uuid)> {
-    if event.event_type != "WorkflowInstanceCreated" {
-        return None;
+#[derive(Debug, Clone, Copy)]
+enum ActivityApplyingEvent {
+    WorkflowInstanceCreated {
+        signal_id: Uuid,
+        workflow_instance_id: Uuid,
+    },
+    GateOutcome {
+        signal_id: Uuid,
+        workflow_instance_id: Uuid,
+        edge_id: Uuid,
+    },
+}
+
+fn activity_effect_link(event: &EventProjectionInput) -> Option<ActivityApplyingEvent> {
+    match event.event_type.as_str() {
+        "WorkflowInstanceCreated" => {
+            let payload = event.payload.get("WorkflowInstanceCreated")?;
+            Some(ActivityApplyingEvent::WorkflowInstanceCreated {
+                signal_id: Uuid::parse_str(payload.get("originating_signal_id")?.as_str()?).ok()?,
+                workflow_instance_id: Uuid::parse_str(
+                    payload.get("workflow_instance_id")?.as_str()?,
+                )
+                .ok()?,
+            })
+        }
+        "GateOutcome" => {
+            let payload = event.payload.get("GateOutcome")?;
+            Some(ActivityApplyingEvent::GateOutcome {
+                signal_id: Uuid::parse_str(payload.get("signal_id")?.as_str()?).ok()?,
+                workflow_instance_id: Uuid::parse_str(
+                    payload.get("workflow_instance_id")?.as_str()?,
+                )
+                .ok()?,
+                edge_id: Uuid::parse_str(payload.get("edge_id")?.as_str()?).ok()?,
+            })
+        }
+        _ => None,
     }
-    let payload = event.payload.get("WorkflowInstanceCreated")?;
-    let signal_id = Uuid::parse_str(payload.get("originating_signal_id")?.as_str()?).ok()?;
-    let workflow_instance_id =
-        Uuid::parse_str(payload.get("workflow_instance_id")?.as_str()?).ok()?;
-    Some((signal_id, workflow_instance_id))
 }
 
 /// One public Event projection row.
@@ -518,37 +547,10 @@ async fn insert_page_postgres(
         .execute(&mut *transaction)
         .await
         .map_err(repository_sqlx_error)?;
+        if let Some(link) = activity_effect_link(event) {
+            correlate_activity_event_postgres(&mut transaction, event, link).await?;
+        }
         if result.rows_affected() == 1 {
-            if let Some((signal_id, workflow_instance_id)) = activity_effect_link(event) {
-                sqlx::query(
-                    "UPDATE activity_signal_effects SET server_event_id = $1 \
-                     WHERE signal_id = $2 AND workflow_instance_id = $3 \
-                       AND server_event_id IS NULL",
-                )
-                .bind(event.id)
-                .bind(signal_id)
-                .bind(workflow_instance_id)
-                .execute(&mut *transaction)
-                .await
-                .map_err(repository_sqlx_error)?;
-                sqlx::query(
-                    "UPDATE activity_signals s SET \
-                     applied_effect_count = applied.count, \
-                     state = CASE \
-                       WHEN s.expected_effect_count > 0 AND s.expected_effect_count = applied.count \
-                       THEN 'Settled' ELSE s.state END, \
-                     result = CASE \
-                       WHEN s.expected_effect_count > 0 AND s.expected_effect_count = applied.count \
-                       THEN 'Applied' ELSE s.result END \
-                     FROM (SELECT COUNT(*) AS count FROM activity_signal_effects e \
-                           WHERE e.signal_id = $1 AND e.server_event_id IS NOT NULL) applied \
-                     WHERE s.signal_id = $1",
-                )
-                .bind(signal_id)
-                .execute(&mut *transaction)
-                .await
-                .map_err(repository_sqlx_error)?;
-            }
             insert_context_postgres(&mut transaction, event.id, &projection.context).await?;
             inserted += 1;
             next_seq += 1;
@@ -621,47 +623,217 @@ async fn insert_page_sqlite_transaction(
         .execute(&mut *connection)
         .await
         .map_err(repository_sqlx_error)?;
+        if let Some(link) = activity_effect_link(event) {
+            correlate_activity_event_sqlite(connection, event, link).await?;
+        }
         if result.rows_affected() == 1 {
-            if let Some((signal_id, workflow_instance_id)) = activity_effect_link(event) {
-                sqlx::query(
-                    "UPDATE activity_signal_effects SET server_event_id = ?1 \
-                     WHERE signal_id = ?2 AND workflow_instance_id = ?3 \
-                       AND server_event_id IS NULL",
-                )
-                .bind(encode_uuid(event.id))
-                .bind(encode_uuid(signal_id))
-                .bind(encode_uuid(workflow_instance_id))
-                .execute(&mut *connection)
-                .await
-                .map_err(repository_sqlx_error)?;
-                let encoded_signal_id = encode_uuid(signal_id);
-                sqlx::query(
-                    "UPDATE activity_signals SET \
-                     applied_effect_count = (SELECT COUNT(*) FROM activity_signal_effects e \
-                       WHERE e.signal_id = ?1 AND e.server_event_id IS NOT NULL), \
-                     state = CASE \
-                       WHEN expected_effect_count > 0 AND expected_effect_count = (\
-                         SELECT COUNT(*) FROM activity_signal_effects e \
-                         WHERE e.signal_id = ?1 AND e.server_event_id IS NOT NULL) \
-                       THEN 'Settled' ELSE state END, \
-                     result = CASE \
-                       WHEN expected_effect_count > 0 AND expected_effect_count = (\
-                         SELECT COUNT(*) FROM activity_signal_effects e \
-                         WHERE e.signal_id = ?1 AND e.server_event_id IS NOT NULL) \
-                       THEN 'Applied' ELSE result END \
-                     WHERE signal_id = ?1",
-                )
-                .bind(encoded_signal_id)
-                .execute(&mut *connection)
-                .await
-                .map_err(repository_sqlx_error)?;
-            }
             insert_context_sqlite(connection, event.id, &projection.context).await?;
             inserted += 1;
             next_seq += 1;
         }
     }
     Ok(inserted)
+}
+
+async fn correlate_activity_event_postgres(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    event: &EventProjectionInput,
+    link: ActivityApplyingEvent,
+) -> Result<(), RepositoryError> {
+    let signal_id = match link {
+        ActivityApplyingEvent::WorkflowInstanceCreated {
+            signal_id,
+            workflow_instance_id,
+        } => {
+            sqlx::query(
+                "WITH instance_workflow AS (\
+                   SELECT workflow_id FROM workflow_instances WHERE id = $2 LIMIT 1\
+                 ), authoritative_event AS (\
+                   SELECT id, ts FROM events WHERE id = $3 \
+                     AND event_type = 'WorkflowInstanceCreated' \
+                     AND payload->'WorkflowInstanceCreated'->>'originating_signal_id' = $1::text \
+                     AND payload->'WorkflowInstanceCreated'->>'workflow_instance_id' = $2::text\
+                 ), candidate AS (\
+                   SELECT e.effect_key FROM activity_signal_effects e \
+                   WHERE e.signal_id = $1 AND e.kind IN ('Trigger', 'ReplayTrigger') \
+                     AND e.server_event_id IS NULL \
+                     AND (\
+                       e.workflow_instance_id = $2 \
+                       OR (e.workflow_instance_id IS NULL AND (\
+                         e.workflow_id = (SELECT workflow_id FROM instance_workflow) \
+                         OR ((SELECT workflow_id FROM instance_workflow) IS NULL AND (\
+                           SELECT COUNT(*) FROM activity_signal_effects unresolved \
+                           WHERE unresolved.signal_id = $1 \
+                             AND unresolved.kind IN ('Trigger', 'ReplayTrigger') \
+                             AND unresolved.server_event_id IS NULL\
+                         ) = 1)\
+                       ))\
+                     ) \
+                   ORDER BY (e.workflow_instance_id = $2) DESC, \
+                            (e.workflow_id = (SELECT workflow_id FROM instance_workflow)) DESC, \
+                            e.effect_key LIMIT 1\
+                 ) \
+                 UPDATE activity_signal_effects e SET workflow_instance_id = $2, \
+                   server_event_id = authoritative_event.id, \
+                   server_event_occurred_at = authoritative_event.ts, \
+                   authoritative_evidence_count = 1 \
+                 FROM candidate, authoritative_event \
+                 WHERE e.signal_id = $1 AND e.effect_key = candidate.effect_key",
+            )
+            .bind(signal_id)
+            .bind(workflow_instance_id)
+            .bind(event.id)
+            .execute(&mut **transaction)
+            .await
+            .map_err(repository_sqlx_error)?;
+            signal_id
+        }
+        ActivityApplyingEvent::GateOutcome {
+            signal_id,
+            workflow_instance_id,
+            edge_id,
+        } => {
+            sqlx::query(
+                "UPDATE activity_signal_effects SET server_event_id = $4, \
+                   server_event_occurred_at = (SELECT ts FROM events WHERE id = $4), \
+                   authoritative_evidence_count = 1 \
+                 WHERE signal_id = $1 AND kind = 'GateOutcome' \
+                   AND workflow_instance_id = $2 AND edge_id = $3 AND server_event_id IS NULL \
+                   AND EXISTS (SELECT 1 FROM events WHERE id = $4 AND event_type = 'GateOutcome' \
+                     AND payload->'GateOutcome'->>'signal_id' = $1::text \
+                     AND payload->'GateOutcome'->>'workflow_instance_id' = $2::text \
+                     AND payload->'GateOutcome'->>'edge_id' = $3::text)",
+            )
+            .bind(signal_id)
+            .bind(workflow_instance_id)
+            .bind(edge_id)
+            .bind(event.id)
+            .execute(&mut **transaction)
+            .await
+            .map_err(repository_sqlx_error)?;
+            signal_id
+        }
+    };
+    sqlx::query(
+        "UPDATE activity_signals s SET applied_effect_count = evidence.applied, \
+           state = CASE \
+             WHEN s.expected_effect_count = evidence.planned AND evidence.planned > 0 \
+               AND evidence.planned = evidence.applied THEN 'Settled' \
+             ELSE s.state END, \
+           result = CASE \
+             WHEN s.expected_effect_count = evidence.planned AND evidence.planned > 0 \
+               AND evidence.planned = evidence.applied THEN 'Applied' \
+             ELSE s.result END \
+         FROM (SELECT COUNT(*) AS planned, \
+                      COUNT(*) FILTER (WHERE server_event_id IS NOT NULL OR authoritative_evidence_count > 0) AS applied \
+               FROM activity_signal_effects WHERE signal_id = $1) evidence \
+         WHERE s.signal_id = $1",
+    )
+    .bind(signal_id)
+    .execute(&mut **transaction)
+    .await
+    .map(|_| ())
+    .map_err(repository_sqlx_error)
+}
+
+async fn correlate_activity_event_sqlite(
+    connection: &mut sqlx::SqliteConnection,
+    event: &EventProjectionInput,
+    link: ActivityApplyingEvent,
+) -> Result<(), RepositoryError> {
+    let signal_id = match link {
+        ActivityApplyingEvent::WorkflowInstanceCreated {
+            signal_id,
+            workflow_instance_id,
+        } => {
+            let signal = encode_uuid(signal_id);
+            let instance = encode_uuid(workflow_instance_id);
+            sqlx::query(
+                "UPDATE activity_signal_effects SET workflow_instance_id = ?2, \
+                   server_event_id = ?3, \
+                   server_event_occurred_at = (SELECT ts FROM events WHERE id = ?3), \
+                   authoritative_evidence_count = 1 \
+                 WHERE signal_id = ?1 AND effect_key = (\
+                   SELECT e.effect_key FROM activity_signal_effects e \
+                   WHERE e.signal_id = ?1 AND e.kind IN ('Trigger', 'ReplayTrigger') \
+                     AND e.server_event_id IS NULL \
+                     AND (\
+                       e.workflow_instance_id = ?2 \
+                       OR (e.workflow_instance_id IS NULL AND (\
+                         e.workflow_id = (SELECT workflow_id FROM workflow_instances WHERE id = ?2 LIMIT 1) \
+                         OR ((SELECT workflow_id FROM workflow_instances WHERE id = ?2 LIMIT 1) IS NULL \
+                           AND (SELECT COUNT(*) FROM activity_signal_effects unresolved \
+                                WHERE unresolved.signal_id = ?1 \
+                                  AND unresolved.kind IN ('Trigger', 'ReplayTrigger') \
+                                  AND unresolved.server_event_id IS NULL) = 1)\
+                       ))\
+                     ) \
+                   ORDER BY (e.workflow_instance_id = ?2) DESC, \
+                            (e.workflow_id = (SELECT workflow_id FROM workflow_instances WHERE id = ?2 LIMIT 1)) DESC, \
+                            e.effect_key LIMIT 1\
+                 ) AND EXISTS (SELECT 1 FROM events WHERE id = ?3 \
+                   AND event_type = 'WorkflowInstanceCreated' \
+                   AND json_extract(payload, '$.WorkflowInstanceCreated.originating_signal_id') = ?1 \
+                   AND json_extract(payload, '$.WorkflowInstanceCreated.workflow_instance_id') = ?2)",
+            )
+            .bind(&signal)
+            .bind(instance)
+            .bind(encode_uuid(event.id))
+            .execute(&mut *connection)
+            .await
+            .map_err(repository_sqlx_error)?;
+            signal_id
+        }
+        ActivityApplyingEvent::GateOutcome {
+            signal_id,
+            workflow_instance_id,
+            edge_id,
+        } => {
+            sqlx::query(
+                "UPDATE activity_signal_effects SET server_event_id = ?4, \
+                   server_event_occurred_at = (SELECT ts FROM events WHERE id = ?4), \
+                   authoritative_evidence_count = 1 \
+                 WHERE signal_id = ?1 AND kind = 'GateOutcome' \
+                   AND workflow_instance_id = ?2 AND edge_id = ?3 AND server_event_id IS NULL \
+                   AND EXISTS (SELECT 1 FROM events WHERE id = ?4 AND event_type = 'GateOutcome' \
+                     AND json_extract(payload, '$.GateOutcome.signal_id') = ?1 \
+                     AND json_extract(payload, '$.GateOutcome.workflow_instance_id') = ?2 \
+                     AND json_extract(payload, '$.GateOutcome.edge_id') = ?3)",
+            )
+            .bind(encode_uuid(signal_id))
+            .bind(encode_uuid(workflow_instance_id))
+            .bind(encode_uuid(edge_id))
+            .bind(encode_uuid(event.id))
+            .execute(&mut *connection)
+            .await
+            .map_err(repository_sqlx_error)?;
+            signal_id
+        }
+    };
+    let signal = encode_uuid(signal_id);
+    sqlx::query(
+        "UPDATE activity_signals SET \
+           applied_effect_count = (SELECT COUNT(*) FROM activity_signal_effects \
+             WHERE signal_id = ?1 AND (server_event_id IS NOT NULL OR authoritative_evidence_count > 0)), \
+           state = CASE \
+             WHEN expected_effect_count > 0 \
+               AND expected_effect_count = (SELECT COUNT(*) FROM activity_signal_effects WHERE signal_id = ?1) \
+               AND expected_effect_count = (SELECT COUNT(*) FROM activity_signal_effects \
+                 WHERE signal_id = ?1 AND (server_event_id IS NOT NULL OR authoritative_evidence_count > 0)) \
+             THEN 'Settled' ELSE state END, \
+           result = CASE \
+             WHEN expected_effect_count > 0 \
+               AND expected_effect_count = (SELECT COUNT(*) FROM activity_signal_effects WHERE signal_id = ?1) \
+               AND expected_effect_count = (SELECT COUNT(*) FROM activity_signal_effects \
+                 WHERE signal_id = ?1 AND (server_event_id IS NOT NULL OR authoritative_evidence_count > 0)) \
+             THEN 'Applied' ELSE result END \
+         WHERE signal_id = ?1",
+    )
+    .bind(signal)
+    .execute(&mut *connection)
+    .await
+    .map(|_| ())
+    .map_err(repository_sqlx_error)
 }
 
 async fn events_postgres(

@@ -105,13 +105,31 @@ const COLUMNS: &[ColumnSpec] = &[
     column!("activity_history_boundary", "singleton", Integer, false),
     column!("activity_history_boundary", "started_at", Timestamp, false),
     column!("activity_signal_effects", "signal_id", Uuid, false),
+    column!("activity_signal_effects", "effect_key", Text, false),
+    column!("activity_signal_effects", "kind", Enum, false),
+    column!("activity_signal_effects", "target_kind", Enum, true),
+    column!("activity_signal_effects", "target_id", Uuid, true),
+    column!("activity_signal_effects", "workflow_id", Uuid, true),
     column!(
         "activity_signal_effects",
         "workflow_instance_id",
         Uuid,
-        false
+        true
     ),
+    column!("activity_signal_effects", "edge_id", Uuid, true),
     column!("activity_signal_effects", "server_event_id", Uuid, true),
+    column!(
+        "activity_signal_effects",
+        "server_event_occurred_at",
+        Timestamp,
+        true
+    ),
+    column!(
+        "activity_signal_effects",
+        "authoritative_evidence_count",
+        Integer,
+        true
+    ),
     column!("activity_signal_effects", "observed_at", Timestamp, false),
     column!("activity_signals", "seq", Integer, false),
     column!("activity_signals", "signal_id", Uuid, false),
@@ -586,7 +604,7 @@ const PRIMARY_KEYS: &[KeySpec] = &[
     },
     KeySpec {
         table: "activity_signal_effects",
-        columns: &["signal_id", "workflow_instance_id"],
+        columns: &["signal_id", "effect_key"],
     },
     KeySpec {
         table: "activity_signals",
@@ -869,7 +887,7 @@ const ENUMS: &[EnumSpec] = &[
     EnumSpec {
         table: "activity_events",
         column: "transport",
-        values: &["Http"],
+        values: &["Http", "Nats", "Redis"],
     },
     EnumSpec {
         table: "activity_events",
@@ -884,7 +902,12 @@ const ENUMS: &[EnumSpec] = &[
     EnumSpec {
         table: "activity_events",
         column: "rejection_reason",
-        values: &["WorkflowNotFound", "InputValidation", "CaptureExtraction"],
+        values: &[
+            "WorkflowNotFound",
+            "InputValidation",
+            "CaptureExtraction",
+            "TranslationRejected",
+        ],
     },
     EnumSpec {
         table: "activity_events",
@@ -892,14 +915,30 @@ const ENUMS: &[EnumSpec] = &[
         values: &["Available", "Unavailable"],
     },
     EnumSpec {
+        table: "activity_signal_effects",
+        column: "kind",
+        values: &[
+            "Trigger",
+            "GateOutcome",
+            "Cancel",
+            "ReplayTrigger",
+            "ReplayResume",
+        ],
+    },
+    EnumSpec {
+        table: "activity_signal_effects",
+        column: "target_kind",
+        values: &["Workflow", "WorkflowInstance", "Edge", "ByTag", "ReplayRun"],
+    },
+    EnumSpec {
         table: "activity_signals",
         column: "variant",
-        values: &["Trigger"],
+        values: &["Trigger", "Wakeup", "Cancel", "Resume"],
     },
     EnumSpec {
         table: "activity_signals",
         column: "source_kind",
-        values: &["ExternalEvent"],
+        values: &["ExternalEvent", "OperatorCommand", "Internal"],
     },
     EnumSpec {
         table: "activity_signals",

@@ -434,26 +434,27 @@ async fn trigger_fresh_returns_200() {
     let signal_uuid = Uuid::parse_str(signal_id).unwrap();
     let server_event_id = Uuid::new_v4();
     let workflow_instance_id = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO events (id, ts, event_type, payload, archived_at) \
-         VALUES ($1, now(), 'WorkflowTriggered', $2, now())",
-    )
-    .bind(server_event_id)
-    .bind(json!({"WorkflowTriggered": {"workflow_instance_id": workflow_instance_id}}))
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO activity_signal_effects \
-         (signal_id, workflow_instance_id, server_event_id, observed_at) \
-         VALUES ($1, $2, $3, now())",
-    )
-    .bind(signal_uuid)
-    .bind(workflow_instance_id)
-    .bind(server_event_id)
-    .execute(&pool)
-    .await
-    .unwrap();
+    let writer =
+        tickr_migrations::backend::WriterRepositoryBundle::from_postgres_pool(pool.clone());
+    assert_eq!(
+        writer
+            .insert_event_page(&[tickr_migrations::event_repository::EventProjectionInput {
+                id: server_event_id,
+                ts: chrono::Utc::now(),
+                event_type: "WorkflowInstanceCreated".to_owned(),
+                payload: json!({
+                    "WorkflowInstanceCreated": {
+                        "originating_signal_id": signal_uuid,
+                        "workflow_instance_id": workflow_instance_id,
+                    }
+                }),
+                archived_at: chrono::Utc::now(),
+            }
+            .with_derived_context()])
+            .await
+            .unwrap(),
+        1
+    );
     let exact_event: serde_json::Value = client
         .get(format!("{base}/api/events/{server_event_id}"))
         .send()
@@ -877,6 +878,24 @@ async fn activity_event_cursor_is_absent_at_200_and_present_at_201_rows() {
     assert_eq!(first_page["matching_count"], 201);
     assert_eq!(first_page["items"].as_array().unwrap().len(), 200);
     let cursor = first_page["next_cursor"].as_str().unwrap();
+    let mismatched = client
+        .get(format!(
+            "{base}/api/activity/events?cursor={cursor}&transport=Redis"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mismatched.status(), 400);
+    let reset: serde_json::Value = client
+        .get(format!("{base}/api/activity/events?transport=Redis"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reset["matching_count"], 0);
+    assert!(reset["items"].as_array().unwrap().is_empty());
     let last_page: serde_json::Value = client
         .get(format!("{base}/api/activity/events?cursor={cursor}"))
         .send()
@@ -937,4 +956,269 @@ async fn orphan_idempotency_claim_deduplicates_without_backfilling_activity() {
     .await
     .unwrap();
     assert_eq!(counts, (0, 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn activity_filters_cover_stored_source_matrix_and_unreachable_results_are_empty() {
+    use tickr_migrations::activity_repository::{
+        ActivityEffectKind, ActivityEffectTargetKind, IngressActivityInput,
+        PlannedActivityEffectInput, StandaloneActivitySignalInput,
+    };
+
+    let Some((_pg, pool)) = start_postgres().await else {
+        return;
+    };
+    let Some((_nats_container, nats)) = start_nats().await else {
+        return;
+    };
+    let pool = Arc::new(pool);
+    let base_url = spawn_api(nats, Arc::clone(&pool)).await;
+    let writer =
+        tickr_migrations::backend::WriterRepositoryBundle::from_postgres_pool((*pool).clone());
+    let occurred_at = chrono::Utc::now();
+    let workflow_id = Uuid::new_v4();
+
+    let nats_event_id = Uuid::new_v4();
+    let nats_signal_id = Uuid::new_v4();
+    let nats = IngressActivityInput {
+        event_id: nats_event_id,
+        signal_id: nats_signal_id,
+        occurred_at,
+        transport: "Nats",
+        variant: "Trigger",
+        workflow_id: Some(workflow_id),
+        name: Some("nats-trigger".to_owned()),
+        idempotency_key: Some("nats-filter".to_owned()),
+    };
+    writer
+        .record_ingress_activity_received(&nats)
+        .await
+        .unwrap();
+    writer
+        .mark_ingress_activity_translating(nats_event_id)
+        .await
+        .unwrap();
+    writer
+        .settle_ingress_activity_translated(
+            &nats,
+            &[PlannedActivityEffectInput {
+                signal_id: nats_signal_id,
+                kind: ActivityEffectKind::Trigger,
+                target_kind: Some(ActivityEffectTargetKind::Workflow),
+                target_id: Some(workflow_id),
+                workflow_id: Some(workflow_id),
+                workflow_instance_id: None,
+                edge_id: None,
+            }],
+        )
+        .await
+        .unwrap();
+    assert!(writer
+        .mark_activity_signal_dispatching(nats_signal_id)
+        .await
+        .unwrap());
+
+    let redis_wakeup_event_id = Uuid::new_v4();
+    let redis_wakeup_signal_id = Uuid::new_v4();
+    let redis_wakeup = IngressActivityInput {
+        event_id: redis_wakeup_event_id,
+        signal_id: redis_wakeup_signal_id,
+        occurred_at: occurred_at + chrono::Duration::seconds(1),
+        transport: "Redis",
+        variant: "Wakeup",
+        workflow_id: None,
+        name: Some("no-match".to_owned()),
+        idempotency_key: Some("redis-wakeup-filter".to_owned()),
+    };
+    writer
+        .record_ingress_activity_received(&redis_wakeup)
+        .await
+        .unwrap();
+    writer
+        .mark_ingress_activity_translating(redis_wakeup_event_id)
+        .await
+        .unwrap();
+    writer
+        .settle_ingress_activity_translated(&redis_wakeup, &[])
+        .await
+        .unwrap();
+
+    let redis_cancel_event_id = Uuid::new_v4();
+    let redis_cancel_signal_id = Uuid::new_v4();
+    let cancel_target_id = Uuid::new_v4();
+    let redis_cancel = IngressActivityInput {
+        event_id: redis_cancel_event_id,
+        signal_id: redis_cancel_signal_id,
+        occurred_at: occurred_at + chrono::Duration::seconds(2),
+        transport: "Redis",
+        variant: "Cancel",
+        workflow_id: None,
+        name: None,
+        idempotency_key: Some("redis-cancel-filter".to_owned()),
+    };
+    writer
+        .record_ingress_activity_received(&redis_cancel)
+        .await
+        .unwrap();
+    writer
+        .mark_ingress_activity_translating(redis_cancel_event_id)
+        .await
+        .unwrap();
+    writer
+        .settle_ingress_activity_translated(
+            &redis_cancel,
+            &[PlannedActivityEffectInput {
+                signal_id: redis_cancel_signal_id,
+                kind: ActivityEffectKind::Cancel,
+                target_kind: Some(ActivityEffectTargetKind::WorkflowInstance),
+                target_id: Some(cancel_target_id),
+                workflow_id: None,
+                workflow_instance_id: Some(cancel_target_id),
+                edge_id: None,
+            }],
+        )
+        .await
+        .unwrap();
+    assert!(writer
+        .mark_activity_signal_dispatching(redis_cancel_signal_id)
+        .await
+        .unwrap());
+
+    let resume_signal_id = Uuid::new_v4();
+    writer
+        .record_standalone_activity_signal(
+            &StandaloneActivitySignalInput {
+                signal_id: resume_signal_id,
+                minted_at: occurred_at + chrono::Duration::seconds(3),
+                variant: "Resume",
+                source_kind: "Internal",
+            },
+            &[PlannedActivityEffectInput {
+                signal_id: resume_signal_id,
+                kind: ActivityEffectKind::ReplayResume,
+                target_kind: Some(ActivityEffectTargetKind::WorkflowInstance),
+                target_id: Some(cancel_target_id),
+                workflow_id: None,
+                workflow_instance_id: Some(cancel_target_id),
+                edge_id: None,
+            }],
+        )
+        .await
+        .unwrap();
+    assert!(writer
+        .mark_activity_signal_dispatching(resume_signal_id)
+        .await
+        .unwrap());
+
+    let client = reqwest::Client::new();
+    let occurred_after = (occurred_at - chrono::Duration::seconds(1)).to_rfc3339();
+    let occurred_before = (occurred_at + chrono::Duration::seconds(4)).to_rfc3339();
+    let events: serde_json::Value = client
+        .get(format!("{base_url}/api/activity/events"))
+        .query(&[
+            ("state", "Settled"),
+            ("result", "Translated"),
+            ("transport", "Nats"),
+            ("transport", "Redis"),
+            ("occurred_after", occurred_after.as_str()),
+            ("occurred_before", occurred_before.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(events["matching_count"], 3);
+    assert_eq!(events["items"].as_array().unwrap().len(), 3);
+    assert!(events["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| matches!(row["transport"].as_str(), Some("Nats" | "Redis"))));
+
+    let signals: serde_json::Value = client
+        .get(format!("{base_url}/api/activity/signals"))
+        .query(&[
+            ("state", "Settled"),
+            ("state", "Dispatching"),
+            ("variant", "Wakeup"),
+            ("variant", "Cancel"),
+            ("source_kind", "ExternalEvent"),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(signals["matching_count"], 2);
+    assert!(signals["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row["source_kind"] == "ExternalEvent"));
+
+    let resume: serde_json::Value = client
+        .get(format!("{base_url}/api/activity/signals"))
+        .query(&[
+            ("variant", "Resume"),
+            ("source_kind", "Internal"),
+            ("state", "Dispatching"),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resume["matching_count"], 1);
+    assert_eq!(
+        resume["items"][0]["signal_id"],
+        resume_signal_id.to_string()
+    );
+    assert!(resume["items"][0]["event_id"].is_null());
+
+    for result in ["Unmatched", "PartiallyTranslated"] {
+        let response = client
+            .get(format!("{base_url}/api/activity/events"))
+            .query(&[("result", result)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let page: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(page["matching_count"], 0);
+        assert!(page["items"].as_array().unwrap().is_empty());
+    }
+    for result in ["PartiallyApplied", "Failed"] {
+        let response = client
+            .get(format!("{base_url}/api/activity/signals"))
+            .query(&[("result", result)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let page: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(page["matching_count"], 0);
+        assert!(page["items"].as_array().unwrap().is_empty());
+    }
+
+    let detail: serde_json::Value = client
+        .get(format!(
+            "{base_url}/api/activity/signals/{redis_cancel_signal_id}"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail["effects"].as_array().unwrap().len(), 1);
+    assert_eq!(detail["effects"][0]["kind"], "Cancel");
+    assert_eq!(detail["effects"][0]["target_kind"], "WorkflowInstance");
+    assert_eq!(
+        detail["effects"][0]["workflow_instance_id"],
+        cancel_target_id.to_string()
+    );
 }

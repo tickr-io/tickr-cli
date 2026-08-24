@@ -2999,6 +2999,8 @@ fn render_cancel(resp: api::ApiCommandResponse) -> Response {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
 enum ActivityTransport {
     Http,
+    Nats,
+    Redis,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
@@ -3021,6 +3023,7 @@ enum ActivityRejectionReason {
     WorkflowNotFound,
     InputValidation,
     CaptureExtraction,
+    TranslationRejected,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
@@ -3032,11 +3035,16 @@ enum ActivityPayloadAvailability {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
 enum ActivitySignalVariant {
     Trigger,
+    Wakeup,
+    Cancel,
+    Resume,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
 enum ActivitySignalSourceKind {
     ExternalEvent,
+    OperatorCommand,
+    Internal,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
@@ -3090,15 +3098,44 @@ struct ActivitySignalRefResponse {
     signal_code: String,
     state: ActivitySignalState,
     result: Option<ActivitySignalResult>,
+    variant: ActivitySignalVariant,
+    source_kind: ActivitySignalSourceKind,
+    expected_effect_count: Option<i64>,
+    applied_effect_count: i64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+enum ActivityEffectKind {
+    Trigger,
+    GateOutcome,
+    Cancel,
+    ReplayTrigger,
+    ReplayResume,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+enum ActivityEffectTargetKind {
+    Workflow,
+    WorkflowInstance,
+    Edge,
+    ByTag,
+    ReplayRun,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
 struct ActivityEffectResponse {
-    workflow_instance_id: Uuid,
-    workflow_instance_code: String,
+    kind: ActivityEffectKind,
+    target: Option<String>,
+    target_kind: Option<ActivityEffectTargetKind>,
+    target_id: Option<Uuid>,
+    workflow_instance_id: Option<Uuid>,
+    workflow_instance_code: Option<String>,
     workflow_id: Option<Uuid>,
+    edge_id: Option<Uuid>,
     server_event_id: Option<Uuid>,
     server_event_code: Option<String>,
+    server_event_occurred_at: Option<String>,
+    authoritative_evidence_count: Option<i64>,
     observed_at: String,
 }
 
@@ -3131,20 +3168,196 @@ struct ActivitySignalsPageResponse {
     history_started_at: String,
 }
 
-#[derive(Debug, Deserialize, IntoParams)]
-struct ActivityPageQuery {
+#[derive(Debug, Clone, Default, Serialize, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+struct ActivityEventPageQuery {
     cursor: Option<String>,
+    occurred_after: Option<DateTime<Utc>>,
+    occurred_before: Option<DateTime<Utc>>,
+    #[serde(default)]
+    state: Vec<ActivityEventState>,
+    #[serde(default)]
+    result: Vec<ActivityEventResult>,
+    #[serde(default)]
+    transport: Vec<ActivityTransport>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+struct ActivitySignalPageQuery {
+    cursor: Option<String>,
+    occurred_after: Option<DateTime<Utc>>,
+    occurred_before: Option<DateTime<Utc>>,
+    #[serde(default)]
+    state: Vec<ActivitySignalState>,
+    #[serde(default)]
+    result: Vec<ActivitySignalResult>,
+    #[serde(default)]
+    variant: Vec<ActivitySignalVariant>,
+    #[serde(default)]
+    source_kind: Vec<ActivitySignalSourceKind>,
+}
+
+fn invalid_activity_query() -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({"error": "invalid activity query"})),
+    )
+        .into_response()
+}
+
+fn decode_form_component(value: &str) -> Option<String> {
+    fn nibble(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => {
+                decoded.push(b' ');
+                index += 1;
+            }
+            b'%' => {
+                let high = nibble(*bytes.get(index + 1)?)?;
+                let low = nibble(*bytes.get(index + 2)?)?;
+                decoded.push((high << 4) | low);
+                index += 3;
+            }
+            byte => {
+                decoded.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+fn activity_query_pairs(raw: Option<String>) -> Result<Vec<(String, String)>, Response> {
+    raw.unwrap_or_default()
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            Some((decode_form_component(key)?, decode_form_component(value)?))
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(invalid_activity_query)
+}
+
+fn set_activity_query_value<T>(slot: &mut Option<T>, value: T) -> Result<(), Response> {
+    if slot.is_some() {
+        return Err(invalid_activity_query());
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
+fn parse_activity_time(value: &str) -> Result<DateTime<Utc>, Response> {
+    DateTime::parse_from_rfc3339(value)
+        .map(|value| value.with_timezone(&Utc))
+        .map_err(|_| invalid_activity_query())
+}
+
+fn parse_activity_event_query(raw: Option<String>) -> Result<ActivityEventPageQuery, Response> {
+    let mut query = ActivityEventPageQuery::default();
+    for (key, value) in activity_query_pairs(raw)? {
+        match key.as_str() {
+            "cursor" => set_activity_query_value(&mut query.cursor, value)?,
+            "occurred_after" => {
+                set_activity_query_value(&mut query.occurred_after, parse_activity_time(&value)?)?
+            }
+            "occurred_before" => {
+                set_activity_query_value(&mut query.occurred_before, parse_activity_time(&value)?)?
+            }
+            "state" => query.state.push(match value.as_str() {
+                "Received" => ActivityEventState::Received,
+                "Translating" => ActivityEventState::Translating,
+                "Settled" => ActivityEventState::Settled,
+                _ => return Err(invalid_activity_query()),
+            }),
+            "result" => query.result.push(match value.as_str() {
+                "Translated" => ActivityEventResult::Translated,
+                "Unmatched" => ActivityEventResult::Unmatched,
+                "PartiallyTranslated" => ActivityEventResult::PartiallyTranslated,
+                "Rejected" => ActivityEventResult::Rejected,
+                _ => return Err(invalid_activity_query()),
+            }),
+            "transport" => query.transport.push(match value.as_str() {
+                "Http" => ActivityTransport::Http,
+                "Nats" => ActivityTransport::Nats,
+                "Redis" => ActivityTransport::Redis,
+                _ => return Err(invalid_activity_query()),
+            }),
+            _ => {}
+        }
+    }
+    Ok(query)
+}
+
+fn parse_activity_signal_query(raw: Option<String>) -> Result<ActivitySignalPageQuery, Response> {
+    let mut query = ActivitySignalPageQuery::default();
+    for (key, value) in activity_query_pairs(raw)? {
+        match key.as_str() {
+            "cursor" => set_activity_query_value(&mut query.cursor, value)?,
+            "occurred_after" => {
+                set_activity_query_value(&mut query.occurred_after, parse_activity_time(&value)?)?
+            }
+            "occurred_before" => {
+                set_activity_query_value(&mut query.occurred_before, parse_activity_time(&value)?)?
+            }
+            "state" => query.state.push(match value.as_str() {
+                "Minted" => ActivitySignalState::Minted,
+                "Dispatching" => ActivitySignalState::Dispatching,
+                "Settled" => ActivitySignalState::Settled,
+                _ => return Err(invalid_activity_query()),
+            }),
+            "result" => query.result.push(match value.as_str() {
+                "Applied" => ActivitySignalResult::Applied,
+                "NoEffect" => ActivitySignalResult::NoEffect,
+                "PartiallyApplied" => ActivitySignalResult::PartiallyApplied,
+                "Failed" => ActivitySignalResult::Failed,
+                _ => return Err(invalid_activity_query()),
+            }),
+            "variant" => query.variant.push(match value.as_str() {
+                "Trigger" => ActivitySignalVariant::Trigger,
+                "Wakeup" => ActivitySignalVariant::Wakeup,
+                "Cancel" => ActivitySignalVariant::Cancel,
+                "Resume" => ActivitySignalVariant::Resume,
+                _ => return Err(invalid_activity_query()),
+            }),
+            "source_kind" => query.source_kind.push(match value.as_str() {
+                "ExternalEvent" => ActivitySignalSourceKind::ExternalEvent,
+                "OperatorCommand" => ActivitySignalSourceKind::OperatorCommand,
+                "Internal" => ActivitySignalSourceKind::Internal,
+                _ => return Err(invalid_activity_query()),
+            }),
+            _ => {}
+        }
+    }
+    Ok(query)
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 struct ActivityCursor {
     high_water: i64,
     before: i64,
+    filter: String,
 }
 
 const ACTIVITY_PAGE_SIZE: i64 = 200;
 
-fn decode_activity_cursor(cursor: Option<&str>) -> Result<(Option<i64>, Option<i64>), Response> {
+fn decode_activity_cursor(
+    cursor: Option<&str>,
+    expected_filter: &str,
+) -> Result<(Option<i64>, Option<i64>), Response> {
     let Some(cursor) = cursor else {
         return Ok((None, None));
     };
@@ -3162,10 +3375,10 @@ fn decode_activity_cursor(cursor: Option<&str>) -> Result<(Option<i64>, Option<i
         )
             .into_response()
     })?;
-    if cursor.high_water < 1 || cursor.before < 1 {
+    if cursor.high_water < 1 || cursor.before < 1 || cursor.filter != expected_filter {
         return Err((
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "invalid activity cursor"})),
+            Json(serde_json::json!({"error": "activity cursor does not match filters"})),
         )
             .into_response());
     }
@@ -3176,6 +3389,7 @@ fn encode_activity_cursor(
     high_water: Option<i64>,
     last_seq: Option<i64>,
     has_more: bool,
+    filter: &str,
 ) -> Option<String> {
     if !has_more {
         return None;
@@ -3183,6 +3397,7 @@ fn encode_activity_cursor(
     let cursor = ActivityCursor {
         high_water: high_water?,
         before: last_seq?,
+        filter: filter.to_owned(),
     };
     serde_json::to_vec(&cursor).ok().map(hex::encode)
 }
@@ -3196,6 +3411,8 @@ fn activity_event_response(
         received_at: row.received_at.to_rfc3339(),
         transport: match row.transport.as_str() {
             "Http" => ActivityTransport::Http,
+            "Nats" => ActivityTransport::Nats,
+            "Redis" => ActivityTransport::Redis,
             _ => return None,
         },
         workflow_id: row.workflow_id,
@@ -3219,6 +3436,7 @@ fn activity_event_response(
             Some("WorkflowNotFound") => Some(ActivityRejectionReason::WorkflowNotFound),
             Some("InputValidation") => Some(ActivityRejectionReason::InputValidation),
             Some("CaptureExtraction") => Some(ActivityRejectionReason::CaptureExtraction),
+            Some("TranslationRejected") => Some(ActivityRejectionReason::TranslationRejected),
             Some(_) => return None,
         },
         idempotency_key: row.idempotency_key.clone(),
@@ -3241,10 +3459,15 @@ fn activity_signal_response(
         minted_at: row.minted_at.to_rfc3339(),
         variant: match row.variant.as_str() {
             "Trigger" => ActivitySignalVariant::Trigger,
+            "Wakeup" => ActivitySignalVariant::Wakeup,
+            "Cancel" => ActivitySignalVariant::Cancel,
+            "Resume" => ActivitySignalVariant::Resume,
             _ => return None,
         },
         source_kind: match row.source_kind.as_str() {
             "ExternalEvent" => ActivitySignalSourceKind::ExternalEvent,
+            "OperatorCommand" => ActivitySignalSourceKind::OperatorCommand,
+            "Internal" => ActivitySignalSourceKind::Internal,
             _ => return None,
         },
         state: match row.state.as_str() {
@@ -3274,18 +3497,99 @@ fn activity_projection_error() -> Response {
         .into_response()
 }
 
-#[utoipa::path(summary = "List Activity Events", description = "Public HTTP operation.", get, path = "/api/activity/events", params(ActivityPageQuery), responses((status = 200, body = ActivityEventsPageResponse), (status = 400), (status = 500)))]
+fn activity_event_filter(
+    query: &ActivityEventPageQuery,
+) -> tickr_migrations::activity_repository::ActivityEventFilter {
+    let mut states = query
+        .state
+        .iter()
+        .map(|value| format!("{value:?}"))
+        .collect::<Vec<_>>();
+    let mut results = query
+        .result
+        .iter()
+        .map(|value| format!("{value:?}"))
+        .collect::<Vec<_>>();
+    let mut transports = query
+        .transport
+        .iter()
+        .map(|value| format!("{value:?}"))
+        .collect::<Vec<_>>();
+    states.sort();
+    states.dedup();
+    results.sort();
+    results.dedup();
+    transports.sort();
+    transports.dedup();
+    tickr_migrations::activity_repository::ActivityEventFilter {
+        occurred_after: query.occurred_after,
+        occurred_before: query.occurred_before,
+        states,
+        results,
+        transports,
+    }
+}
+
+fn activity_signal_filter(
+    query: &ActivitySignalPageQuery,
+) -> tickr_migrations::activity_repository::ActivitySignalFilter {
+    let mut states = query
+        .state
+        .iter()
+        .map(|value| format!("{value:?}"))
+        .collect::<Vec<_>>();
+    let mut results = query
+        .result
+        .iter()
+        .map(|value| format!("{value:?}"))
+        .collect::<Vec<_>>();
+    let mut variants = query
+        .variant
+        .iter()
+        .map(|value| format!("{value:?}"))
+        .collect::<Vec<_>>();
+    let mut source_kinds = query
+        .source_kind
+        .iter()
+        .map(|value| format!("{value:?}"))
+        .collect::<Vec<_>>();
+    states.sort();
+    states.dedup();
+    results.sort();
+    results.dedup();
+    variants.sort();
+    variants.dedup();
+    source_kinds.sort();
+    source_kinds.dedup();
+    tickr_migrations::activity_repository::ActivitySignalFilter {
+        occurred_after: query.occurred_after,
+        occurred_before: query.occurred_before,
+        states,
+        results,
+        variants,
+        source_kinds,
+    }
+}
+
+#[utoipa::path(summary = "List Activity Events", description = "Public HTTP operation.", get, path = "/api/activity/events", params(ActivityEventPageQuery), responses((status = 200, body = ActivityEventsPageResponse), (status = 400), (status = 500)))]
 async fn list_activity_events_handler(
-    Query(query): Query<ActivityPageQuery>,
+    RawQuery(raw_query): RawQuery,
     State(state): State<Arc<AppState>>,
 ) -> Response {
-    let (high_water, before) = match decode_activity_cursor(query.cursor.as_deref()) {
-        Ok(cursor) => cursor,
+    let query = match parse_activity_event_query(raw_query) {
+        Ok(query) => query,
         Err(response) => return response,
     };
+    let filter = activity_event_filter(&query);
+    let filter_fingerprint = format!("{filter:?}");
+    let (high_water, before) =
+        match decode_activity_cursor(query.cursor.as_deref(), &filter_fingerprint) {
+            Ok(cursor) => cursor,
+            Err(response) => return response,
+        };
     match state
         .repositories
-        .activity_events_page(high_water, before, ACTIVITY_PAGE_SIZE + 1)
+        .activity_events_page_filtered(&filter, high_water, before, ACTIVITY_PAGE_SIZE + 1)
         .await
     {
         Ok(mut page) => {
@@ -3303,7 +3607,12 @@ async fn list_activity_events_handler(
             Json(ActivityEventsPageResponse {
                 items,
                 matching_count: page.matching_count,
-                next_cursor: encode_activity_cursor(page.high_water, last_seq, has_more),
+                next_cursor: encode_activity_cursor(
+                    page.high_water,
+                    last_seq,
+                    has_more,
+                    &filter_fingerprint,
+                ),
                 history_started_at: page.history_started_at.to_rfc3339(),
             })
             .into_response()
@@ -3358,8 +3667,12 @@ async fn get_activity_event_handler(
             activity_signal_response(row).map(|signal| ActivitySignalRefResponse {
                 signal_id: signal.signal_id,
                 signal_code: signal.signal_code,
+                variant: signal.variant,
+                source_kind: signal.source_kind,
                 state: signal.state,
                 result: signal.result,
+                expected_effect_count: signal.expected_effect_count,
+                applied_effect_count: signal.applied_effect_count,
             })
         })
         .collect::<Option<Vec<_>>>()
@@ -3374,18 +3687,25 @@ async fn get_activity_event_handler(
     .into_response()
 }
 
-#[utoipa::path(summary = "List Activity Signals", description = "Public HTTP operation.", get, path = "/api/activity/signals", params(ActivityPageQuery), responses((status = 200, body = ActivitySignalsPageResponse), (status = 400), (status = 500)))]
+#[utoipa::path(summary = "List Activity Signals", description = "Public HTTP operation.", get, path = "/api/activity/signals", params(ActivitySignalPageQuery), responses((status = 200, body = ActivitySignalsPageResponse), (status = 400), (status = 500)))]
 async fn list_activity_signals_handler(
-    Query(query): Query<ActivityPageQuery>,
+    RawQuery(raw_query): RawQuery,
     State(state): State<Arc<AppState>>,
 ) -> Response {
-    let (high_water, before) = match decode_activity_cursor(query.cursor.as_deref()) {
-        Ok(cursor) => cursor,
+    let query = match parse_activity_signal_query(raw_query) {
+        Ok(query) => query,
         Err(response) => return response,
     };
+    let filter = activity_signal_filter(&query);
+    let filter_fingerprint = format!("{filter:?}");
+    let (high_water, before) =
+        match decode_activity_cursor(query.cursor.as_deref(), &filter_fingerprint) {
+            Ok(cursor) => cursor,
+            Err(response) => return response,
+        };
     match state
         .repositories
-        .activity_signals_page(high_water, before, ACTIVITY_PAGE_SIZE + 1)
+        .activity_signals_page_filtered(&filter, high_water, before, ACTIVITY_PAGE_SIZE + 1)
         .await
     {
         Ok(mut page) => {
@@ -3403,7 +3723,12 @@ async fn list_activity_signals_handler(
             Json(ActivitySignalsPageResponse {
                 items,
                 matching_count: page.matching_count,
-                next_cursor: encode_activity_cursor(page.high_water, last_seq, has_more),
+                next_cursor: encode_activity_cursor(
+                    page.high_water,
+                    last_seq,
+                    has_more,
+                    &filter_fingerprint,
+                ),
                 history_started_at: page.history_started_at.to_rfc3339(),
             })
             .into_response()
@@ -3448,21 +3773,53 @@ async fn get_activity_signal_handler(
     let Some(signal) = activity_signal_response(&signal) else {
         return activity_projection_error();
     };
-    Json(ActivitySignalDetailResponse {
-        signal,
-        effects: effects
-            .into_iter()
-            .map(|effect| ActivityEffectResponse {
+    let Some(effects) = effects
+        .into_iter()
+        .map(|effect| {
+            let kind = match effect.kind.as_str() {
+                "Trigger" => ActivityEffectKind::Trigger,
+                "GateOutcome" => ActivityEffectKind::GateOutcome,
+                "Cancel" => ActivityEffectKind::Cancel,
+                "ReplayTrigger" => ActivityEffectKind::ReplayTrigger,
+                "ReplayResume" => ActivityEffectKind::ReplayResume,
+                _ => return None,
+            };
+            let target_kind = match effect.target_kind.as_deref() {
+                None => None,
+                Some("Workflow") => Some(ActivityEffectTargetKind::Workflow),
+                Some("WorkflowInstance") => Some(ActivityEffectTargetKind::WorkflowInstance),
+                Some("Edge") => Some(ActivityEffectTargetKind::Edge),
+                Some("ByTag") => Some(ActivityEffectTargetKind::ByTag),
+                Some("ReplayRun") => Some(ActivityEffectTargetKind::ReplayRun),
+                Some(_) => return None,
+            };
+            let target = match (effect.target_kind.as_deref(), effect.target_id) {
+                (Some(kind), Some(id)) => Some(format!("{kind}:{id}")),
+                (Some(kind), None) => Some(kind.to_owned()),
+                (None, Some(id)) => Some(id.to_string()),
+                (None, None) => None,
+            };
+            Some(ActivityEffectResponse {
+                kind,
+                target,
+                target_kind,
+                target_id: effect.target_id,
                 workflow_instance_id: effect.workflow_instance_id,
-                workflow_instance_code: typed_code("WI", effect.workflow_instance_id),
+                workflow_instance_code: effect.workflow_instance_id.map(|id| typed_code("WI", id)),
                 workflow_id: effect.workflow_id,
+                edge_id: effect.edge_id,
                 server_event_id: effect.server_event_id,
                 server_event_code: effect.server_event_id.map(|id| typed_code("SE", id)),
+                server_event_occurred_at: effect.server_event_occurred_at.map(|at| at.to_rfc3339()),
+                authoritative_evidence_count: effect.authoritative_evidence_count,
                 observed_at: effect.observed_at.to_rfc3339(),
             })
-            .collect(),
-    })
-    .into_response()
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return activity_projection_error();
+    };
+    Json(ActivitySignalDetailResponse { signal, effects }).into_response()
 }
 
 /// Complete-history Event query. Repeated enum parameters use OpenAPI form

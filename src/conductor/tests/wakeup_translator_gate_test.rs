@@ -18,6 +18,7 @@
 
 mod common;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_nats::Client as NatsClient;
@@ -30,7 +31,7 @@ use tickr_conductor::waits_on_signal_lifecycle::{apply_workflow_state, signal_su
 use tickr_conductor::wakeup_translator::{
     process_wakeup, WakeupOutcome, WakeupRelaySender, WakeupRequest,
 };
-use tickr_migrations::backend::WriterRepositoryBundle;
+use tickr_migrations::backend::{ReadOnlyRepositoryBundle, WriterRepositoryBundle};
 use tickr_proto::signal as sp;
 use tickr_proto::workflow as wf;
 use tokio::sync::Mutex;
@@ -86,6 +87,24 @@ impl WakeupRelaySender for RecordingSender {
     async fn send_gate_outcome(&self, outcome: &sp::GateOutcome) -> anyhow::Result<()> {
         self.gate_outcomes.lock().await.push(outcome.clone());
         Ok(())
+    }
+}
+
+#[derive(Default)]
+struct FailingSender {
+    attempts: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl WakeupRelaySender for FailingSender {
+    async fn send(&self, _signal: &sp::Signal) -> anyhow::Result<()> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        anyhow::bail!("relay unavailable")
+    }
+
+    async fn send_gate_outcome(&self, _outcome: &sp::GateOutcome) -> anyhow::Result<()> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        anyhow::bail!("relay unavailable")
     }
 }
 
@@ -231,12 +250,17 @@ async fn wakeup_with_failed_gate_predicate_keeps_entry_and_emits_nothing() {
     .await
     .expect("process_wakeup");
 
-    match outcome {
-        WakeupOutcome::Fresh { gates_matched, .. } => {
+    let signal_id = match outcome {
+        WakeupOutcome::Fresh {
+            signal_id,
+            gates_matched,
+            ..
+        } => {
             assert_eq!(gates_matched, 0, "unsatisfied gate must not count");
+            signal_id
         }
         other => panic!("expected Fresh, got {:?}", outcome_kind(&other)),
-    }
+    };
 
     assert!(
         sender.gate_outcomes.lock().await.is_empty(),
@@ -249,6 +273,16 @@ async fn wakeup_with_failed_gate_predicate_keeps_entry_and_emits_nothing() {
         1,
         "unsatisfied gate must remain dispatched"
     );
+    let reader = ReadOnlyRepositoryBundle::from_postgres_pool(pool.clone());
+    let activity = reader
+        .activity_signal(signal_id)
+        .await
+        .unwrap()
+        .expect("zero-effect Wakeup Activity");
+    assert_eq!(activity.state, "Settled");
+    assert_eq!(activity.result.as_deref(), Some("NoEffect"));
+    assert_eq!(activity.expected_effect_count, Some(0));
+    assert!(reader.activity_effects(signal_id).await.unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -314,6 +348,85 @@ async fn wakeup_with_predicate_filter_only_fires_matching_subscriber() {
 
     signal_subscription_index().unregister(Uuid::parse_str(&a.id).expect("workflow id"));
     signal_subscription_index().unregister(Uuid::parse_str(&b.id).expect("workflow id"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn operator_wakeup_persists_closed_plan_before_failed_send_and_dedup_does_not_resend() {
+    let Some((_pg, pool)) = start_postgres().await else {
+        return;
+    };
+    let Some((_nats, nats)) = start_nats().await else {
+        return;
+    };
+
+    let signal_name = format!("activity-send-gap-{}", Uuid::new_v4());
+    let subscriber = register_subscriber("activity-send-gap", &signal_name, None, vec![]);
+    let workflow_id = Uuid::parse_str(&subscriber.id).expect("workflow id");
+    let gate_index = GateIndex::new();
+    let sender = FailingSender::default();
+    let idempotency_key = format!("activity-send-gap-{}", Uuid::new_v4());
+    let request = || WakeupRequest {
+        name: signal_name.clone(),
+        payload: Some(json!({"attempt": 1})),
+        idempotency_key: Some(idempotency_key.clone()),
+    };
+
+    let signal_id =
+        match process_wakeup(&repositories(&pool), &nats, &sender, &gate_index, request())
+            .await
+            .expect("failed relay remains a translated Wakeup")
+        {
+            WakeupOutcome::Fresh {
+                signal_id,
+                matched_workflows,
+                gates_matched,
+            } => {
+                assert_eq!(matched_workflows, 1, "planned matches ignore send failure");
+                assert_eq!(gates_matched, 0);
+                signal_id
+            }
+            other => panic!("expected Fresh, got {:?}", outcome_kind(&other)),
+        };
+    assert_eq!(sender.attempts.load(Ordering::SeqCst), 1);
+
+    let reader = ReadOnlyRepositoryBundle::from_postgres_pool(pool.clone());
+    let activity = reader
+        .activity_signal(signal_id)
+        .await
+        .unwrap()
+        .expect("Activity Signal exists before relay");
+    assert_eq!(activity.state, "Dispatching");
+    assert_eq!(activity.result, None);
+    assert_eq!(activity.expected_effect_count, Some(1));
+    assert_eq!(activity.applied_effect_count, 0);
+    let effects = reader.activity_effects(signal_id).await.unwrap();
+    assert_eq!(effects.len(), 1);
+    assert_eq!(effects[0].kind, "Trigger");
+    assert_eq!(effects[0].target_kind.as_deref(), Some("Workflow"));
+    assert_eq!(effects[0].target_id, Some(workflow_id));
+    assert_eq!(effects[0].workflow_id, Some(workflow_id));
+    assert_eq!(effects[0].server_event_id, None);
+
+    assert!(matches!(
+        process_wakeup(
+            &repositories(&pool),
+            &nats,
+            &sender,
+            &gate_index,
+            request(),
+        )
+        .await
+        .expect("dedup repairs the persisted plan"),
+        WakeupOutcome::Deduplicated { original_signal_id } if original_signal_id == signal_id
+    ));
+    assert_eq!(
+        sender.attempts.load(Ordering::SeqCst),
+        1,
+        "dedup must not resend the failed planned effect"
+    );
+    assert_eq!(reader.activity_effects(signal_id).await.unwrap(), effects);
+
+    signal_subscription_index().unregister(workflow_id);
 }
 
 /// Stable label for the non-`Fresh` outcome variants, for panic

@@ -19,7 +19,9 @@ use tickr_conductor::signal_applied_notifier::{
     all_nats_signal_applied_notifications, signal_applied_notifications,
     SharedSignalAppliedReconciliationStream, SignalAppliedNotificationRoles,
 };
-use tickr_migrations::backend::{RepositoryFactory, WriterRepositoryBundle};
+use tickr_migrations::backend::{
+    ReadOnlyRepositoryBundle, RepositoryFactory, WriterRepositoryBundle,
+};
 use tickr_proto::codec::signal::decode_signal;
 use tickr_proto::config::DataPlaneSql;
 use tickr_proto::ConductorRelayMessage;
@@ -37,6 +39,7 @@ enum BackendKind {
 enum LawBackend {
     AllNats {
         writer: Arc<WriterRepositoryBundle>,
+        reader: Arc<ReadOnlyRepositoryBundle>,
         nats: async_nats::Client,
         notifications: SharedSignalAppliedReconciliationStream,
         _roles: SignalAppliedNotificationRoles,
@@ -45,6 +48,7 @@ enum LawBackend {
     },
     Lite {
         writer: Arc<WriterRepositoryBundle>,
+        reader: Arc<ReadOnlyRepositoryBundle>,
         notifications: SharedSignalAppliedReconciliationStream,
         _roles: SignalAppliedNotificationRoles,
         _directory: TempDir,
@@ -72,7 +76,8 @@ impl LawBackend {
                     .await
                     .ok()?;
                 Some(Self::AllNats {
-                    writer: Arc::new(WriterRepositoryBundle::from_postgres_pool(pool)),
+                    writer: Arc::new(WriterRepositoryBundle::from_postgres_pool(pool.clone())),
+                    reader: Arc::new(ReadOnlyRepositoryBundle::from_postgres_pool(pool)),
                     nats,
                     notifications: roles.reconciliation(),
                     _roles: roles,
@@ -95,15 +100,15 @@ impl LawBackend {
                     .await
                     .unwrap();
                 pool.close().await;
-                let writer = RepositoryFactory::new(DataPlaneSql::Sqlite { url })
-                    .open_writer()
-                    .await
-                    .unwrap();
+                let factory = RepositoryFactory::new(DataPlaneSql::Sqlite { url });
+                let writer = factory.open_writer().await.unwrap();
+                let reader = factory.open_read_only().await.unwrap();
                 let (notifier, notifications) =
                     signal_applied_notifications(NonZeroUsize::new(1).unwrap());
                 let roles = SignalAppliedNotificationRoles::new(notifier, notifications);
                 Some(Self::Lite {
                     writer: Arc::new(writer),
+                    reader: Arc::new(reader),
                     notifications: roles.reconciliation(),
                     _roles: roles,
                     _directory: directory,
@@ -115,6 +120,12 @@ impl LawBackend {
     fn writer(&self) -> Arc<WriterRepositoryBundle> {
         match self {
             Self::AllNats { writer, .. } | Self::Lite { writer, .. } => Arc::clone(writer),
+        }
+    }
+
+    fn reader(&self) -> Arc<ReadOnlyRepositoryBundle> {
+        match self {
+            Self::AllNats { reader, .. } | Self::Lite { reader, .. } => Arc::clone(reader),
         }
     }
 
@@ -147,6 +158,7 @@ async fn exercise_backend(kind: BackendKind) {
     tickr_conductor::relay::init_relay_tx(relay_tx).await;
 
     let materialization_repository = backend.writer();
+    let backend_activity_reader = backend.reader();
     let materialize = tokio::spawn(async move {
         let message = tokio::time::timeout(Duration::from_secs(2), relay_rx.recv())
             .await
@@ -154,6 +166,23 @@ async fn exercise_backend(kind: BackendKind) {
             .expect("relay remains open");
         let signal = decode_signal(&message.payload).expect("decode Cancel Signal");
         let signal_id = Uuid::parse_str(&signal.signal_id).expect("Signal identity is a UUID");
+        let activity_reader = backend_activity_reader;
+        let activity = activity_reader
+            .activity_signal(signal_id)
+            .await
+            .expect("read planned Cancel Activity")
+            .expect("Cancel Activity exists before application");
+        assert_eq!(activity.state, "Dispatching");
+        assert_eq!(activity.result, None);
+        assert_eq!(activity.expected_effect_count, Some(1));
+        let planned = activity_reader
+            .activity_effects(signal_id)
+            .await
+            .expect("read planned Cancel effect");
+        assert_eq!(planned.len(), 1);
+        assert_eq!(planned[0].kind, "Cancel");
+        assert_eq!(planned[0].target_kind.as_deref(), Some("ByTag"));
+        assert_eq!(planned[0].authoritative_evidence_count, None);
 
         assert!(tickr_conductor::signal_cancels::materialize(
             materialization_repository.as_ref(),
@@ -205,6 +234,23 @@ async fn exercise_backend(kind: BackendKind) {
             .expect("read durable materialization"),
         Some(7)
     );
+    let settled = backend
+        .reader()
+        .activity_signal(signal_id)
+        .await
+        .expect("read settled Cancel Activity")
+        .expect("Cancel Activity remains durable");
+    assert_eq!(settled.state, "Settled");
+    assert_eq!(settled.result.as_deref(), Some("Applied"));
+    assert_eq!(settled.expected_effect_count, Some(1));
+    assert_eq!(settled.applied_effect_count, 1);
+    let effects = backend
+        .reader()
+        .activity_effects(signal_id)
+        .await
+        .expect("read evidenced Cancel effect");
+    assert_eq!(effects.len(), 1);
+    assert_eq!(effects[0].authoritative_evidence_count, Some(7));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

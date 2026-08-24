@@ -93,6 +93,10 @@ pub const LOGICAL_MIGRATIONS: &[LogicalMigrationIdentity] = &[
         version: 14,
         name: "event_history_context",
     },
+    LogicalMigrationIdentity {
+        version: 15,
+        name: "complete_activity_coverage",
+    },
 ];
 
 struct PairedMigrationSet {

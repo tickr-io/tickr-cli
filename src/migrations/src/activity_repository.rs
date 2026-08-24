@@ -36,6 +36,98 @@ pub struct HttpActivityRejectedInput {
     pub idempotency_key: Option<String>,
     pub reason: &'static str,
 }
+#[derive(Debug, Clone)]
+pub struct IngressActivityInput {
+    pub event_id: Uuid,
+    pub signal_id: Uuid,
+    pub occurred_at: DateTime<Utc>,
+    pub transport: &'static str,
+    pub variant: &'static str,
+    pub workflow_id: Option<Uuid>,
+    pub name: Option<String>,
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StandaloneActivitySignalInput {
+    pub signal_id: Uuid,
+    pub minted_at: DateTime<Utc>,
+    pub variant: &'static str,
+    pub source_kind: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivityEffectKind {
+    Trigger,
+    GateOutcome,
+    Cancel,
+    ReplayTrigger,
+    ReplayResume,
+}
+
+impl ActivityEffectKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Trigger => "Trigger",
+            Self::GateOutcome => "GateOutcome",
+            Self::Cancel => "Cancel",
+            Self::ReplayTrigger => "ReplayTrigger",
+            Self::ReplayResume => "ReplayResume",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivityEffectTargetKind {
+    Workflow,
+    WorkflowInstance,
+    Edge,
+    ByTag,
+    ReplayRun,
+}
+
+impl ActivityEffectTargetKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Workflow => "Workflow",
+            Self::WorkflowInstance => "WorkflowInstance",
+            Self::Edge => "Edge",
+            Self::ByTag => "ByTag",
+            Self::ReplayRun => "ReplayRun",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedActivityEffectInput {
+    pub signal_id: Uuid,
+    pub kind: ActivityEffectKind,
+    pub target_kind: Option<ActivityEffectTargetKind>,
+    pub target_id: Option<Uuid>,
+    pub workflow_id: Option<Uuid>,
+    pub workflow_instance_id: Option<Uuid>,
+    pub edge_id: Option<Uuid>,
+}
+
+impl PlannedActivityEffectInput {
+    fn effect_key(&self) -> String {
+        format!(
+            "{}|{}|{}|{}|{}|{}",
+            self.kind.as_str(),
+            self.target_kind
+                .map(ActivityEffectTargetKind::as_str)
+                .unwrap_or(""),
+            self.target_id.map(|id| id.to_string()).unwrap_or_default(),
+            self.workflow_id
+                .map(|id| id.to_string())
+                .unwrap_or_default(),
+            self.workflow_instance_id
+                .map(|id| id.to_string())
+                .unwrap_or_default(),
+            self.edge_id.map(|id| id.to_string()).unwrap_or_default(),
+        )
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActivityEventRecord {
@@ -69,9 +161,15 @@ pub struct ActivitySignalRecord {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActivityEffectRecord {
     pub signal_id: Uuid,
-    pub workflow_instance_id: Uuid,
+    pub kind: String,
+    pub target_kind: Option<String>,
+    pub target_id: Option<Uuid>,
+    pub workflow_instance_id: Option<Uuid>,
     pub workflow_id: Option<Uuid>,
+    pub edge_id: Option<Uuid>,
     pub server_event_id: Option<Uuid>,
+    pub server_event_occurred_at: Option<DateTime<Utc>>,
+    pub authoritative_evidence_count: Option<i64>,
     pub observed_at: DateTime<Utc>,
 }
 
@@ -81,6 +179,24 @@ pub struct ActivityPage<T> {
     pub matching_count: i64,
     pub high_water: Option<i64>,
     pub history_started_at: DateTime<Utc>,
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActivityEventFilter {
+    pub occurred_after: Option<DateTime<Utc>>,
+    pub occurred_before: Option<DateTime<Utc>>,
+    pub states: Vec<String>,
+    pub results: Vec<String>,
+    pub transports: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActivitySignalFilter {
+    pub occurred_after: Option<DateTime<Utc>>,
+    pub occurred_before: Option<DateTime<Utc>>,
+    pub states: Vec<String>,
+    pub results: Vec<String>,
+    pub variants: Vec<String>,
+    pub source_kinds: Vec<String>,
 }
 
 impl WriterRepositoryBundle {
@@ -103,7 +219,153 @@ impl WriterRepositoryBundle {
             BackendPool::Sqlite(pool) => record_rejected_sqlite(pool, input).await,
         }
     }
+    pub async fn record_ingress_activity_received(
+        &self,
+        input: &IngressActivityInput,
+    ) -> Result<(), RepositoryError> {
+        match &self.pool {
+            BackendPool::Postgres(pool) => sqlx::query(
+                "INSERT INTO activity_events \
+                 (event_id, received_at, transport, workflow_id, trigger_name, idempotency_key, state, result, rejection_reason, payload_availability) \
+                 VALUES ($1, $2, $3, $4, $5, $6, 'Received', NULL, NULL, 'Unavailable') \
+                 ON CONFLICT (event_id) DO NOTHING",
+            )
+            .bind(input.event_id)
+            .bind(input.occurred_at)
+            .bind(input.transport)
+            .bind(input.workflow_id)
+            .bind(&input.name)
+            .bind(&input.idempotency_key)
+            .execute(pool)
+            .await
+            .map(|_| ())
+            .map_err(repository_sqlx_error),
+            BackendPool::Sqlite(pool) => sqlx::query(
+                "INSERT INTO activity_events \
+                 (event_id, received_at, transport, workflow_id, trigger_name, idempotency_key, state, result, rejection_reason, payload_availability) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'Received', NULL, NULL, 'Unavailable') \
+                 ON CONFLICT(event_id) DO NOTHING",
+            )
+            .bind(encode_uuid(input.event_id))
+            .bind(encode_timestamp(input.occurred_at))
+            .bind(input.transport)
+            .bind(input.workflow_id.map(encode_uuid))
+            .bind(&input.name)
+            .bind(&input.idempotency_key)
+            .execute(pool)
+            .await
+            .map(|_| ())
+            .map_err(repository_sqlx_error),
+        }
+    }
 
+    pub async fn mark_ingress_activity_translating(
+        &self,
+        event_id: Uuid,
+    ) -> Result<(), RepositoryError> {
+        match &self.pool {
+            BackendPool::Postgres(pool) => sqlx::query(
+                "UPDATE activity_events SET state = 'Translating' \
+                 WHERE event_id = $1 AND state = 'Received'",
+            )
+            .bind(event_id)
+            .execute(pool)
+            .await
+            .map(|_| ())
+            .map_err(repository_sqlx_error),
+            BackendPool::Sqlite(pool) => sqlx::query(
+                "UPDATE activity_events SET state = 'Translating' \
+                 WHERE event_id = ?1 AND state = 'Received'",
+            )
+            .bind(encode_uuid(event_id))
+            .execute(pool)
+            .await
+            .map(|_| ())
+            .map_err(repository_sqlx_error),
+        }
+    }
+
+    pub async fn settle_ingress_activity_translated(
+        &self,
+        input: &IngressActivityInput,
+        planned_effects: &[PlannedActivityEffectInput],
+    ) -> Result<(), RepositoryError> {
+        validate_planned_effects(input.signal_id, planned_effects)?;
+        match &self.pool {
+            BackendPool::Postgres(pool) => {
+                settle_ingress_translated_postgres(pool, input, planned_effects).await
+            }
+            BackendPool::Sqlite(pool) => {
+                settle_ingress_translated_sqlite(pool, input, planned_effects).await
+            }
+        }
+    }
+
+    pub async fn settle_ingress_activity_rejected(
+        &self,
+        event_id: Uuid,
+        reason: &str,
+    ) -> Result<(), RepositoryError> {
+        validate_rejection_reason(reason)?;
+        match &self.pool {
+            BackendPool::Postgres(pool) => sqlx::query(
+                "UPDATE activity_events SET state = 'Settled', result = 'Rejected', \
+                 rejection_reason = $2 WHERE event_id = $1 AND state <> 'Settled'",
+            )
+            .bind(event_id)
+            .bind(reason)
+            .execute(pool)
+            .await
+            .map(|_| ())
+            .map_err(repository_sqlx_error),
+            BackendPool::Sqlite(pool) => sqlx::query(
+                "UPDATE activity_events SET state = 'Settled', result = 'Rejected', \
+                 rejection_reason = ?2 WHERE event_id = ?1 AND state <> 'Settled'",
+            )
+            .bind(encode_uuid(event_id))
+            .bind(reason)
+            .execute(pool)
+            .await
+            .map(|_| ())
+            .map_err(repository_sqlx_error),
+        }
+    }
+
+    pub async fn record_standalone_activity_signal(
+        &self,
+        input: &StandaloneActivitySignalInput,
+        planned_effects: &[PlannedActivityEffectInput],
+    ) -> Result<(), RepositoryError> {
+        validate_planned_effects(input.signal_id, planned_effects)?;
+        match &self.pool {
+            BackendPool::Postgres(pool) => {
+                record_standalone_postgres(pool, input, planned_effects).await
+            }
+            BackendPool::Sqlite(pool) => {
+                record_standalone_sqlite(pool, input, planned_effects).await
+            }
+        }
+    }
+
+    pub async fn settle_activity_signal_from_authoritative_count(
+        &self,
+        signal_id: Uuid,
+        matched_count: i64,
+    ) -> Result<bool, RepositoryError> {
+        if matched_count < 0 {
+            return Err(invalid_activity_input(
+                "authoritative matched count cannot be negative",
+            ));
+        }
+        match &self.pool {
+            BackendPool::Postgres(pool) => {
+                settle_authoritative_count_postgres(pool, signal_id, matched_count).await
+            }
+            BackendPool::Sqlite(pool) => {
+                settle_authoritative_count_sqlite(pool, signal_id, matched_count).await
+            }
+        }
+    }
     pub async fn activity_event_for_signal(
         &self,
         signal_id: Uuid,
@@ -146,105 +408,670 @@ impl WriterRepositoryBundle {
     ) -> Result<bool, RepositoryError> {
         match &self.pool {
             BackendPool::Postgres(pool) => {
-                let mut tx = pool.begin().await.map_err(repository_sqlx_error)?;
-                let inserted = sqlx::query(
-                    "INSERT INTO activity_signal_effects \
-                     (signal_id, workflow_instance_id, server_event_id, observed_at) \
-                     SELECT $1, $2, COALESCE($3, (\
-                         SELECT id FROM events \
-                         WHERE event_type = 'WorkflowInstanceCreated' \
-                           AND payload->'WorkflowInstanceCreated'->>'originating_signal_id' = $1::text \
-                           AND payload->'WorkflowInstanceCreated'->>'workflow_instance_id' = $2::text \
-                         ORDER BY seq DESC LIMIT 1\
-                     )), clock_timestamp() \
-                     WHERE EXISTS (SELECT 1 FROM activity_signals WHERE signal_id = $1) \
-                     ON CONFLICT (signal_id, workflow_instance_id) DO UPDATE \
-                     SET server_event_id = COALESCE(activity_signal_effects.server_event_id, EXCLUDED.server_event_id)",
+                correlate_activity_workflow_effect_postgres(
+                    pool,
+                    signal_id,
+                    workflow_instance_id,
+                    server_event_id,
                 )
-                .bind(signal_id)
-                .bind(workflow_instance_id)
-                .bind(server_event_id)
-                .execute(&mut *tx)
                 .await
-                .map_err(repository_sqlx_error)?
-                .rows_affected()
-                    > 0;
-                if inserted {
-                    sqlx::query(
-                        "UPDATE activity_signals s SET \
-                         applied_effect_count = applied.count, \
-                         state = CASE \
-                           WHEN s.expected_effect_count > 0 AND s.expected_effect_count = applied.count \
-                           THEN 'Settled' ELSE s.state END, \
-                         result = CASE \
-                           WHEN s.expected_effect_count > 0 AND s.expected_effect_count = applied.count \
-                           THEN 'Applied' ELSE s.result END \
-                         FROM (SELECT COUNT(*) AS count FROM activity_signal_effects e \
-                               WHERE e.signal_id = $1 AND e.server_event_id IS NOT NULL) applied \
-                         WHERE s.signal_id = $1",
-                    )
-                    .bind(signal_id)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(repository_sqlx_error)?;
-                }
-                tx.commit().await.map_err(repository_sqlx_error)?;
-                Ok(inserted)
             }
             BackendPool::Sqlite(pool) => {
-                let mut tx = pool.begin().await.map_err(repository_sqlx_error)?;
-                let inserted = sqlx::query(
-                    "INSERT INTO activity_signal_effects \
-                     (signal_id, workflow_instance_id, server_event_id, observed_at) \
-                     SELECT ?1, ?2, COALESCE(?3, (\
-                         SELECT id FROM events \
-                         WHERE event_type = 'WorkflowInstanceCreated' \
-                           AND json_extract(payload, '$.WorkflowInstanceCreated.originating_signal_id') = ?1 \
-                           AND json_extract(payload, '$.WorkflowInstanceCreated.workflow_instance_id') = ?2 \
-                         ORDER BY seq DESC LIMIT 1\
-                     )), ?4 \
-                     WHERE EXISTS (SELECT 1 FROM activity_signals WHERE signal_id = ?1) \
-                     ON CONFLICT(signal_id, workflow_instance_id) DO UPDATE SET \
-                     server_event_id = COALESCE(activity_signal_effects.server_event_id, excluded.server_event_id)",
+                correlate_activity_workflow_effect_sqlite(
+                    pool,
+                    signal_id,
+                    workflow_instance_id,
+                    server_event_id,
                 )
-                .bind(encode_uuid(signal_id))
-                .bind(encode_uuid(workflow_instance_id))
-                .bind(server_event_id.map(encode_uuid))
-                .bind(encode_timestamp(Utc::now()))
-                .execute(&mut *tx)
                 .await
-                .map_err(repository_sqlx_error)?
-                .rows_affected()
-                    > 0;
-                if inserted {
-                    sqlx::query(
-                        "UPDATE activity_signals SET \
-                         applied_effect_count = (SELECT COUNT(*) FROM activity_signal_effects e \
-                           WHERE e.signal_id = ?1 AND e.server_event_id IS NOT NULL), \
-                         state = CASE \
-                           WHEN expected_effect_count > 0 AND expected_effect_count = (\
-                             SELECT COUNT(*) FROM activity_signal_effects e \
-                             WHERE e.signal_id = ?1 AND e.server_event_id IS NOT NULL) \
-                           THEN 'Settled' ELSE state END, \
-                         result = CASE \
-                           WHEN expected_effect_count > 0 AND expected_effect_count = (\
-                             SELECT COUNT(*) FROM activity_signal_effects e \
-                             WHERE e.signal_id = ?1 AND e.server_event_id IS NOT NULL) \
-                           THEN 'Applied' ELSE result END \
-                         WHERE signal_id = ?1",
-                    )
-                    .bind(encode_uuid(signal_id))
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(repository_sqlx_error)?;
-                }
-                tx.commit().await.map_err(repository_sqlx_error)?;
-                Ok(inserted)
             }
         }
     }
 }
 
+async fn settle_ingress_translated_postgres(
+    pool: &PgPool,
+    input: &IngressActivityInput,
+    planned_effects: &[PlannedActivityEffectInput],
+) -> Result<(), RepositoryError> {
+    let mut tx = pool.begin().await.map_err(repository_sqlx_error)?;
+    sqlx::query(
+        "UPDATE activity_events SET state = 'Settled', result = 'Translated', rejection_reason = NULL \
+         WHERE event_id = $1 AND state <> 'Settled'",
+    )
+    .bind(input.event_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(repository_sqlx_error)?;
+    let expected = i64::try_from(planned_effects.len())
+        .map_err(|_| invalid_activity_input("planned effect count exceeds i64"))?;
+    let inserted = sqlx::query(
+        "INSERT INTO activity_signals \
+         (signal_id, event_id, minted_at, variant, source_kind, state, result, expected_effect_count, applied_effect_count) \
+         SELECT $1, $2, $3, $4, 'ExternalEvent', \
+           CASE WHEN $5 = 0 THEN 'Settled' ELSE 'Minted' END, \
+           CASE WHEN $5 = 0 THEN 'NoEffect' ELSE NULL END, $5, 0 \
+         WHERE EXISTS (SELECT 1 FROM activity_events WHERE event_id = $2 AND result = 'Translated') \
+         ON CONFLICT (signal_id) DO NOTHING",
+    )
+    .bind(input.signal_id)
+    .bind(input.event_id)
+    .bind(input.occurred_at)
+    .bind(input.variant)
+    .bind(expected)
+    .execute(&mut *tx)
+    .await
+    .map_err(repository_sqlx_error)?
+    .rows_affected()
+        == 1;
+    if inserted {
+        for effect in planned_effects {
+            insert_planned_effect_postgres(&mut tx, effect, input.occurred_at).await?;
+        }
+        for effect in planned_effects {
+            correlate_existing_event_postgres(&mut tx, effect).await?;
+        }
+        refresh_expected_effect_count_postgres(&mut tx, input.signal_id).await?;
+    }
+    tx.commit().await.map_err(repository_sqlx_error)
+}
+
+async fn settle_ingress_translated_sqlite(
+    pool: &SqlitePool,
+    input: &IngressActivityInput,
+    planned_effects: &[PlannedActivityEffectInput],
+) -> Result<(), RepositoryError> {
+    let mut tx = pool.begin().await.map_err(repository_sqlx_error)?;
+    sqlx::query(
+        "UPDATE activity_events SET state = 'Settled', result = 'Translated', rejection_reason = NULL \
+         WHERE event_id = ?1 AND state <> 'Settled'",
+    )
+    .bind(encode_uuid(input.event_id))
+    .execute(&mut *tx)
+    .await
+    .map_err(repository_sqlx_error)?;
+    let expected = i64::try_from(planned_effects.len())
+        .map_err(|_| invalid_activity_input("planned effect count exceeds i64"))?;
+    let inserted = sqlx::query(
+        "INSERT INTO activity_signals \
+         (signal_id, event_id, minted_at, variant, source_kind, state, result, expected_effect_count, applied_effect_count) \
+         SELECT ?1, ?2, ?3, ?4, 'ExternalEvent', \
+           CASE WHEN ?5 = 0 THEN 'Settled' ELSE 'Minted' END, \
+           CASE WHEN ?5 = 0 THEN 'NoEffect' ELSE NULL END, ?5, 0 \
+         WHERE EXISTS (SELECT 1 FROM activity_events WHERE event_id = ?2 AND result = 'Translated') \
+         ON CONFLICT(signal_id) DO NOTHING",
+    )
+    .bind(encode_uuid(input.signal_id))
+    .bind(encode_uuid(input.event_id))
+    .bind(encode_timestamp(input.occurred_at))
+    .bind(input.variant)
+    .bind(expected)
+    .execute(&mut *tx)
+    .await
+    .map_err(repository_sqlx_error)?
+    .rows_affected()
+        == 1;
+    if inserted {
+        for effect in planned_effects {
+            insert_planned_effect_sqlite(&mut tx, effect, input.occurred_at).await?;
+        }
+        for effect in planned_effects {
+            correlate_existing_event_sqlite(&mut tx, effect).await?;
+        }
+        refresh_expected_effect_count_sqlite(&mut tx, input.signal_id).await?;
+    }
+    tx.commit().await.map_err(repository_sqlx_error)
+}
+
+async fn record_standalone_postgres(
+    pool: &PgPool,
+    input: &StandaloneActivitySignalInput,
+    planned_effects: &[PlannedActivityEffectInput],
+) -> Result<(), RepositoryError> {
+    let mut tx = pool.begin().await.map_err(repository_sqlx_error)?;
+    let expected = i64::try_from(planned_effects.len())
+        .map_err(|_| invalid_activity_input("planned effect count exceeds i64"))?;
+    let inserted = sqlx::query(
+        "INSERT INTO activity_signals \
+         (signal_id, event_id, minted_at, variant, source_kind, state, result, expected_effect_count, applied_effect_count) \
+         VALUES ($1, NULL, $2, $3, $4, \
+           CASE WHEN $5 = 0 THEN 'Settled' ELSE 'Minted' END, \
+           CASE WHEN $5 = 0 THEN 'NoEffect' ELSE NULL END, $5, 0) \
+         ON CONFLICT (signal_id) DO NOTHING",
+    )
+    .bind(input.signal_id)
+    .bind(input.minted_at)
+    .bind(input.variant)
+    .bind(input.source_kind)
+    .bind(expected)
+    .execute(&mut *tx)
+    .await
+    .map_err(repository_sqlx_error)?
+    .rows_affected()
+        == 1;
+    if inserted {
+        for effect in planned_effects {
+            insert_planned_effect_postgres(&mut tx, effect, input.minted_at).await?;
+        }
+        for effect in planned_effects {
+            correlate_existing_event_postgres(&mut tx, effect).await?;
+        }
+        refresh_expected_effect_count_postgres(&mut tx, input.signal_id).await?;
+    }
+    tx.commit().await.map_err(repository_sqlx_error)
+}
+
+async fn record_standalone_sqlite(
+    pool: &SqlitePool,
+    input: &StandaloneActivitySignalInput,
+    planned_effects: &[PlannedActivityEffectInput],
+) -> Result<(), RepositoryError> {
+    let mut tx = pool.begin().await.map_err(repository_sqlx_error)?;
+    let expected = i64::try_from(planned_effects.len())
+        .map_err(|_| invalid_activity_input("planned effect count exceeds i64"))?;
+    let inserted = sqlx::query(
+        "INSERT INTO activity_signals \
+         (signal_id, event_id, minted_at, variant, source_kind, state, result, expected_effect_count, applied_effect_count) \
+         VALUES (?1, NULL, ?2, ?3, ?4, \
+           CASE WHEN ?5 = 0 THEN 'Settled' ELSE 'Minted' END, \
+           CASE WHEN ?5 = 0 THEN 'NoEffect' ELSE NULL END, ?5, 0) \
+         ON CONFLICT(signal_id) DO NOTHING",
+    )
+    .bind(encode_uuid(input.signal_id))
+    .bind(encode_timestamp(input.minted_at))
+    .bind(input.variant)
+    .bind(input.source_kind)
+    .bind(expected)
+    .execute(&mut *tx)
+    .await
+    .map_err(repository_sqlx_error)?
+    .rows_affected()
+        == 1;
+    if inserted {
+        for effect in planned_effects {
+            insert_planned_effect_sqlite(&mut tx, effect, input.minted_at).await?;
+        }
+        for effect in planned_effects {
+            correlate_existing_event_sqlite(&mut tx, effect).await?;
+        }
+        refresh_expected_effect_count_sqlite(&mut tx, input.signal_id).await?;
+    }
+    tx.commit().await.map_err(repository_sqlx_error)
+}
+
+async fn insert_planned_effect_postgres(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    effect: &PlannedActivityEffectInput,
+    observed_at: DateTime<Utc>,
+) -> Result<(), RepositoryError> {
+    sqlx::query(
+        "INSERT INTO activity_signal_effects \
+         (signal_id, effect_key, kind, target_kind, target_id, workflow_id, workflow_instance_id, edge_id, \
+          server_event_id, server_event_occurred_at, authoritative_evidence_count, observed_at) \
+         SELECT $1, $2, $3, $4, $5, $6, $7, $8, NULL, NULL, NULL, $9 \
+         WHERE EXISTS (SELECT 1 FROM activity_signals WHERE signal_id = $1) \
+         ON CONFLICT (signal_id, effect_key) DO NOTHING",
+    )
+    .bind(effect.signal_id)
+    .bind(effect.effect_key())
+    .bind(effect.kind.as_str())
+    .bind(effect.target_kind.map(ActivityEffectTargetKind::as_str))
+    .bind(effect.target_id)
+    .bind(effect.workflow_id)
+    .bind(effect.workflow_instance_id)
+    .bind(effect.edge_id)
+    .bind(observed_at)
+    .execute(&mut **tx)
+    .await
+    .map(|_| ())
+    .map_err(repository_sqlx_error)
+}
+
+async fn insert_planned_effect_sqlite(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    effect: &PlannedActivityEffectInput,
+    observed_at: DateTime<Utc>,
+) -> Result<(), RepositoryError> {
+    sqlx::query(
+        "INSERT INTO activity_signal_effects \
+         (signal_id, effect_key, kind, target_kind, target_id, workflow_id, workflow_instance_id, edge_id, \
+          server_event_id, server_event_occurred_at, authoritative_evidence_count, observed_at) \
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, NULL, NULL, ?9 \
+         WHERE EXISTS (SELECT 1 FROM activity_signals WHERE signal_id = ?1) \
+         ON CONFLICT(signal_id, effect_key) DO NOTHING",
+    )
+    .bind(encode_uuid(effect.signal_id))
+    .bind(effect.effect_key())
+    .bind(effect.kind.as_str())
+    .bind(effect.target_kind.map(ActivityEffectTargetKind::as_str))
+    .bind(effect.target_id.map(encode_uuid))
+    .bind(effect.workflow_id.map(encode_uuid))
+    .bind(effect.workflow_instance_id.map(encode_uuid))
+    .bind(effect.edge_id.map(encode_uuid))
+    .bind(encode_timestamp(observed_at))
+    .execute(&mut **tx)
+    .await
+    .map(|_| ())
+    .map_err(repository_sqlx_error)
+}
+
+async fn correlate_existing_event_postgres(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    effect: &PlannedActivityEffectInput,
+) -> Result<(), RepositoryError> {
+    let event = match effect.kind {
+        ActivityEffectKind::Trigger | ActivityEffectKind::ReplayTrigger => {
+            sqlx::query(
+                "SELECT id, ts, payload->'WorkflowInstanceCreated'->>'workflow_instance_id' AS workflow_instance_id \
+                 FROM events WHERE event_type = 'WorkflowInstanceCreated' \
+                   AND payload->'WorkflowInstanceCreated'->>'originating_signal_id' = $1::text \
+                   AND (\
+                     ($2::uuid IS NOT NULL AND payload->'WorkflowInstanceCreated'->>'workflow_instance_id' = $2::text) \
+                     OR ($2::uuid IS NULL AND (\
+                       $3::uuid IS NULL \
+                       OR EXISTS (SELECT 1 FROM workflow_instances wi \
+                                  WHERE wi.id::text = payload->'WorkflowInstanceCreated'->>'workflow_instance_id' \
+                                    AND wi.workflow_id = $3) \
+                       OR (SELECT COUNT(*) FROM activity_signal_effects e \
+                           WHERE e.signal_id = $1 AND e.kind IN ('Trigger', 'ReplayTrigger')) = 1\
+                     ))\
+                   ) \
+                   AND NOT EXISTS (SELECT 1 FROM activity_signal_effects e WHERE e.server_event_id = events.id) \
+                 ORDER BY seq LIMIT 1",
+            )
+            .bind(effect.signal_id)
+            .bind(effect.workflow_instance_id)
+            .bind(effect.workflow_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(repository_sqlx_error)?
+        }
+        ActivityEffectKind::GateOutcome => {
+            let (Some(workflow_instance_id), Some(edge_id)) =
+                (effect.workflow_instance_id, effect.edge_id)
+            else {
+                return Ok(());
+            };
+            sqlx::query(
+                "SELECT id, ts, payload->'GateOutcome'->>'workflow_instance_id' AS workflow_instance_id \
+                 FROM events WHERE event_type = 'GateOutcome' \
+                   AND payload->'GateOutcome'->>'signal_id' = $1::text \
+                   AND payload->'GateOutcome'->>'workflow_instance_id' = $2::text \
+                   AND payload->'GateOutcome'->>'edge_id' = $3::text \
+                   AND NOT EXISTS (SELECT 1 FROM activity_signal_effects e WHERE e.server_event_id = events.id) \
+                 ORDER BY seq LIMIT 1",
+            )
+            .bind(effect.signal_id)
+            .bind(workflow_instance_id)
+            .bind(edge_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(repository_sqlx_error)?
+        }
+        ActivityEffectKind::Cancel
+        | ActivityEffectKind::ReplayResume => return Ok(()),
+    };
+    let Some(event) = event else {
+        return Ok(());
+    };
+    let workflow_instance_id = event
+        .try_get::<String, _>("workflow_instance_id")
+        .ok()
+        .and_then(|value| Uuid::parse_str(&value).ok());
+    let Some(workflow_instance_id) = workflow_instance_id else {
+        return Ok(());
+    };
+    sqlx::query(
+        "UPDATE activity_signal_effects SET workflow_instance_id = COALESCE(workflow_instance_id, $3), \
+         server_event_id = $4, server_event_occurred_at = $5, authoritative_evidence_count = 1 \
+         WHERE signal_id = $1 AND effect_key = $2 AND server_event_id IS NULL",
+    )
+    .bind(effect.signal_id)
+    .bind(effect.effect_key())
+    .bind(workflow_instance_id)
+    .bind(event.try_get::<Uuid, _>("id").map_err(repository_sqlx_error)?)
+    .bind(
+        event
+            .try_get::<DateTime<Utc>, _>("ts")
+            .map_err(repository_sqlx_error)?,
+    )
+    .execute(&mut **tx)
+    .await
+    .map(|_| ())
+    .map_err(repository_sqlx_error)
+}
+
+async fn correlate_existing_event_sqlite(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    effect: &PlannedActivityEffectInput,
+) -> Result<(), RepositoryError> {
+    let signal_id = encode_uuid(effect.signal_id);
+    let event = match effect.kind {
+        ActivityEffectKind::Trigger | ActivityEffectKind::ReplayTrigger => {
+            sqlx::query(
+                "SELECT id, ts, json_extract(payload, '$.WorkflowInstanceCreated.workflow_instance_id') AS workflow_instance_id \
+                 FROM events WHERE event_type = 'WorkflowInstanceCreated' \
+                   AND json_extract(payload, '$.WorkflowInstanceCreated.originating_signal_id') = ?1 \
+                   AND (\
+                     (?2 IS NOT NULL AND json_extract(payload, '$.WorkflowInstanceCreated.workflow_instance_id') = ?2) \
+                     OR (?2 IS NULL AND (\
+                       ?3 IS NULL \
+                       OR EXISTS (SELECT 1 FROM workflow_instances wi \
+                                  WHERE wi.id = json_extract(payload, '$.WorkflowInstanceCreated.workflow_instance_id') \
+                                    AND wi.workflow_id = ?3) \
+                       OR (SELECT COUNT(*) FROM activity_signal_effects e \
+                           WHERE e.signal_id = ?1 AND e.kind IN ('Trigger', 'ReplayTrigger')) = 1\
+                     ))\
+                   ) \
+                   AND NOT EXISTS (SELECT 1 FROM activity_signal_effects e WHERE e.server_event_id = events.id) \
+                 ORDER BY seq LIMIT 1",
+            )
+            .bind(&signal_id)
+            .bind(effect.workflow_instance_id.map(encode_uuid))
+            .bind(effect.workflow_id.map(encode_uuid))
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(repository_sqlx_error)?
+        }
+        ActivityEffectKind::GateOutcome => {
+            let (Some(workflow_instance_id), Some(edge_id)) =
+                (effect.workflow_instance_id, effect.edge_id)
+            else {
+                return Ok(());
+            };
+            sqlx::query(
+                "SELECT id, ts, json_extract(payload, '$.GateOutcome.workflow_instance_id') AS workflow_instance_id \
+                 FROM events WHERE event_type = 'GateOutcome' \
+                   AND json_extract(payload, '$.GateOutcome.signal_id') = ?1 \
+                   AND json_extract(payload, '$.GateOutcome.workflow_instance_id') = ?2 \
+                   AND json_extract(payload, '$.GateOutcome.edge_id') = ?3 \
+                   AND NOT EXISTS (SELECT 1 FROM activity_signal_effects e WHERE e.server_event_id = events.id) \
+                 ORDER BY seq LIMIT 1",
+            )
+            .bind(&signal_id)
+            .bind(encode_uuid(workflow_instance_id))
+            .bind(encode_uuid(edge_id))
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(repository_sqlx_error)?
+        }
+        ActivityEffectKind::Cancel
+        | ActivityEffectKind::ReplayResume => return Ok(()),
+    };
+    let Some(event) = event else {
+        return Ok(());
+    };
+    let workflow_instance_id = event
+        .try_get::<String, _>("workflow_instance_id")
+        .ok()
+        .and_then(|value| Uuid::parse_str(&value).ok());
+    let Some(workflow_instance_id) = workflow_instance_id else {
+        return Ok(());
+    };
+    sqlx::query(
+        "UPDATE activity_signal_effects SET workflow_instance_id = COALESCE(workflow_instance_id, ?3), \
+         server_event_id = ?4, server_event_occurred_at = ?5, authoritative_evidence_count = 1 \
+         WHERE signal_id = ?1 AND effect_key = ?2 AND server_event_id IS NULL",
+    )
+    .bind(signal_id)
+    .bind(effect.effect_key())
+    .bind(encode_uuid(workflow_instance_id))
+    .bind(event.try_get::<String, _>("id").map_err(repository_sqlx_error)?)
+    .bind(event.try_get::<i64, _>("ts").map_err(repository_sqlx_error)?)
+    .execute(&mut **tx)
+    .await
+    .map(|_| ())
+    .map_err(repository_sqlx_error)
+}
+
+async fn refresh_expected_effect_count_postgres(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    signal_id: Uuid,
+) -> Result<(), RepositoryError> {
+    sqlx::query(
+        "UPDATE activity_signals s SET \
+         expected_effect_count = planned.count, \
+         applied_effect_count = planned.applied, \
+         state = CASE \
+           WHEN planned.count = 0 THEN 'Settled' \
+           WHEN planned.count = planned.applied THEN 'Settled' \
+           ELSE s.state END, \
+         result = CASE \
+           WHEN planned.count = 0 THEN 'NoEffect' \
+           WHEN planned.count = planned.applied THEN 'Applied' \
+           ELSE s.result END \
+         FROM (SELECT COUNT(*) AS count, \
+                      COUNT(*) FILTER (WHERE server_event_id IS NOT NULL OR authoritative_evidence_count > 0) AS applied \
+               FROM activity_signal_effects WHERE signal_id = $1) planned \
+         WHERE s.signal_id = $1",
+    )
+    .bind(signal_id)
+    .execute(&mut **tx)
+    .await
+    .map(|_| ())
+    .map_err(repository_sqlx_error)
+}
+
+async fn refresh_expected_effect_count_sqlite(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    signal_id: Uuid,
+) -> Result<(), RepositoryError> {
+    sqlx::query(
+        "UPDATE activity_signals SET \
+         expected_effect_count = (SELECT COUNT(*) FROM activity_signal_effects WHERE signal_id = ?1), \
+         applied_effect_count = (SELECT COUNT(*) FROM activity_signal_effects \
+                                 WHERE signal_id = ?1 AND (server_event_id IS NOT NULL OR authoritative_evidence_count > 0)), \
+         state = CASE \
+           WHEN (SELECT COUNT(*) FROM activity_signal_effects WHERE signal_id = ?1) = 0 THEN 'Settled' \
+           WHEN (SELECT COUNT(*) FROM activity_signal_effects WHERE signal_id = ?1) = \
+                (SELECT COUNT(*) FROM activity_signal_effects WHERE signal_id = ?1 \
+                 AND (server_event_id IS NOT NULL OR authoritative_evidence_count > 0)) THEN 'Settled' \
+           ELSE state END, \
+         result = CASE \
+           WHEN (SELECT COUNT(*) FROM activity_signal_effects WHERE signal_id = ?1) = 0 THEN 'NoEffect' \
+           WHEN (SELECT COUNT(*) FROM activity_signal_effects WHERE signal_id = ?1) = \
+                (SELECT COUNT(*) FROM activity_signal_effects WHERE signal_id = ?1 \
+                 AND (server_event_id IS NOT NULL OR authoritative_evidence_count > 0)) THEN 'Applied' \
+           ELSE result END \
+         WHERE signal_id = ?1",
+    )
+    .bind(encode_uuid(signal_id))
+    .execute(&mut **tx)
+    .await
+    .map(|_| ())
+    .map_err(repository_sqlx_error)
+}
+
+async fn settle_authoritative_count_postgres(
+    pool: &PgPool,
+    signal_id: Uuid,
+    matched_count: i64,
+) -> Result<bool, RepositoryError> {
+    let mut tx = pool.begin().await.map_err(repository_sqlx_error)?;
+    let evidence_rows = sqlx::query(
+        "UPDATE activity_signal_effects SET authoritative_evidence_count = $2 \
+         WHERE signal_id = $1 AND kind = 'Cancel' AND target_kind = 'ByTag' \
+           AND authoritative_evidence_count IS NULL AND server_event_id IS NULL",
+    )
+    .bind(signal_id)
+    .bind(matched_count)
+    .execute(&mut *tx)
+    .await
+    .map_err(repository_sqlx_error)?
+    .rows_affected();
+    if evidence_rows == 1 {
+        sqlx::query(
+            "UPDATE activity_signals SET state = 'Settled', \
+             result = CASE WHEN $2 = 0 THEN 'NoEffect' ELSE 'Applied' END, \
+             applied_effect_count = CASE WHEN $2 = 0 THEN 0 ELSE 1 END \
+             WHERE signal_id = $1 AND expected_effect_count = 1",
+        )
+        .bind(signal_id)
+        .bind(matched_count)
+        .execute(&mut *tx)
+        .await
+        .map_err(repository_sqlx_error)?;
+    }
+    tx.commit().await.map_err(repository_sqlx_error)?;
+    Ok(evidence_rows == 1)
+}
+
+async fn settle_authoritative_count_sqlite(
+    pool: &SqlitePool,
+    signal_id: Uuid,
+    matched_count: i64,
+) -> Result<bool, RepositoryError> {
+    let mut tx = pool.begin().await.map_err(repository_sqlx_error)?;
+    let evidence_rows = sqlx::query(
+        "UPDATE activity_signal_effects SET authoritative_evidence_count = ?2 \
+         WHERE signal_id = ?1 AND kind = 'Cancel' AND target_kind = 'ByTag' \
+           AND authoritative_evidence_count IS NULL AND server_event_id IS NULL",
+    )
+    .bind(encode_uuid(signal_id))
+    .bind(matched_count)
+    .execute(&mut *tx)
+    .await
+    .map_err(repository_sqlx_error)?
+    .rows_affected();
+    if evidence_rows == 1 {
+        sqlx::query(
+            "UPDATE activity_signals SET state = 'Settled', \
+             result = CASE WHEN ?2 = 0 THEN 'NoEffect' ELSE 'Applied' END, \
+             applied_effect_count = CASE WHEN ?2 = 0 THEN 0 ELSE 1 END \
+             WHERE signal_id = ?1 AND expected_effect_count = 1",
+        )
+        .bind(encode_uuid(signal_id))
+        .bind(matched_count)
+        .execute(&mut *tx)
+        .await
+        .map_err(repository_sqlx_error)?;
+    }
+    tx.commit().await.map_err(repository_sqlx_error)?;
+    Ok(evidence_rows == 1)
+}
+
+async fn correlate_activity_workflow_effect_postgres(
+    pool: &PgPool,
+    signal_id: Uuid,
+    workflow_instance_id: Uuid,
+    server_event_id: Option<Uuid>,
+) -> Result<bool, RepositoryError> {
+    let rows = sqlx::query(
+        "WITH authoritative_event AS (\
+           SELECT id, ts FROM events WHERE id = $3 \
+             AND event_type = 'WorkflowInstanceCreated' \
+             AND payload->'WorkflowInstanceCreated'->>'originating_signal_id' = $1::text \
+             AND payload->'WorkflowInstanceCreated'->>'workflow_instance_id' = $2::text \
+           UNION ALL SELECT NULL::uuid, NULL::timestamptz WHERE $3::uuid IS NULL\
+         ), candidate AS (\
+           SELECT effect_key FROM activity_signal_effects e \
+           WHERE signal_id = $1 AND kind IN ('Trigger', 'ReplayTrigger') \
+             AND (\
+               workflow_instance_id = $2 \
+               OR (workflow_instance_id IS NULL AND (\
+                 workflow_id = (SELECT workflow_id FROM workflow_instances WHERE id = $2 LIMIT 1) \
+                 OR ((SELECT workflow_id FROM workflow_instances WHERE id = $2 LIMIT 1) IS NULL \
+                   AND (SELECT COUNT(*) FROM activity_signal_effects unresolved \
+                        WHERE unresolved.signal_id = $1 \
+                          AND unresolved.kind IN ('Trigger', 'ReplayTrigger') \
+                          AND unresolved.server_event_id IS NULL) = 1)\
+               ))\
+             ) \
+             AND server_event_id IS NULL \
+           ORDER BY (workflow_instance_id = $2) DESC, \
+                    (workflow_id = (SELECT workflow_id FROM workflow_instances WHERE id = $2 LIMIT 1)) DESC, \
+                    effect_key LIMIT 1\
+         ) \
+         UPDATE activity_signal_effects e SET workflow_instance_id = $2, \
+           server_event_id = authoritative_event.id, \
+           server_event_occurred_at = authoritative_event.ts, \
+           authoritative_evidence_count = CASE WHEN authoritative_event.id IS NULL THEN e.authoritative_evidence_count ELSE 1 END \
+         FROM candidate, authoritative_event \
+         WHERE e.signal_id = $1 AND e.effect_key = candidate.effect_key",
+    )
+    .bind(signal_id)
+    .bind(workflow_instance_id)
+    .bind(server_event_id)
+    .execute(pool)
+    .await
+    .map_err(repository_sqlx_error)?
+    .rows_affected();
+    Ok(rows == 1)
+}
+
+async fn correlate_activity_workflow_effect_sqlite(
+    pool: &SqlitePool,
+    signal_id: Uuid,
+    workflow_instance_id: Uuid,
+    server_event_id: Option<Uuid>,
+) -> Result<bool, RepositoryError> {
+    let signal = encode_uuid(signal_id);
+    let instance = encode_uuid(workflow_instance_id);
+    let event = server_event_id.map(encode_uuid);
+    let rows = sqlx::query(
+        "UPDATE activity_signal_effects SET workflow_instance_id = ?2, \
+           server_event_id = CASE WHEN ?3 IS NULL THEN server_event_id ELSE ?3 END, \
+           server_event_occurred_at = CASE WHEN ?3 IS NULL THEN server_event_occurred_at ELSE (\
+             SELECT ts FROM events WHERE id = ?3 AND event_type = 'WorkflowInstanceCreated' \
+               AND json_extract(payload, '$.WorkflowInstanceCreated.originating_signal_id') = ?1 \
+               AND json_extract(payload, '$.WorkflowInstanceCreated.workflow_instance_id') = ?2\
+           ) END, \
+           authoritative_evidence_count = CASE WHEN ?3 IS NULL THEN authoritative_evidence_count ELSE 1 END \
+         WHERE signal_id = ?1 AND effect_key = (\
+           SELECT effect_key FROM activity_signal_effects e \
+           WHERE signal_id = ?1 AND kind IN ('Trigger', 'ReplayTrigger') \
+             AND (\
+               workflow_instance_id = ?2 \
+               OR (workflow_instance_id IS NULL AND (\
+                 workflow_id = (SELECT workflow_id FROM workflow_instances WHERE id = ?2 LIMIT 1) \
+                 OR ((SELECT workflow_id FROM workflow_instances WHERE id = ?2 LIMIT 1) IS NULL \
+                   AND (SELECT COUNT(*) FROM activity_signal_effects unresolved \
+                        WHERE unresolved.signal_id = ?1 \
+                          AND unresolved.kind IN ('Trigger', 'ReplayTrigger') \
+                          AND unresolved.server_event_id IS NULL) = 1)\
+               ))\
+             ) \
+             AND server_event_id IS NULL \
+           ORDER BY (workflow_instance_id = ?2) DESC, \
+                    (workflow_id = (SELECT workflow_id FROM workflow_instances WHERE id = ?2 LIMIT 1)) DESC, \
+                    effect_key LIMIT 1\
+         ) AND (?3 IS NULL OR EXISTS (\
+           SELECT 1 FROM events WHERE id = ?3 AND event_type = 'WorkflowInstanceCreated' \
+             AND json_extract(payload, '$.WorkflowInstanceCreated.originating_signal_id') = ?1 \
+             AND json_extract(payload, '$.WorkflowInstanceCreated.workflow_instance_id') = ?2\
+         ))",
+    )
+    .bind(signal)
+    .bind(instance)
+    .bind(event)
+    .execute(pool)
+    .await
+    .map_err(repository_sqlx_error)?
+    .rows_affected();
+    Ok(rows == 1)
+}
+
+fn validate_planned_effects(
+    signal_id: Uuid,
+    planned_effects: &[PlannedActivityEffectInput],
+) -> Result<(), RepositoryError> {
+    if planned_effects
+        .iter()
+        .any(|effect| effect.signal_id != signal_id)
+    {
+        return Err(invalid_activity_input(
+            "planned effect signal id does not match Activity Signal",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_rejection_reason(reason: &str) -> Result<(), RepositoryError> {
+    match reason {
+        "WorkflowNotFound" | "InputValidation" | "CaptureExtraction" => Ok(()),
+        _ => Err(invalid_activity_input("unknown ingress rejection reason")),
+    }
+}
 impl ReadOnlyRepositoryBundle {
     pub async fn activity_history_started_at(&self) -> Result<DateTime<Utc>, RepositoryError> {
         history_started_at(&self.pool).await
@@ -315,7 +1142,23 @@ impl ReadOnlyRepositoryBundle {
         before: Option<i64>,
         limit: i64,
     ) -> Result<ActivityPage<ActivityEventRecord>, RepositoryError> {
-        events_page(&self.pool, high_water, before, limit).await
+        self.activity_events_page_filtered(
+            &ActivityEventFilter::default(),
+            high_water,
+            before,
+            limit,
+        )
+        .await
+    }
+
+    pub async fn activity_events_page_filtered(
+        &self,
+        filter: &ActivityEventFilter,
+        high_water: Option<i64>,
+        before: Option<i64>,
+        limit: i64,
+    ) -> Result<ActivityPage<ActivityEventRecord>, RepositoryError> {
+        events_page(&self.pool, filter, high_water, before, limit).await
     }
 
     pub async fn activity_signals_page(
@@ -324,7 +1167,23 @@ impl ReadOnlyRepositoryBundle {
         before: Option<i64>,
         limit: i64,
     ) -> Result<ActivityPage<ActivitySignalRecord>, RepositoryError> {
-        signals_page(&self.pool, high_water, before, limit).await
+        self.activity_signals_page_filtered(
+            &ActivitySignalFilter::default(),
+            high_water,
+            before,
+            limit,
+        )
+        .await
+    }
+
+    pub async fn activity_signals_page_filtered(
+        &self,
+        filter: &ActivitySignalFilter,
+        high_water: Option<i64>,
+        before: Option<i64>,
+        limit: i64,
+    ) -> Result<ActivityPage<ActivitySignalRecord>, RepositoryError> {
+        signals_page(&self.pool, filter, high_water, before, limit).await
     }
 
     pub async fn activity_external_events_for_server_events(
@@ -422,6 +1281,18 @@ async fn record_accepted_postgres(
     .execute(&mut *tx)
     .await
     .map_err(repository_sqlx_error)?;
+    let planned_effect = PlannedActivityEffectInput {
+        signal_id: input.signal_id,
+        kind: ActivityEffectKind::Trigger,
+        target_kind: Some(ActivityEffectTargetKind::Workflow),
+        target_id: Some(input.workflow_id),
+        workflow_id: Some(input.workflow_id),
+        workflow_instance_id: None,
+        edge_id: None,
+    };
+    insert_planned_effect_postgres(&mut tx, &planned_effect, input.received_at).await?;
+    correlate_existing_event_postgres(&mut tx, &planned_effect).await?;
+    refresh_expected_effect_count_postgres(&mut tx, input.signal_id).await?;
     sqlx::query(
         "INSERT INTO signal_captures \
          (signal_id, workflow_id, workflow_version, captures) VALUES ($1, $2, $3, $4)",
@@ -465,6 +1336,18 @@ async fn record_accepted_sqlite(
     .execute(&mut *tx)
     .await
     .map_err(repository_sqlx_error)?;
+    let planned_effect = PlannedActivityEffectInput {
+        signal_id: input.signal_id,
+        kind: ActivityEffectKind::Trigger,
+        target_kind: Some(ActivityEffectTargetKind::Workflow),
+        target_id: Some(input.workflow_id),
+        workflow_id: Some(input.workflow_id),
+        workflow_instance_id: None,
+        edge_id: None,
+    };
+    insert_planned_effect_sqlite(&mut tx, &planned_effect, input.received_at).await?;
+    correlate_existing_event_sqlite(&mut tx, &planned_effect).await?;
+    refresh_expected_effect_count_sqlite(&mut tx, input.signal_id).await?;
     sqlx::query(
         "INSERT INTO signal_captures \
          (signal_id, workflow_id, workflow_version, captures) VALUES (?1, ?2, ?3, ?4)",
@@ -670,11 +1553,9 @@ async fn effects_for_signal(
 ) -> Result<Vec<ActivityEffectRecord>, RepositoryError> {
     match pool {
         BackendPool::Postgres(pool) => sqlx::query(
-            "SELECT e.signal_id, e.workflow_instance_id, e.server_event_id, e.observed_at, a.workflow_id \
-             FROM activity_signal_effects e \
-             JOIN activity_signals s ON s.signal_id = e.signal_id \
-             LEFT JOIN activity_events a ON a.event_id = s.event_id \
-             WHERE e.signal_id = $1 ORDER BY e.observed_at, e.workflow_instance_id",
+            "SELECT signal_id, kind, target_kind, target_id, workflow_instance_id, workflow_id, edge_id, \
+                    server_event_id, server_event_occurred_at, authoritative_evidence_count, observed_at \
+             FROM activity_signal_effects WHERE signal_id = $1 ORDER BY effect_key",
         )
         .bind(signal_id)
         .fetch_all(pool)
@@ -683,18 +1564,22 @@ async fn effects_for_signal(
         .into_iter()
         .map(|row| Ok(ActivityEffectRecord {
             signal_id: row.try_get("signal_id").map_err(repository_sqlx_error)?,
+            kind: row.try_get("kind").map_err(repository_sqlx_error)?,
+            target_kind: row.try_get("target_kind").map_err(repository_sqlx_error)?,
+            target_id: row.try_get("target_id").map_err(repository_sqlx_error)?,
             workflow_instance_id: row.try_get("workflow_instance_id").map_err(repository_sqlx_error)?,
             workflow_id: row.try_get("workflow_id").map_err(repository_sqlx_error)?,
+            edge_id: row.try_get("edge_id").map_err(repository_sqlx_error)?,
             server_event_id: row.try_get("server_event_id").map_err(repository_sqlx_error)?,
+            server_event_occurred_at: row.try_get("server_event_occurred_at").map_err(repository_sqlx_error)?,
+            authoritative_evidence_count: row.try_get("authoritative_evidence_count").map_err(repository_sqlx_error)?,
             observed_at: row.try_get("observed_at").map_err(repository_sqlx_error)?,
         }))
         .collect(),
         BackendPool::Sqlite(pool) => sqlx::query(
-            "SELECT e.signal_id, e.workflow_instance_id, e.server_event_id, e.observed_at, a.workflow_id \
-             FROM activity_signal_effects e \
-             JOIN activity_signals s ON s.signal_id = e.signal_id \
-             LEFT JOIN activity_events a ON a.event_id = s.event_id \
-             WHERE e.signal_id = ?1 ORDER BY e.observed_at, e.workflow_instance_id",
+            "SELECT signal_id, kind, target_kind, target_id, workflow_instance_id, workflow_id, edge_id, \
+                    server_event_id, server_event_occurred_at, authoritative_evidence_count, observed_at \
+             FROM activity_signal_effects WHERE signal_id = ?1 ORDER BY effect_key",
         )
         .bind(encode_uuid(signal_id))
         .fetch_all(pool)
@@ -703,9 +1588,15 @@ async fn effects_for_signal(
         .into_iter()
         .map(|row| Ok(ActivityEffectRecord {
             signal_id: decode_uuid(row.try_get::<String, _>("signal_id").map_err(repository_sqlx_error)?.as_str()).map_err(corrupt)?,
-            workflow_instance_id: decode_uuid(row.try_get::<String, _>("workflow_instance_id").map_err(repository_sqlx_error)?.as_str()).map_err(corrupt)?,
+            kind: row.try_get("kind").map_err(repository_sqlx_error)?,
+            target_kind: row.try_get("target_kind").map_err(repository_sqlx_error)?,
+            target_id: row.try_get::<Option<String>, _>("target_id").map_err(repository_sqlx_error)?.map(|v| decode_uuid(&v).map_err(corrupt)).transpose()?,
+            workflow_instance_id: row.try_get::<Option<String>, _>("workflow_instance_id").map_err(repository_sqlx_error)?.map(|v| decode_uuid(&v).map_err(corrupt)).transpose()?,
             workflow_id: row.try_get::<Option<String>, _>("workflow_id").map_err(repository_sqlx_error)?.map(|v| decode_uuid(&v).map_err(corrupt)).transpose()?,
+            edge_id: row.try_get::<Option<String>, _>("edge_id").map_err(repository_sqlx_error)?.map(|v| decode_uuid(&v).map_err(corrupt)).transpose()?,
             server_event_id: row.try_get::<Option<String>, _>("server_event_id").map_err(repository_sqlx_error)?.map(|v| decode_uuid(&v).map_err(corrupt)).transpose()?,
+            server_event_occurred_at: row.try_get::<Option<i64>, _>("server_event_occurred_at").map_err(repository_sqlx_error)?.map(|v| decode_timestamp(v).map_err(corrupt)).transpose()?,
+            authoritative_evidence_count: row.try_get("authoritative_evidence_count").map_err(repository_sqlx_error)?,
             observed_at: decode_timestamp(row.try_get("observed_at").map_err(repository_sqlx_error)?).map_err(corrupt)?,
         }))
         .collect(),
@@ -714,24 +1605,53 @@ async fn effects_for_signal(
 
 async fn events_page(
     pool: &BackendPool,
+    filter: &ActivityEventFilter,
     high_water: Option<i64>,
     before: Option<i64>,
     limit: i64,
 ) -> Result<ActivityPage<ActivityEventRecord>, RepositoryError> {
     let history_started_at = history_started_at(pool).await?;
+    let states = filter.states.clone();
+    let results = filter.results.clone();
+    let transports = filter.transports.clone();
+    let sqlite_states = serde_json::to_string(&states).map_err(corrupt)?;
+    let sqlite_results = serde_json::to_string(&results).map_err(corrupt)?;
+    let sqlite_transports = serde_json::to_string(&transports).map_err(corrupt)?;
     let high_water = match high_water {
         Some(value) => Some(value),
         None => match pool {
-            BackendPool::Postgres(pool) => {
-                sqlx::query_scalar("SELECT MAX(seq) FROM activity_events")
-                    .fetch_one(pool)
-                    .await
-                    .map_err(repository_sqlx_error)?
-            }
-            BackendPool::Sqlite(pool) => sqlx::query_scalar("SELECT MAX(seq) FROM activity_events")
-                .fetch_one(pool)
-                .await
-                .map_err(repository_sqlx_error)?,
+            BackendPool::Postgres(pool) => sqlx::query_scalar(
+                "SELECT MAX(seq) FROM activity_events WHERE \
+                 ($1::timestamptz IS NULL OR received_at > $1) AND \
+                 ($2::timestamptz IS NULL OR received_at < $2) AND \
+                 (cardinality($3::text[]) = 0 OR state = ANY($3)) AND \
+                 (cardinality($4::text[]) = 0 OR result = ANY($4)) AND \
+                 (cardinality($5::text[]) = 0 OR transport = ANY($5))",
+            )
+            .bind(filter.occurred_after)
+            .bind(filter.occurred_before)
+            .bind(&states)
+            .bind(&results)
+            .bind(&transports)
+            .fetch_one(pool)
+            .await
+            .map_err(repository_sqlx_error)?,
+            BackendPool::Sqlite(pool) => sqlx::query_scalar(
+                "SELECT MAX(seq) FROM activity_events WHERE \
+                 (?1 IS NULL OR received_at > ?1) AND \
+                 (?2 IS NULL OR received_at < ?2) AND \
+                 (json_array_length(?3) = 0 OR state IN (SELECT value FROM json_each(?3))) AND \
+                 (json_array_length(?4) = 0 OR result IN (SELECT value FROM json_each(?4))) AND \
+                 (json_array_length(?5) = 0 OR transport IN (SELECT value FROM json_each(?5)))",
+            )
+            .bind(filter.occurred_after.map(encode_timestamp))
+            .bind(filter.occurred_before.map(encode_timestamp))
+            .bind(&sqlite_states)
+            .bind(&sqlite_results)
+            .bind(&sqlite_transports)
+            .fetch_one(pool)
+            .await
+            .map_err(repository_sqlx_error)?,
         },
     };
     let Some(high_water_value) = high_water else {
@@ -745,19 +1665,44 @@ async fn events_page(
     let boundary = before.unwrap_or(i64::MAX);
     let (rows, matching_count) = match pool {
         BackendPool::Postgres(pool) => {
-            let sql = format!("SELECT {EVENT_COLUMNS} FROM activity_events WHERE seq <= $1 AND seq < $2 ORDER BY seq DESC LIMIT $3");
+            let sql = format!(
+                "SELECT {EVENT_COLUMNS} FROM activity_events WHERE \
+                 ($1::timestamptz IS NULL OR received_at > $1) AND \
+                 ($2::timestamptz IS NULL OR received_at < $2) AND \
+                 (cardinality($3::text[]) = 0 OR state = ANY($3)) AND \
+                 (cardinality($4::text[]) = 0 OR result = ANY($4)) AND \
+                 (cardinality($5::text[]) = 0 OR transport = ANY($5)) AND \
+                 seq <= $6 AND seq < $7 ORDER BY seq DESC LIMIT $8"
+            );
             let rows = sqlx::query(&sql)
+                .bind(filter.occurred_after)
+                .bind(filter.occurred_before)
+                .bind(&states)
+                .bind(&results)
+                .bind(&transports)
                 .bind(high_water_value)
                 .bind(boundary)
                 .bind(limit)
                 .fetch_all(pool)
                 .await
                 .map_err(repository_sqlx_error)?;
-            let count = sqlx::query_scalar("SELECT COUNT(*) FROM activity_events WHERE seq <= $1")
-                .bind(high_water_value)
-                .fetch_one(pool)
-                .await
-                .map_err(repository_sqlx_error)?;
+            let count = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM activity_events WHERE \
+                 ($1::timestamptz IS NULL OR received_at > $1) AND \
+                 ($2::timestamptz IS NULL OR received_at < $2) AND \
+                 (cardinality($3::text[]) = 0 OR state = ANY($3)) AND \
+                 (cardinality($4::text[]) = 0 OR result = ANY($4)) AND \
+                 (cardinality($5::text[]) = 0 OR transport = ANY($5)) AND seq <= $6",
+            )
+            .bind(filter.occurred_after)
+            .bind(filter.occurred_before)
+            .bind(&states)
+            .bind(&results)
+            .bind(&transports)
+            .bind(high_water_value)
+            .fetch_one(pool)
+            .await
+            .map_err(repository_sqlx_error)?;
             (
                 rows.into_iter()
                     .map(decode_event_postgres)
@@ -766,19 +1711,44 @@ async fn events_page(
             )
         }
         BackendPool::Sqlite(pool) => {
-            let sql = format!("SELECT {EVENT_COLUMNS} FROM activity_events WHERE seq <= ?1 AND seq < ?2 ORDER BY seq DESC LIMIT ?3");
+            let sql = format!(
+                "SELECT {EVENT_COLUMNS} FROM activity_events WHERE \
+                 (?1 IS NULL OR received_at > ?1) AND \
+                 (?2 IS NULL OR received_at < ?2) AND \
+                 (json_array_length(?3) = 0 OR state IN (SELECT value FROM json_each(?3))) AND \
+                 (json_array_length(?4) = 0 OR result IN (SELECT value FROM json_each(?4))) AND \
+                 (json_array_length(?5) = 0 OR transport IN (SELECT value FROM json_each(?5))) AND \
+                 seq <= ?6 AND seq < ?7 ORDER BY seq DESC LIMIT ?8"
+            );
             let rows = sqlx::query(&sql)
+                .bind(filter.occurred_after.map(encode_timestamp))
+                .bind(filter.occurred_before.map(encode_timestamp))
+                .bind(&sqlite_states)
+                .bind(&sqlite_results)
+                .bind(&sqlite_transports)
                 .bind(high_water_value)
                 .bind(boundary)
                 .bind(limit)
                 .fetch_all(pool)
                 .await
                 .map_err(repository_sqlx_error)?;
-            let count = sqlx::query_scalar("SELECT COUNT(*) FROM activity_events WHERE seq <= ?1")
-                .bind(high_water_value)
-                .fetch_one(pool)
-                .await
-                .map_err(repository_sqlx_error)?;
+            let count = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM activity_events WHERE \
+                 (?1 IS NULL OR received_at > ?1) AND \
+                 (?2 IS NULL OR received_at < ?2) AND \
+                 (json_array_length(?3) = 0 OR state IN (SELECT value FROM json_each(?3))) AND \
+                 (json_array_length(?4) = 0 OR result IN (SELECT value FROM json_each(?4))) AND \
+                 (json_array_length(?5) = 0 OR transport IN (SELECT value FROM json_each(?5))) AND seq <= ?6",
+            )
+            .bind(filter.occurred_after.map(encode_timestamp))
+            .bind(filter.occurred_before.map(encode_timestamp))
+            .bind(&sqlite_states)
+            .bind(&sqlite_results)
+            .bind(&sqlite_transports)
+            .bind(high_water_value)
+            .fetch_one(pool)
+            .await
+            .map_err(repository_sqlx_error)?;
             (
                 rows.into_iter()
                     .map(decode_event_sqlite)
@@ -797,26 +1767,58 @@ async fn events_page(
 
 async fn signals_page(
     pool: &BackendPool,
+    filter: &ActivitySignalFilter,
     high_water: Option<i64>,
     before: Option<i64>,
     limit: i64,
 ) -> Result<ActivityPage<ActivitySignalRecord>, RepositoryError> {
     let history_started_at = history_started_at(pool).await?;
+    let states = filter.states.clone();
+    let results = filter.results.clone();
+    let variants = filter.variants.clone();
+    let source_kinds = filter.source_kinds.clone();
+    let sqlite_states = serde_json::to_string(&states).map_err(corrupt)?;
+    let sqlite_results = serde_json::to_string(&results).map_err(corrupt)?;
+    let sqlite_variants = serde_json::to_string(&variants).map_err(corrupt)?;
+    let sqlite_sources = serde_json::to_string(&source_kinds).map_err(corrupt)?;
     let high_water = match high_water {
         Some(value) => Some(value),
         None => match pool {
-            BackendPool::Postgres(pool) => {
-                sqlx::query_scalar("SELECT MAX(seq) FROM activity_signals")
-                    .fetch_one(pool)
-                    .await
-                    .map_err(repository_sqlx_error)?
-            }
-            BackendPool::Sqlite(pool) => {
-                sqlx::query_scalar("SELECT MAX(seq) FROM activity_signals")
-                    .fetch_one(pool)
-                    .await
-                    .map_err(repository_sqlx_error)?
-            }
+            BackendPool::Postgres(pool) => sqlx::query_scalar(
+                "SELECT MAX(seq) FROM activity_signals WHERE \
+                 ($1::timestamptz IS NULL OR minted_at > $1) AND \
+                 ($2::timestamptz IS NULL OR minted_at < $2) AND \
+                 (cardinality($3::text[]) = 0 OR state = ANY($3)) AND \
+                 (cardinality($4::text[]) = 0 OR result = ANY($4)) AND \
+                 (cardinality($5::text[]) = 0 OR variant = ANY($5)) AND \
+                 (cardinality($6::text[]) = 0 OR source_kind = ANY($6))",
+            )
+            .bind(filter.occurred_after)
+            .bind(filter.occurred_before)
+            .bind(&states)
+            .bind(&results)
+            .bind(&variants)
+            .bind(&source_kinds)
+            .fetch_one(pool)
+            .await
+            .map_err(repository_sqlx_error)?,
+            BackendPool::Sqlite(pool) => sqlx::query_scalar(
+                "SELECT MAX(seq) FROM activity_signals WHERE \
+                 (?1 IS NULL OR minted_at > ?1) AND (?2 IS NULL OR minted_at < ?2) AND \
+                 (json_array_length(?3) = 0 OR state IN (SELECT value FROM json_each(?3))) AND \
+                 (json_array_length(?4) = 0 OR result IN (SELECT value FROM json_each(?4))) AND \
+                 (json_array_length(?5) = 0 OR variant IN (SELECT value FROM json_each(?5))) AND \
+                 (json_array_length(?6) = 0 OR source_kind IN (SELECT value FROM json_each(?6)))",
+            )
+            .bind(filter.occurred_after.map(encode_timestamp))
+            .bind(filter.occurred_before.map(encode_timestamp))
+            .bind(&sqlite_states)
+            .bind(&sqlite_results)
+            .bind(&sqlite_variants)
+            .bind(&sqlite_sources)
+            .fetch_one(pool)
+            .await
+            .map_err(repository_sqlx_error)?,
         },
     };
     let Some(high_water_value) = high_water else {
@@ -830,19 +1832,46 @@ async fn signals_page(
     let boundary = before.unwrap_or(i64::MAX);
     let (rows, matching_count) = match pool {
         BackendPool::Postgres(pool) => {
-            let sql = format!("SELECT {SIGNAL_COLUMNS} FROM activity_signals WHERE seq <= $1 AND seq < $2 ORDER BY seq DESC LIMIT $3");
+            let sql = format!(
+                "SELECT {SIGNAL_COLUMNS} FROM activity_signals WHERE \
+                 ($1::timestamptz IS NULL OR minted_at > $1) AND ($2::timestamptz IS NULL OR minted_at < $2) AND \
+                 (cardinality($3::text[]) = 0 OR state = ANY($3)) AND \
+                 (cardinality($4::text[]) = 0 OR result = ANY($4)) AND \
+                 (cardinality($5::text[]) = 0 OR variant = ANY($5)) AND \
+                 (cardinality($6::text[]) = 0 OR source_kind = ANY($6)) AND \
+                 seq <= $7 AND seq < $8 ORDER BY seq DESC LIMIT $9"
+            );
             let rows = sqlx::query(&sql)
+                .bind(filter.occurred_after)
+                .bind(filter.occurred_before)
+                .bind(&states)
+                .bind(&results)
+                .bind(&variants)
+                .bind(&source_kinds)
                 .bind(high_water_value)
                 .bind(boundary)
                 .bind(limit)
                 .fetch_all(pool)
                 .await
                 .map_err(repository_sqlx_error)?;
-            let count = sqlx::query_scalar("SELECT COUNT(*) FROM activity_signals WHERE seq <= $1")
-                .bind(high_water_value)
-                .fetch_one(pool)
-                .await
-                .map_err(repository_sqlx_error)?;
+            let count = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM activity_signals WHERE \
+                 ($1::timestamptz IS NULL OR minted_at > $1) AND ($2::timestamptz IS NULL OR minted_at < $2) AND \
+                 (cardinality($3::text[]) = 0 OR state = ANY($3)) AND \
+                 (cardinality($4::text[]) = 0 OR result = ANY($4)) AND \
+                 (cardinality($5::text[]) = 0 OR variant = ANY($5)) AND \
+                 (cardinality($6::text[]) = 0 OR source_kind = ANY($6)) AND seq <= $7",
+            )
+            .bind(filter.occurred_after)
+            .bind(filter.occurred_before)
+            .bind(&states)
+            .bind(&results)
+            .bind(&variants)
+            .bind(&source_kinds)
+            .bind(high_water_value)
+            .fetch_one(pool)
+            .await
+            .map_err(repository_sqlx_error)?;
             (
                 rows.into_iter()
                     .map(decode_signal_postgres)
@@ -851,19 +1880,46 @@ async fn signals_page(
             )
         }
         BackendPool::Sqlite(pool) => {
-            let sql = format!("SELECT {SIGNAL_COLUMNS} FROM activity_signals WHERE seq <= ?1 AND seq < ?2 ORDER BY seq DESC LIMIT ?3");
+            let sql = format!(
+                "SELECT {SIGNAL_COLUMNS} FROM activity_signals WHERE \
+                 (?1 IS NULL OR minted_at > ?1) AND (?2 IS NULL OR minted_at < ?2) AND \
+                 (json_array_length(?3) = 0 OR state IN (SELECT value FROM json_each(?3))) AND \
+                 (json_array_length(?4) = 0 OR result IN (SELECT value FROM json_each(?4))) AND \
+                 (json_array_length(?5) = 0 OR variant IN (SELECT value FROM json_each(?5))) AND \
+                 (json_array_length(?6) = 0 OR source_kind IN (SELECT value FROM json_each(?6))) AND \
+                 seq <= ?7 AND seq < ?8 ORDER BY seq DESC LIMIT ?9"
+            );
             let rows = sqlx::query(&sql)
+                .bind(filter.occurred_after.map(encode_timestamp))
+                .bind(filter.occurred_before.map(encode_timestamp))
+                .bind(&sqlite_states)
+                .bind(&sqlite_results)
+                .bind(&sqlite_variants)
+                .bind(&sqlite_sources)
                 .bind(high_water_value)
                 .bind(boundary)
                 .bind(limit)
                 .fetch_all(pool)
                 .await
                 .map_err(repository_sqlx_error)?;
-            let count = sqlx::query_scalar("SELECT COUNT(*) FROM activity_signals WHERE seq <= ?1")
-                .bind(high_water_value)
-                .fetch_one(pool)
-                .await
-                .map_err(repository_sqlx_error)?;
+            let count = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM activity_signals WHERE \
+                 (?1 IS NULL OR minted_at > ?1) AND (?2 IS NULL OR minted_at < ?2) AND \
+                 (json_array_length(?3) = 0 OR state IN (SELECT value FROM json_each(?3))) AND \
+                 (json_array_length(?4) = 0 OR result IN (SELECT value FROM json_each(?4))) AND \
+                 (json_array_length(?5) = 0 OR variant IN (SELECT value FROM json_each(?5))) AND \
+                 (json_array_length(?6) = 0 OR source_kind IN (SELECT value FROM json_each(?6))) AND seq <= ?7",
+            )
+            .bind(filter.occurred_after.map(encode_timestamp))
+            .bind(filter.occurred_before.map(encode_timestamp))
+            .bind(&sqlite_states)
+            .bind(&sqlite_results)
+            .bind(&sqlite_variants)
+            .bind(&sqlite_sources)
+            .bind(high_water_value)
+            .fetch_one(pool)
+            .await
+            .map_err(repository_sqlx_error)?;
             (
                 rows.into_iter()
                     .map(decode_signal_sqlite)
@@ -989,6 +2045,17 @@ fn decode_signal_sqlite(
 }
 
 #[derive(Debug, thiserror::Error)]
+#[error("invalid Activity persistence input: {0}")]
+struct InvalidActivityInput(&'static str);
+
+fn invalid_activity_input(message: &'static str) -> RepositoryError {
+    RepositoryError::new(
+        RepositoryErrorKind::ConstraintConflict,
+        InvalidActivityInput(message),
+    )
+}
+
+#[derive(Debug, thiserror::Error)]
 #[error("corrupt stored Activity value: {0}")]
 struct CorruptActivity(String);
 
@@ -1089,7 +2156,7 @@ mod tests {
             Some(event_id)
         );
         let effects = reader.activity_effects(signal_id).await.unwrap();
-        assert_eq!(effects[0].workflow_instance_id, workflow_instance_id);
+        assert_eq!(effects[0].workflow_instance_id, Some(workflow_instance_id));
         assert_eq!(effects[0].workflow_id, Some(workflow_id));
         assert!(events.history_started_at <= Utc::now());
     }
@@ -1244,7 +2311,7 @@ mod tests {
         assert_eq!(signal.applied_effect_count, 0);
         let effects = reader.activity_effects(signal_id).await.unwrap();
         assert_eq!(effects.len(), 1);
-        assert_eq!(effects[0].workflow_instance_id, workflow_instance_id);
+        assert_eq!(effects[0].workflow_instance_id, Some(workflow_instance_id));
         assert_eq!(effects[0].workflow_id, Some(workflow_id));
 
         let failed_event_id = Uuid::new_v4();

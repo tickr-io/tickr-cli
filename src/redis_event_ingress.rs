@@ -8,6 +8,7 @@ use redis::{
 };
 use sha2::{Digest, Sha256};
 use tickr_conductor::{
+    canonical_json,
     ingress_idempotency::{
         IngressOutcomeProof as CommonIngressOutcomeProof,
         IngressTerminalOutcome as CommonIngressTerminalOutcome,
@@ -670,6 +671,7 @@ impl RedisEventIngress {
                 RedisIngressTerminalOutcome::Accepted => "accepted",
                 RedisIngressTerminalOutcome::Rejected => "rejected",
             },
+            proof.rejection_reason().map(|reason| reason.as_str()),
         )
         .await
     }
@@ -679,14 +681,22 @@ impl RedisEventIngress {
         delivery: &RedisEventIngressDelivery,
         proof: &CommonIngressOutcomeProof,
     ) -> Result<(), RedisEventIngressError> {
-        self.complete_matching(
+        let payload_digest = match serde_json::from_slice(&delivery.payload) {
+            Ok(value) => encode_hex(&canonical_json::hash(Some(&value))),
+            Err(_) => digest_hex(&delivery.payload),
+        };
+        if delivery.producer_digest != proof.producer_digest()
+            || payload_digest != proof.payload_digest()
+        {
+            return Err(RedisEventIngressError::OutcomeProofMismatch);
+        }
+        self.complete_terminal(
             delivery,
-            proof.producer_digest(),
-            proof.payload_digest(),
             match proof.outcome() {
                 CommonIngressTerminalOutcome::Accepted => "accepted",
                 CommonIngressTerminalOutcome::Rejected => "rejected",
             },
+            proof.rejection_reason().map(|reason| reason.as_str()),
         )
         .await
     }
@@ -697,16 +707,38 @@ impl RedisEventIngress {
         producer_digest: &str,
         payload_digest: &str,
         outcome: &str,
+        rejection_reason: Option<&str>,
     ) -> Result<(), RedisEventIngressError> {
         if delivery.producer_digest != producer_digest || delivery.payload_digest != payload_digest
         {
             return Err(RedisEventIngressError::OutcomeProofMismatch);
         }
+        self.complete_terminal(delivery, outcome, rejection_reason)
+            .await
+    }
+
+    async fn complete_terminal(
+        &self,
+        delivery: &RedisEventIngressDelivery,
+        outcome: &str,
+        rejection_reason: Option<&str>,
+    ) -> Result<(), RedisEventIngressError> {
+        let rejection_digest = rejection_reason
+            .map(|reason| digest_hex(reason.as_bytes()))
+            .unwrap_or_default();
+        let operation_identity = if rejection_digest.is_empty() {
+            format!("complete:{}:{outcome}", delivery.stream_id)
+        } else {
+            format!(
+                "complete:{}:{outcome}:{rejection_digest}",
+                delivery.stream_id
+            )
+        };
         let generation = self.capability.guard_admission()?;
         let mutation = EventIngressMutation::new(
             &self.keys,
             "complete",
-            &format!("complete:{}:{outcome}", delivery.stream_id),
+            &operation_identity,
             &delivery.stream_id,
             &delivery.producer_key,
             &delivery.producer_digest,
@@ -714,7 +746,7 @@ impl RedisEventIngress {
             delivery.payload.clone(),
             delivery.units,
             outcome,
-            "",
+            &rejection_digest,
             &self.config,
         )?;
         let output = self.commit(&mutation).await?;
@@ -1016,6 +1048,9 @@ impl EventIngressDelivery for RedisSelectedEventIngressDelivery {
     fn transport_identity(&self) -> &str {
         &self.delivery.stream_id
     }
+    fn activity_transport(&self) -> &'static str {
+        "Redis"
+    }
 
     fn producer_key(&self) -> Option<&str> {
         Some(&self.delivery.producer_key)
@@ -1265,6 +1300,16 @@ fn append_framed(target: &mut Vec<u8>, value: &[u8]) {
 
 fn digest_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = Vec::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        encoded.push(HEX[usize::from(byte >> 4)]);
+        encoded.push(HEX[usize::from(byte & 0x0f)]);
+    }
+    String::from_utf8(encoded).expect("hex alphabet is valid UTF-8")
 }
 
 fn valid_digest(value: &str) -> bool {
