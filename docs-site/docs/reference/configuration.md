@@ -135,4 +135,11 @@ The presence of Redis configuration does not select `all-redis`; pass `--formati
 
 ## Task process environment
 
-Tickr injects Task identity and context such as `TICKR_NS`, `TICKR_RUN_ID`, `TICKR_TASK_ID`, `TICKR_TASK_INSTANCE_ID`, `TICKR_INPUTS`, `TICKR_OUTPUTS`, and the scoped `tickr-ctx` connection. Workflow code consumes these values; operators should not set them globally on runtime components.
+Tickr injects Task identity and context such as `TICKR_NS`, `TICKR_RUN_ID`,
+`TICKR_TASK_ID`, `TICKR_TASK_DEFINITION_ID`, `TICKR_TASK_INSTANCE_ID`,
+`TICKR_INPUTS`, `TICKR_OUTPUTS`, and the scoped `tickr-ctx` connection.
+`TICKR_TASK_ID` identifies the Task instance; `TICKR_TASK_DEFINITION_ID`
+identifies its immutable authored Task/graph node. `TICKR_TASK_INSTANCE_ID` is
+a deprecated alias that historically carries the Workflow-instance identity.
+Workflow code consumes these values; operators should not set them globally on
+runtime components.

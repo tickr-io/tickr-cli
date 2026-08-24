@@ -114,6 +114,10 @@ pub fn build_task_environment(
         "TICKR_TASK_ID".to_string(),
         task.task_instance_id.to_string(),
     );
+    env.insert(
+        "TICKR_TASK_DEFINITION_ID".to_string(),
+        task.task_id.to_string(),
+    );
     env.insert("TICKR_TASK_NAME".to_string(), task.name.clone());
     env.insert(
         "TICKR_WORKFLOW_ID".to_string(),
@@ -1841,6 +1845,10 @@ mod tests {
         assert_eq!(
             env.get("TICKR_TASK_ID").map(String::as_str),
             Some(ti.task_instance_id.to_string()).as_deref()
+        );
+        assert_eq!(
+            env.get("TICKR_TASK_DEFINITION_ID").map(String::as_str),
+            Some(ti.task_id.to_string()).as_deref()
         );
         assert_eq!(
             env.get("TICKR_TASK_NAME").map(String::as_str),
