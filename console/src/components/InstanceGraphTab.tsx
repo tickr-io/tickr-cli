@@ -1,20 +1,22 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Radio, Clock, Diamond, Braces, Repeat, Hash, GitCommitHorizontal } from 'lucide-react';
+import { Radio, Clock, Diamond, Braces, Repeat, Hash } from 'lucide-react';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import {
   buildInstanceGraphModel,
   type LiveGateBadge,
   type LiveEdgeView,
+  type PatchMarkerView,
 } from '@/lib/instanceGraph';
 import {
   buildVersionHistory,
   computeDelta,
   currentVersion,
-  graphForVersion,
   type VersionDelta,
   type VersionEntry,
 } from '@/lib/patchHistory';
+import { InstanceVersionBaseline, PatchMarker } from '@/components/PatchMarker';
+import { patchMarkerAccessibleLabel } from '@/lib/patchMarker';
 import { bezier, computeGraphLayout, gateChipBox, loopArc, type RingLayout } from '@/lib/graphLayout';
 import { formatRoutingValue } from '@/lib/predicateBranches';
 import {
@@ -107,8 +109,8 @@ function fmtElapsed(ms: number): string {
  * Rejected and Cancelled (same red token) read distinctly. */
 function LiveGateChip({ gate }: { gate: LiveGateBadge }) {
   const Icon = gate.kind === 'signal' ? Radio : gate.kind === 'timer' ? Clock : Diamond;
-  const st = gate.state.toLowerCase();
-  const resolved = resolvedGateState(gate.state);
+  const st = gate.state?.toLowerCase();
+  const resolved = gate.state ? resolvedGateState(gate.state) : null;
   const tokVar = resolved ? TOKEN_VAR[GATE_STATE_TOKEN[resolved]] : undefined;
   const solidGate = resolved != null && resolved !== 'dispatched';
   const style = tokVar
@@ -120,16 +122,20 @@ function LiveGateChip({ gate }: { gate: LiveGateBadge }) {
     : undefined;
   return (
     <span
-      className={cx('hg-gate', `hg-gate-${gate.kind}`, resolved === 'dispatched' && 'hg-gate-dispatched')}
+      className={cx(
+        'hg-gate',
+        `hg-gate-${gate.kind}`,
+        gate.animated && resolved === 'dispatched' && 'hg-gate-dispatched',
+      )}
       data-gate-kind={gate.kind}
       data-gate-state={gate.state}
       style={style}
-      title={`${gate.label} — ${gate.state}`}
+      title={gate.state ? `${gate.label} — ${gate.state}` : gate.label}
     >
       <Icon size={13} aria-hidden />
       <span className="hg-gate-label">
         {gate.label}
-        {st !== 'idle' ? ` · ${st}` : ''}
+        {st && st !== 'idle' ? ` · ${st}` : ''}
       </span>
     </span>
   );
@@ -158,44 +164,70 @@ function PatchHistoryTimeline({
   current,
   selected,
   onSelect,
+  onActivatePatch,
 }: {
   history: VersionEntry[];
   current: number;
   selected: number | null;
   onSelect: (v: number | null) => void;
+  onActivatePatch: (v: number) => void;
 }) {
   return (
     <div className="hg-timeline" role="group" aria-label="Patch history">
-      {history.map((e, i) => {
-        const active = selected === e.version;
+      {history.map((entry, index) => {
+        const active =
+          selected === entry.version || (selected === null && entry.version === current);
+        const accessibleLabel = entry.pristine
+          ? 'Pristine Instance version v0 baseline'
+          : patchMarkerAccessibleLabel({
+              resultingVersion: entry.version,
+              provenance: entry.provenance ?? 'unknown',
+              appliedAt: entry.appliedAt ?? 'unavailable',
+              reason: entry.reason,
+              affectedRegionCount: entry.affectedRegionCount,
+            });
         return (
-          <div key={e.version} className="hg-tl-seg">
-            {i > 0 && <span className="hg-tl-arrow" aria-hidden>→</span>}
+          <div key={entry.version} className="hg-tl-seg">
+            {index > 0 && <span className="hg-tl-arrow" aria-hidden>→</span>}
             <button
               type="button"
-              data-tl-version={e.version}
+              data-tl-version={entry.version}
               data-active={active ? 'true' : undefined}
+              aria-label={accessibleLabel}
               aria-pressed={active}
-              // Re-clicking the active pill returns to the plain live view.
-              onClick={() => onSelect(active ? null : e.version)}
-              className={cx('hg-tl-pill', active && 'is-active', e.pristine && 'is-pristine')}
-              title={
-                e.pristine
-                  ? 'Pristine graph — the shape the instance spawned with'
-                  : `v${e.priorVersion} → v${e.version} · ${e.operation}${e.provenance ? ` · ${e.provenance}` : ''}${e.reason ? ` · ${e.reason}` : ''}`
+              onClick={() =>
+                entry.pristine
+                  ? onSelect(active ? null : entry.version)
+                  : onActivatePatch(entry.version)
               }
+              className={cx(
+                'hg-tl-pill',
+                active && 'is-active',
+                entry.pristine && 'is-pristine',
+              )}
+              title={accessibleLabel}
             >
               <span className="hg-tl-ver">
-                <GitCommitHorizontal size={12} aria-hidden />v{e.version}
-                {e.version === current && <span className="hg-tl-tip">live</span>}
+                {entry.pristine ? (
+                  <InstanceVersionBaseline />
+                ) : (
+                  <PatchMarker version={entry.version} />
+                )}
+                {entry.version === current && <span className="hg-tl-tip">live</span>}
               </span>
-              <span className="hg-tl-op">{e.operation}</span>
-              {!e.pristine && (
+              <span className="hg-tl-op">{entry.operation}</span>
+              {!entry.pristine && (
                 <span className="hg-tl-meta">
-                  {e.provenance && (
-                    <span className={cx('hg-tl-prov', `is-${e.provenance}`)}>{e.provenance}</span>
+                  {entry.provenance && (
+                    <span className={cx('hg-tl-prov', `is-${entry.provenance}`)}>
+                      {entry.provenance}
+                    </span>
                   )}
-                  {e.appliedAt && <span className="hg-tl-time tabular-nums">{fmtClock(e.appliedAt)}</span>}
+                  {entry.appliedAt && (
+                    <span className="hg-tl-time tabular-nums">
+                      {fmtClock(entry.appliedAt)}
+                    </span>
+                  )}
                 </span>
               )}
             </button>
@@ -225,33 +257,40 @@ export function InstanceGraphTab({
   snapshot,
   selectedVersion = null,
   onSelectVersion,
+  onActivatePatch,
 }: {
   snapshot: InstanceSnapshot;
   selectedVersion?: number | null;
   onSelectVersion?: (v: number | null) => void;
+  onActivatePatch?: (v: number) => void;
 }) {
   const history = useMemo(() => buildVersionHistory(snapshot), [snapshot]);
   const current = currentVersion(snapshot);
   const hasHistory = history.length > 1;
   const selectVersion = onSelectVersion ?? (() => {});
+  const activatePatch =
+    onActivatePatch ??
+    ((version: number) => selectVersion(version === current ? null : version));
 
-  // Which graph the tab paints: the live graph by default (and for the current
-  // version), or a past version's retained snapshot. A legacy patched instance
-  // may lack v0; `undefined` keeps that absence honest rather than fabricating
-  // a shape by replaying Patch records.
-  const renderGraph =
-    selectedVersion == null ? snapshot.graph : graphForVersion(snapshot, selectedVersion);
-  const pristineUnavailable = selectedVersion != null && renderGraph === undefined;
-  const delta: VersionDelta | null = useMemo(
-    () => (selectedVersion == null ? null : computeDelta(snapshot, selectedVersion)),
+  // The pure model resolves topology, exact boundary evidence, later activity,
+  // and honest absence. The renderer performs no temporal reconstruction.
+  const model = useMemo(
+    () => buildInstanceGraphModel(snapshot, selectedVersion),
     [snapshot, selectedVersion],
   );
-
-  // An empty graph keeps the layout hooks below total when the selected version
-  // has no retained snapshot; the render branches to the note before drawing.
-  const model = useMemo(
-    () => buildInstanceGraphModel(snapshot, renderGraph ?? { start: '', end: '', nodes: [], edges: [] }),
-    [snapshot, renderGraph],
+  const invalidSelection = model.availability === 'invalid-selection';
+  const selectionUnavailable =
+    invalidSelection || model.availability === 'version-unavailable';
+  const selectedEntry =
+    selectedVersion == null
+      ? undefined
+      : history.find((entry) => entry.version === selectedVersion);
+  const delta: VersionDelta | null = useMemo(
+    () =>
+      selectedVersion == null || model.topology == null
+        ? null
+        : computeDelta(snapshot, selectedVersion),
+    [snapshot, selectedVersion, model.topology],
   );
   const navigate = useNavigate();
   // Which node the pointer (or keyboard focus) is on. Hovering a task previews
@@ -266,12 +305,12 @@ export function InstanceGraphTab({
 
   // Elapsed tick for running tasks — anchored on the substrate's derived
   // started_at, so it survives poll refreshes without resetting.
-  const anyRunning = model.tasks.some((t) => t.running);
+  const anyRunning = model.tasks.some((task) => task.animated);
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     if (!anyRunning) return;
-    const t = setInterval(() => setNow(Date.now()), 1_000);
-    return () => clearInterval(t);
+    const timer = setInterval(() => setNow(Date.now()), 1_000);
+    return () => clearInterval(timer);
   }, [anyRunning]);
 
   const { pos, width, height, internalSeg, arcLanes, rings, edgeRoutes, decisionRails } = useMemo(
@@ -291,7 +330,11 @@ export function InstanceGraphTab({
               j.id,
               gateChipBox(
                 j.gates.map(
-                  (g) => g.label + (g.state.toLowerCase() !== 'idle' ? ` · ${g.state.toLowerCase()}` : ''),
+                  (g) =>
+                    g.label +
+                    (g.state && g.state.toLowerCase() !== 'idle'
+                      ? ` · ${g.state.toLowerCase()}`
+                      : ''),
                 ),
               ),
             ]),
@@ -303,7 +346,7 @@ export function InstanceGraphTab({
   // A genuinely empty instance (no tasks, nothing to navigate) is the only case
   // that short-circuits; a patched instance always renders the timeline so a
   // legacy run with no v0 snapshot can still select a retained version.
-  if (model.tasks.length === 0 && !hasHistory) {
+  if (model.availability === 'available' && model.tasks.length === 0 && !hasHistory) {
     return (
       <Card>
         <CardContent className="p-6 text-sm text-muted-foreground">
@@ -376,6 +419,67 @@ export function InstanceGraphTab({
     if (e.loopArc) return arc(e.id, e.from, e.to)?.mid;
     return (edgeRoutes.get(e.id) ?? bez(e.from, e.to))?.mid;
   };
+  const resolvePatchMarkerPoint = (
+    marker: PatchMarkerView,
+  ): { x: number; y: number; anchorKind: 'edge' | 'node' | 'centroid' } => {
+    if (marker.region.anchor.kind === 'edge') {
+      const edgeId = marker.region.anchor.edgeId;
+      const junction = pos[`junction:${edgeId}`];
+      if (junction) return { x: junction.x, y: junction.y, anchorKind: 'edge' };
+      const renderEdge = model.edges.find(
+        (edge) => edge.id === edgeId || edge.id.startsWith(`${edgeId}:`),
+      );
+      const midpoint = renderEdge ? edgeMid(renderEdge) : undefined;
+      if (midpoint) return { ...midpoint, anchorKind: 'edge' };
+    }
+
+    const preferredNodeId =
+      marker.region.anchor.kind === 'node'
+        ? marker.region.anchor.nodeId
+        : marker.region.changedNodeIds.find((id) => pos[id]);
+    const preferredNode = preferredNodeId ? pos[preferredNodeId] : undefined;
+    if (preferredNode) {
+      return {
+        x: preferredNode.x + preferredNode.width / 2,
+        y: preferredNode.y,
+        anchorKind: 'node',
+      };
+    }
+
+    const centroidIds =
+      marker.region.anchor.kind === 'centroid'
+        ? marker.region.anchor.nodeIds
+        : marker.region.nodeIds;
+    const boxes = centroidIds.map((id) => pos[id]).filter((box) => box != null);
+    if (boxes.length > 0) {
+      return {
+        x: boxes.reduce((sum, box) => sum + box.x, 0) / boxes.length,
+        y: boxes.reduce((sum, box) => sum + box.y, 0) / boxes.length,
+        anchorKind: 'centroid',
+      };
+    }
+    return { x: width / 2, y: height / 2, anchorKind: 'centroid' };
+  };
+  const rawPatchMarkerPlacements = model.patchMarkers.map((marker) => ({
+    marker,
+    ...resolvePatchMarkerPoint(marker),
+  }));
+  const patchMarkerPlacements = rawPatchMarkerPlacements.map((placement, index) => {
+    const colliders = rawPatchMarkerPlacements.filter(
+      (candidate) =>
+        Math.abs(candidate.x - placement.x) < 1 &&
+        Math.abs(candidate.y - placement.y) < 1,
+    );
+    const collisionIndex = colliders.indexOf(placement);
+    return {
+      ...placement,
+      y:
+        colliders.length > 1
+          ? placement.y + (collisionIndex - (colliders.length - 1) / 2) * 20
+          : placement.y,
+      key: `${placement.marker.patchKey}-${placement.marker.regionIndex}-${index}`,
+    };
+  });
   const ringTurns = (rg: RingLayout) => model.edges.find((e) => e.id === rg.backEdgeId)?.turns;
   // Ring members carry their loop control in the ring's center node (DC-0018), so
   // `loop_control` is folded out of their per-node routing-var badges.
@@ -387,9 +491,11 @@ export function InstanceGraphTab({
         <div className="space-y-1.5">
           <CardTitle className="text-base">Graph</CardTitle>
           <CardDescription>
-            The instance hypergraph, live: a node’s fill is its state colour; a running task
-            animates and ticks elapsed time, gate chips carry live gate state. Updates ride the 5s
-            snapshot poll.
+            {model.current
+              ? 'The instance hypergraph, live: a node’s fill is its state colour; a running task animates and ticks elapsed time, gate chips carry live gate state. Updates ride the 5s snapshot poll.'
+              : selectionUnavailable
+                ? 'The requested Instance version is unavailable; no other version is substituted.'
+                : `Instance version v${model.version}: retained topology with lifecycle frozen at its closing Patch boundary.`}
           </CardDescription>
         </div>
         <button
@@ -413,16 +519,22 @@ export function InstanceGraphTab({
             current={current}
             selected={selectedVersion}
             onSelect={selectVersion}
+            onActivatePatch={activatePatch}
           />
         )}
-        {pristineUnavailable ? (
+        {selectionUnavailable ? (
           <div className="hg-pristine-note">
-            This instance has no retained v{selectedVersion} snapshot. It predates pristine graph
-            capture, so there is no stored graph to load directly. Pick v
-            {history.find((e) => !e.pristine)?.version ?? 1} or later to see the graph and its delta.
+            {invalidSelection
+              ? 'The instanceVersion URL selection is not a non-negative integer.'
+              : selectedEntry
+                ? `This instance has no retained v${selectedVersion} snapshot. It predates pristine graph capture, so there is no stored graph to load directly.`
+                : `Instance version v${selectedVersion} is not present in the retained Patch history.`}
           </div>
         ) : (
           <>
+        {model.availability === 'lifecycle-not-retained' && (
+          <div className="hg-lifecycle-note">Lifecycle at this version was not retained</div>
+        )}
         {/* When a version is selected, a one-line delta key sits above the graph
             so the glow/ghost wash is legible without guessing. */}
         {delta && (
@@ -432,11 +544,11 @@ export function InstanceGraphTab({
             </span>
             <span className="hg-leg-item">
               <span className="hg-delta-mark is-added" />
-              Added
+              Added by selected Patch
             </span>
             <span className="hg-leg-item">
               <span className="hg-delta-mark is-ghost" />
-              Removed
+              Removed by selected Patch
             </span>
             <span className="hg-leg-item">
               <span className="hg-delta-mark is-neutral" />
@@ -483,10 +595,22 @@ export function InstanceGraphTab({
               Carried forward
             </span>
           )}
+          {model.historical && (
+            <span className="hg-leg-item">
+              <span
+                className="hg-leg-mark hg-leg-after"
+                data-legend-state="after-version"
+              />
+              After this Instance version
+            </span>
+          )}
           {GATE_LEGEND.map((g) => (
             <span key={g.state} className="hg-leg-item">
               <span
-                className={cx('hg-leg-mark hg-leg-gate', g.state === 'dispatched' && 'hg-gate-dispatched')}
+                className={cx(
+                  'hg-leg-mark hg-leg-gate',
+                  model.current && g.state === 'dispatched' && 'hg-gate-dispatched',
+                )}
                 data-legend-gate={g.state}
                 style={{ borderColor: hsl(TOKEN_VAR[GATE_STATE_TOKEN[g.state]]) }}
               />
@@ -496,7 +620,11 @@ export function InstanceGraphTab({
         </div>
 
         <div className="hg-scroll">
-          <div className="hg-canvas" style={{ width, height }}>
+          <div
+            className={cx('hg-canvas', model.historical && 'hg-historical')}
+            data-historical={model.historical ? 'true' : undefined}
+            style={{ width, height }}
+          >
             <svg className="hg-edges" width={width} height={height} viewBox={`0 0 ${width} ${height}`}>
               <defs>
                 <marker id="ihg-ah" markerWidth="9" markerHeight="9" refX="6.5" refY="3" orient="auto">
@@ -683,6 +811,40 @@ export function InstanceGraphTab({
                 );
               })}
             </svg>
+            {patchMarkerPlacements.map(({ marker, x, y, anchorKind, key }) => {
+              const accessibleLabel = patchMarkerAccessibleLabel({
+                resultingVersion: marker.resultingVersion,
+                provenance: marker.provenance,
+                appliedAt: marker.appliedAt,
+                reason: marker.reason,
+                affectedRegionCount: marker.affectedRegionCount,
+              });
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  className={cx(
+                    'hg-patch-marker',
+                    marker.emphasis === 'outgoing' && 'is-outgoing',
+                  )}
+                  style={{ left: x, top: y }}
+                  data-patch-marker={marker.patchKey}
+                  data-marker-version={marker.resultingVersion}
+                  data-marker-region={marker.regionIndex}
+                  data-marker-emphasis={marker.emphasis}
+                  data-marker-anchor={anchorKind}
+                  aria-label={accessibleLabel}
+                  title={accessibleLabel}
+                  onClick={() => activatePatch(marker.resultingVersion)}
+                >
+                  <PatchMarker
+                    version={marker.resultingVersion}
+                    emphasis={marker.emphasis}
+                  />
+                </button>
+              );
+            })}
+
 
             {/* gate badges on 1→1 edges. A loop back-edge's gate is the reserved
                 `loop_control == continue` — continue is the default, so DC-0018
@@ -735,7 +897,9 @@ export function InstanceGraphTab({
                       key={`${arm.edgeId}-label`}
                       className={cx(
                         'hg-node hg-decision-arm',
-                        state === 'dispatched' && 'hg-gate-dispatched',
+                        model.current &&
+                          state === 'dispatched' &&
+                          'hg-gate-dispatched',
                         dimEdge(arm.edgeId) && 'dim',
                       )}
                       data-decision-arm-label={arm.label}
@@ -844,11 +1008,8 @@ export function InstanceGraphTab({
               // two readings — motion + the `info` hue say "live", the muted
               // duration says "done".
               const elapsed =
-                t.running && t.startedAt ? fmtElapsed(now - new Date(t.startedAt).getTime()) : null;
-              const duration =
-                !t.running && t.startedAt && t.completedAt
-                  ? fmtElapsed(new Date(t.completedAt).getTime() - new Date(t.startedAt).getTime())
-                  : null;
+                t.animated && t.startedAt ? fmtElapsed(now - new Date(t.startedAt).getTime()) : null;
+              const duration = t.durationMs == null ? null : fmtElapsed(t.durationMs);
               const hov = hovered === t.id;
               // A minted node opens its task instance detail page on click; a
               // never-minted node has no instance, so it only previews on hover.
@@ -868,6 +1029,11 @@ export function InstanceGraphTab({
                   ? semanticTokenForState(normalizeState(t.state), t.cancelReason)
                   : 'neutral';
               const tokVar = TOKEN_VAR[token];
+              const afterVersionLabel = t.afterVersionActivity
+                ? `${t.name}: after this Instance version, transitioned to ${t.afterVersionActivity.state}${
+                    t.afterVersionActivity.at ? ` at ${t.afterVersionActivity.at}` : ''
+                  }.`
+                : undefined;
               const dotColor = hsl(tokVar);
               return (
                 <button
@@ -886,7 +1052,7 @@ export function InstanceGraphTab({
                     // A carried-forward replay node is also a ghost; `.carried`
                     // overrides the reaped-ghost hatch so the two read distinctly.
                     t.preGrounded && 'carried',
-                    t.running && 'running',
+                    t.animated && 'running',
                     hov && 'sel',
                     openable && 'hg-navigable',
                     addedNode(t.id) && 'hg-added',
@@ -908,6 +1074,16 @@ export function InstanceGraphTab({
                   }
                 >
                   {filled && <span className="hg-fill" aria-hidden />}
+                  {t.afterVersionActivity && (
+                    <span
+                      className="hg-after-version"
+                      data-after-version={t.afterVersionActivity.state}
+                      aria-label={afterVersionLabel}
+                      title={afterVersionLabel}
+                    >
+                      After
+                    </span>
+                  )}
                   {/* The dot keeps the ground-kind hue so the outcome reads; the
                       ghost's dashed outline + hatched fill (the `.ghost` class)
                       carry "grounded but never ran". */}
@@ -920,7 +1096,15 @@ export function InstanceGraphTab({
                           {elapsed}
                         </span>
                       ) : duration ? (
-                        <span className="hg-duration" data-duration title="Time to complete">
+                        <span
+                          className="hg-duration"
+                          data-duration
+                          title={
+                            model.historical && !t.completedAt
+                              ? 'Elapsed through the closing Patch'
+                              : 'Time to complete'
+                          }
+                        >
                           {duration}
                         </span>
                       ) : null}

@@ -327,26 +327,20 @@ components:
       - unhealthy
       type: string
     CtxEntry:
-      description: Public API contract.
       properties:
         created_at:
           type: string
         kind:
-          description: Public API contract.
           type: string
         name:
-          description: Public API contract.
           type: string
         present:
-          description: Public API contract.
           type: boolean
         producer:
-          description: Public API contract.
           type: string
         secret:
           type: boolean
-        value:
-          description: Public API contract.
+        value: {}
       required:
       - name
       - kind
@@ -356,8 +350,11 @@ components:
       - created_at
       type: object
     CtxGateScopeView:
-      description: Public API contract.
       properties:
+        availability:
+          type: string
+        complete:
+          type: boolean
         entries:
           items:
             $ref: '#/components/schemas/CtxEntry'
@@ -366,6 +363,23 @@ components:
           type: string
       required:
       - signal_id
+      - availability
+      - complete
+      - entries
+      type: object
+    CtxScopeView:
+      properties:
+        availability:
+          type: string
+        complete:
+          type: boolean
+        entries:
+          items:
+            $ref: '#/components/schemas/CtxEntry'
+          type: array
+      required:
+      - availability
+      - complete
       - entries
       type: object
     DataPlaneSqlHealth:
@@ -619,6 +633,7 @@ components:
       - lifecycle_work
       - log_staging
       - scope_store
+      - scope_reader
       - ingress_idempotency_store
       - liveness_watchdog
       - signal_applied_notifier
@@ -795,22 +810,17 @@ components:
       - kind
       type: object
     InstanceContext:
-      description: Public API contract.
       properties:
         gates:
           items:
             $ref: '#/components/schemas/CtxGateScopeView'
           type: array
         run:
-          items:
-            $ref: '#/components/schemas/CtxEntry'
-          type: array
+          $ref: '#/components/schemas/CtxScopeView'
         storage:
           type: string
         trigger:
-          items:
-            $ref: '#/components/schemas/CtxEntry'
-          type: array
+          $ref: '#/components/schemas/CtxScopeView'
       required:
       - storage
       - run
@@ -837,6 +847,10 @@ components:
           $ref: '#/components/schemas/SnapshotGraph'
         id:
           type: string
+        lifetime_evidence_availability:
+          type:
+          - string
+          - 'null'
         name:
           type: string
         routing_variables:
@@ -893,6 +907,16 @@ components:
           type:
           - integer
           - 'null'
+        version_closures:
+          additionalProperties:
+            $ref: '#/components/schemas/InstanceVersionClosure'
+          propertyNames:
+            format: int32
+            minimum: 0
+            type: integer
+          type:
+          - object
+          - 'null'
         version_snapshots:
           additionalProperties:
             $ref: '#/components/schemas/SnapshotGraph'
@@ -926,6 +950,33 @@ components:
       - task_instances
       - graph
       - routing_variables
+      type: object
+    InstanceVersionClosure:
+      properties:
+        applied_at:
+          type: string
+        graph:
+          $ref: '#/components/schemas/SnapshotGraph'
+        patch_key:
+          type: string
+        resulting_version:
+          format: int32
+          minimum: 0
+          type: integer
+        task_transition_boundaries:
+          additionalProperties:
+            format: int32
+            minimum: 0
+            type: integer
+          propertyNames:
+            type: string
+          type: object
+      required:
+      - graph
+      - patch_key
+      - resulting_version
+      - applied_at
+      - task_transition_boundaries
       type: object
     PatchAcceptedResponse:
       properties:
@@ -1009,19 +1060,21 @@ components:
           type:
           - integer
           - 'null'
-        patch_id:
+        patch_key:
           type: string
         source:
-          type: string
+          type:
+          - string
+          - 'null'
         source_format:
-          type: string
+          type:
+          - string
+          - 'null'
         workflow_instance_id:
           type: string
       required:
-      - patch_id
+      - patch_key
       - workflow_instance_id
-      - source
-      - source_format
       type: object
     PatchStatusResponse:
       properties:
@@ -2135,13 +2188,13 @@ paths:
         '500':
           description: Public API contract.
       summary: API operation
-  /api/patches/{patch_id}/source:
+  /api/patches/{patch_key}/source:
     get:
       description: Public API contract.
       operationId: get_patch_source_handler
       parameters:
       - in: path
-        name: patch_id
+        name: patch_key
         required: true
         schema:
           type: string

@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { render, fireEvent } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import { InstanceGraphTab } from './InstanceGraphTab';
 import type { InstanceSnapshot } from '@/api/client';
@@ -115,6 +116,23 @@ function fixture(): InstanceSnapshot {
 
 function versionedFixture(): InstanceSnapshot {
   const snapshot = fixture();
+  const taskA = snapshot.task_instances.find((task) => task.id === 'ti-a')!;
+  taskA.state = 'Completed';
+  taskA.started_at = '2026-08-23T11:00:00Z';
+  taskA.completed_at = '2026-08-23T13:00:00Z';
+  taskA.transitions = [
+    { from: 'Assigned', to: 'Running', at: '2026-08-23T11:00:00Z' },
+    { from: 'Running', to: 'Completed', at: '2026-08-23T13:00:00Z' },
+  ];
+  snapshot.task_instances.push({
+    ...mkTi('ti-e', 'E', 'Completed'),
+    started_at: '2026-08-23T13:05:00Z',
+    completed_at: '2026-08-23T13:10:00Z',
+    transitions: [
+      { from: 'Assigned', to: 'Running', at: '2026-08-23T13:05:00Z' },
+      { from: 'Running', to: 'Completed', at: '2026-08-23T13:10:00Z' },
+    ],
+  });
   const pristineGraph = {
     start: 'n-start',
     end: 'n-end',
@@ -135,6 +153,15 @@ function versionedFixture(): InstanceSnapshot {
     edges: [
       { id: 'ab', sources: ['A'], targets: ['B'], kind: 'data', gates: [] },
       { id: 'be', sources: ['B'], targets: ['E'], kind: 'data', gates: [] },
+    ],
+  };
+  const v0ClosingGraph = {
+    ...pristineGraph,
+    edges: [
+      {
+        ...pristineGraph.edges[0],
+        gates: [mkSignalGate('Dispatched')],
+      },
     ],
   };
   return {
@@ -158,6 +185,16 @@ function versionedFixture(): InstanceSnapshot {
       },
     ],
     version_snapshots: { '0': pristineGraph, '1': patchedGraph },
+    lifetime_evidence_availability: 'available',
+    version_closures: {
+      '0': {
+        graph: v0ClosingGraph,
+        patch_key: 'patch-1',
+        resulting_version: 1,
+        applied_at: '2026-08-23T12:00:00Z',
+        task_transition_boundaries: { 'ti-a': 1 },
+      },
+    },
   } as unknown as InstanceSnapshot;
 }
 
@@ -217,6 +254,77 @@ describe('InstanceGraphTab', () => {
     );
     expect(legacy.getByText(/no retained v0 snapshot/i)).toBeInTheDocument();
     expect(legacy.container.querySelector('[data-task]')).toBeNull();
+  });
+
+  it('freezes historical animation, duration, and gate waiting at the closing Patch', () => {
+    const view = render(
+      <MemoryRouter>
+        <InstanceGraphTab snapshot={versionedFixture()} selectedVersion={0} />
+      </MemoryRouter>,
+    );
+    const taskA = view.container.querySelector('[data-task="A"]')!;
+    const gate = view.container.querySelector('[data-gate-state="Dispatched"]')!;
+
+    expect(taskA).toHaveAttribute('data-state', 'in_progress');
+    expect(taskA).not.toHaveClass('running');
+    expect(taskA.querySelector('[data-elapsed]')).toBeNull();
+    expect(taskA.querySelector('[data-duration]')).toHaveTextContent('1h 0m');
+    expect(taskA.querySelector('[data-duration]')).toHaveAttribute(
+      'title',
+      'Elapsed through the closing Patch',
+    );
+    expect(gate).not.toHaveClass('hg-gate-dispatched');
+    expect(view.container.querySelector('[data-historical="true"]')).not.toBeNull();
+  });
+
+  it('renders later activity as an accessible neutral echo with its own legend', () => {
+    const view = render(
+      <MemoryRouter>
+        <InstanceGraphTab snapshot={versionedFixture()} selectedVersion={0} />
+      </MemoryRouter>,
+    );
+    const taskE = view.container.querySelector('[data-task="E"]')!;
+    const after = view.getByLabelText(
+      'E: after this Instance version, transitioned to Running at 2026-08-23T13:05:00Z.',
+    );
+
+    expect(taskE).toHaveAttribute('data-state', 'never-minted');
+    expect(after).toHaveAttribute('data-after-version', 'Running');
+    expect(after).toHaveClass('hg-after-version');
+    expect(view.getByText('After this Instance version')).toBeInTheDocument();
+    expect(view.container.querySelector('[data-legend-state="after-version"]')).toHaveClass(
+      'hg-leg-after',
+    );
+  });
+
+  it('renders retained legacy topology with an honest unavailable lifecycle', () => {
+    const snapshot = versionedFixture();
+    snapshot.lifetime_evidence_availability = 'not_retained';
+    snapshot.version_closures = {};
+    const view = render(
+      <MemoryRouter>
+        <InstanceGraphTab snapshot={snapshot} selectedVersion={0} />
+      </MemoryRouter>,
+    );
+
+    expect(view.getByText('Lifecycle at this version was not retained')).toBeInTheDocument();
+    expect(view.container.querySelectorAll('[data-task]')).toHaveLength(2);
+    expect(view.container.querySelector('[data-task="A"]')).toHaveAttribute(
+      'data-state',
+      'never-minted',
+    );
+    expect(view.container.querySelector('[data-after-version]')).toBeNull();
+    expect(view.container.querySelector('[data-gate-state]')).toBeNull();
+  });
+
+  it('does not fall back from an unavailable Instance-version selection', () => {
+    const view = render(
+      <MemoryRouter>
+        <InstanceGraphTab snapshot={versionedFixture()} selectedVersion={9} />
+      </MemoryRouter>,
+    );
+    expect(view.getByText(/Instance version v9 is not present/i)).toBeInTheDocument();
+    expect(view.container.querySelector('[data-task]')).toBeNull();
   });
 
   it('renders ordinary cancellation muted and timeout cancellation destructive', () => {
@@ -497,5 +605,51 @@ describe('InstanceGraphTab', () => {
     expect(chip).toBeTruthy();
     expect(chip.getAttribute('data-loop-turns')).toBe('2');
     expect(chip.textContent).toContain('2');
+  });
+
+  it('renders the canonical marker with complete non-colour detail and keyboard activation', async () => {
+    const user = userEvent.setup();
+    let activatedVersion: number | undefined;
+    const { container } = render(
+      <MemoryRouter>
+        <InstanceGraphTab
+          snapshot={versionedFixture()}
+          onActivatePatch={(version) => {
+            activatedVersion = version;
+          }}
+        />
+      </MemoryRouter>,
+    );
+    const marker = container.querySelector('[data-patch-marker="patch-1"]') as HTMLButtonElement;
+
+    expect(marker).toHaveAttribute('data-marker-emphasis', 'incoming');
+    expect(marker).toHaveAttribute('data-marker-anchor', 'edge');
+    expect(marker).toHaveAccessibleName(
+      /resulting Instance version v1.*Provenance: external.*Applied: 2026-08-23T12:00:00Z.*Reason not provided.*Affected regions: 1/i,
+    );
+    marker.focus();
+    await user.keyboard('{Enter}');
+    expect(activatedVersion).toBe(1);
+  });
+
+  it('uses a baseline for v0 and a faint dashed outgoing marker at its boundary', () => {
+    const { container } = render(
+      <MemoryRouter>
+        <InstanceGraphTab snapshot={versionedFixture()} selectedVersion={0} />
+      </MemoryRouter>,
+    );
+    const baseline = container.querySelector(
+      '[data-tl-version="0"] .instance-version-baseline',
+    );
+    const outgoing = container.querySelector(
+      '[data-patch-marker="patch-1"][data-marker-emphasis="outgoing"]',
+    );
+
+    expect(baseline).toBeInTheDocument();
+    expect(
+      container.querySelector('[data-tl-version="1"] .patch-marker-glyph'),
+    ).toBeInTheDocument();
+    expect(outgoing).toHaveClass('is-outgoing');
+    expect(outgoing?.querySelector('.patch-marker-glyph')).toHaveClass('is-outgoing');
   });
 });

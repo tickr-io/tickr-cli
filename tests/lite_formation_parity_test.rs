@@ -38,15 +38,19 @@ use tickr_executor::local_pickup::{
 };
 use tickr_executor::task_log_shipper::{ShipperConfig, TaskLogShipper};
 use tickr_executor::wire::{encode_dispatch, encode_task_event, DispatchedTask, EmitKind};
-use tickr_migrations::backend::{RepositoryFactory, WriterRepositoryBundle};
+use tickr_migrations::backend::{
+    ReadOnlyRepositoryBundle, RepositoryFactory, WriterRepositoryBundle,
+};
 use tickr_migrations::scope_repository::{
-    CreateTickrCtxScopeInput, ScopeCreationOutcome, ScopeValueInput,
+    CreateTickrCtxScopeInput, ScopeCreationOutcome, ScopeReadOutcome, ScopeValueInput,
 };
 use tickr_migrations::sqlite_writer_options;
 use tickr_migrations::task_pickup_repository::TaskPickupTerminalOutcome;
 use tickr_proto::archive::{ArchiveProjection, CompactionEnvelope};
 use tickr_proto::config::DataPlaneSql;
-use tickr_proto::instance::SnapshotTaskInstance;
+use tickr_proto::instance::{SnapshotTaskInstance, TriggerProvenanceView};
+use tickr_proto::runnable as rp;
+use tickr_proto::workflow as wf;
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinHandle;
@@ -68,6 +72,7 @@ enum LiteRoleLawScenario {
     LifecycleWork,
     LogStaging,
     ScopeStore,
+    ScopeReader,
     LivenessWatchdog,
     SignalAppliedNotifier,
     ExecutorFleetStatus,
@@ -86,6 +91,7 @@ fn enabled_lite_role_law(role: CoordinationRole) -> Option<LiteRoleLawScenario> 
         CoordinationRole::LivenessWatchdog => Some(LiteRoleLawScenario::LivenessWatchdog),
         CoordinationRole::SignalAppliedNotifier => Some(LiteRoleLawScenario::SignalAppliedNotifier),
         CoordinationRole::ExecutorFleetStatus => Some(LiteRoleLawScenario::ExecutorFleetStatus),
+        CoordinationRole::ScopeReader => Some(LiteRoleLawScenario::ScopeReader),
         CoordinationRole::IngressIdempotencyStore | CoordinationRole::EventIngress => None,
     }
 }
@@ -128,6 +134,14 @@ async fn open_writer(url: &str) -> Result<WriterRepositoryBundle> {
         url: url.to_owned(),
     })
     .open_writer()
+    .await?)
+}
+
+async fn open_reader(url: &str) -> Result<ReadOnlyRepositoryBundle> {
+    Ok(RepositoryFactory::new(DataPlaneSql::Sqlite {
+        url: url.to_owned(),
+    })
+    .open_read_only()
     .await?)
 }
 
@@ -592,6 +606,8 @@ fn helper_env(
 fn compaction_payload(
     workflow_id: Uuid,
     workflow_instance_id: Uuid,
+    trigger_signal_id: Uuid,
+    gate_signal_id: Uuid,
     task_id: Uuid,
     normal_task: Uuid,
     crashed_task: Uuid,
@@ -617,6 +633,41 @@ fn compaction_payload(
                 task(normal_task, "Completed"),
                 task(crashed_task, "Unhealthy"),
             ],
+            triggered_by: Some(TriggerProvenanceView {
+                kind: "External".to_owned(),
+                signal_id: Some(trigger_signal_id.to_string()),
+                ..Default::default()
+            }),
+            runnable: Some(rp::RunnableProjection {
+                graph: Some(rp::RunnableGraph {
+                    edges: vec![rp::RunnableEdge {
+                        id: Uuid::new_v4().to_string(),
+                        gates: vec![rp::RunnableGate {
+                            declaration: Some(wf::Gate {
+                                kind: Some(wf::gate::Kind::SignalReceived(
+                                    wf::gate::SignalReceived {
+                                        signal_name: "parity-signal".to_owned(),
+                                        predicate: None,
+                                        captures_spec: Vec::new(),
+                                        timeout: None,
+                                    },
+                                )),
+                            }),
+                            state: Some(rp::GateRuntimeState {
+                                state: Some(rp::gate_runtime_state::State::Satisfied(
+                                    rp::gate_runtime_state::Satisfied {
+                                        signal_id: gate_signal_id.to_string(),
+                                    },
+                                )),
+                            }),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
             ..Default::default()
         }),
         correlation: "tickr-lite-role-parity".to_owned(),
@@ -689,7 +740,7 @@ async fn tickr_lite_runs_enabled_role_laws_and_real_process_crash_parity() -> Re
             }
         }
     }
-    assert_eq!(enabled, 11);
+    assert_eq!(enabled, 12);
     assert_eq!(
         disabled,
         [
@@ -791,16 +842,19 @@ async fn tickr_lite_runs_enabled_role_laws_and_real_process_crash_parity() -> Re
     pool.close().await;
     let task_id: Uuid = task_id.parse()?;
     let workflow_instance_id = Uuid::new_v4();
+    let trigger_signal_id = Uuid::new_v4();
+    let gate_signal_id = Uuid::new_v4();
     let run_id = workflow_instance_id.to_string();
+    let run_key = format!("{run_id}/result");
     assert!(matches!(
         writer
             .create_tickr_ctx_scope(CreateTickrCtxScopeInput {
-                scope_id: Uuid::new_v4(),
+                scope_id: workflow_instance_id,
                 namespace: "default",
                 run_id: &run_id,
                 claim_id: Uuid::new_v4(),
                 values: &[ScopeValueInput {
-                    key: "parity/result",
+                    key: &run_key,
                     envelope: SCOPE_ENVELOPE,
                 }],
                 now: Utc::now(),
@@ -808,6 +862,53 @@ async fn tickr_lite_runs_enabled_role_laws_and_real_process_crash_parity() -> Re
             .await?,
         ScopeCreationOutcome::Created
     ));
+    let trigger_run_id = trigger_signal_id.to_string();
+    let trigger_key = format!("{trigger_run_id}/trigger-value");
+    assert!(matches!(
+        writer
+            .create_tickr_ctx_scope(CreateTickrCtxScopeInput {
+                scope_id: trigger_signal_id,
+                namespace: "default",
+                run_id: &trigger_run_id,
+                claim_id: Uuid::new_v4(),
+                values: &[ScopeValueInput {
+                    key: &trigger_key,
+                    envelope: SCOPE_ENVELOPE,
+                }],
+                now: Utc::now(),
+            })
+            .await?,
+        ScopeCreationOutcome::Created
+    ));
+    let gate_run_id = gate_signal_id.to_string();
+    let gate_key = format!("{gate_run_id}/gate-value");
+    assert!(matches!(
+        writer
+            .create_tickr_ctx_scope(CreateTickrCtxScopeInput {
+                scope_id: gate_signal_id,
+                namespace: "default",
+                run_id: &gate_run_id,
+                claim_id: Uuid::new_v4(),
+                values: &[ScopeValueInput {
+                    key: &gate_key,
+                    envelope: SCOPE_ENVELOPE,
+                }],
+                now: Utc::now(),
+            })
+            .await?,
+        ScopeCreationOutcome::Created
+    ));
+    let reader = open_reader(&url).await?;
+    let live_context = tickr_api::http::ctx_reader::read_live_context(
+        &reader,
+        workflow_instance_id,
+        Some(trigger_signal_id),
+        &[gate_signal_id],
+    )
+    .await?;
+    assert_eq!(live_context.run.entries.len(), 1);
+    assert_eq!(live_context.trigger.entries.len(), 1);
+    assert_eq!(live_context.gates[0].entries.len(), 1);
     Arc::try_unwrap(writer)
         .map_err(|_| anyhow::anyhow!("Tickr Lite writer still has an owner"))?
         .close()
@@ -917,6 +1018,8 @@ async fn tickr_lite_runs_enabled_role_laws_and_real_process_crash_parity() -> Re
     let payload = compaction_payload(
         workflow_id,
         workflow_instance_id,
+        trigger_signal_id,
+        gate_signal_id,
         task_id,
         normal_task,
         crashed_task,
@@ -939,6 +1042,33 @@ async fn tickr_lite_runs_enabled_role_laws_and_real_process_crash_parity() -> Re
     assert!(!acknowledgement.payload.is_empty());
     assert!(!drain.drain_next().await?);
     writer.close().await;
+
+    let archived = reader
+        .archived_workflow_detail(workflow_instance_id)
+        .await?
+        .context("Tickr Lite Compaction omitted archived Workflow detail")?;
+    let archived_context = tickr_api::http::ctx_reader::read_archived_context(
+        archived
+            .run_info
+            .as_ref()
+            .map(|run_info| &run_info.ctx_envelope),
+        &workflow_instance_id.to_string(),
+        Some(&trigger_signal_id.to_string()),
+        &[gate_signal_id.to_string()],
+    )?;
+    assert_eq!(archived_context, live_context);
+    assert!(matches!(
+        reader
+            .read_tickr_ctx_scope(trigger_signal_id, Utc::now())
+            .await?,
+        ScopeReadOutcome::Present(_)
+    ));
+    assert!(matches!(
+        reader
+            .read_tickr_ctx_scope(gate_signal_id, Utc::now())
+            .await?,
+        ScopeReadOutcome::Present(_)
+    ));
 
     let pool = open_read_pool(&url).await?;
     let archive_count: i64 =

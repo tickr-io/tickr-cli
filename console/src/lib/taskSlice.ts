@@ -96,13 +96,13 @@ export function taskCtxSlice(def: SnapshotTaskDef, ctx: InstanceContext): TaskCt
     .map((i) => {
       let entry: CtxEntry | null;
       if (i.source?.kind === 'trigger') {
-        entry = findEntry(ctx.trigger, i.name);
+        entry = findEntry(ctx.trigger.entries, i.name);
       } else if (i.source?.kind === 'signal') {
         entry = findEntry(gateEntries, i.name);
       } else {
         entry =
-          findEntry(ctx.run, i.name) ??
-          findEntry(ctx.trigger, i.name) ??
+          findEntry(ctx.run.entries, i.name) ??
+          findEntry(ctx.trigger.entries, i.name) ??
           findEntry(gateEntries, i.name);
       }
       return { name: i.name, source: i.source ?? null, entry };
@@ -118,7 +118,7 @@ export function taskCtxSlice(def: SnapshotTaskDef, ctx: InstanceContext): TaskCt
     .map((name) => ({
       name,
       isRoutingVar: routingVarNames.has(name),
-      entry: findEntry(ctx.run, name),
+      entry: findEntry(ctx.run.entries, name),
     }));
 
   return { inputs, outputs, secretNames: def.secrets };

@@ -181,20 +181,21 @@ export function useInstanceContext(
 }
 
 /**
- * One Patch's retained authored source — the verbatim bytes the author
- * submitted (Nickel for an external patch, the JSON document for a self-patch),
- * fetched by `patch_id` from the Conductor's read path. The source is immutable
- * once retained, so it is fetched once (no polling) and cached indefinitely.
- * Inert until `patchId` is known; the code tab only mounts it for a patch that
- * actually applied.
+ * One Patch's retained authored source — verbatim bytes submitted by its
+ * author (Nickel for an external Patch, JSON for a self-Patch), fetched by the
+ * stable `patch_key` carried by `AppliedPatchView`.
  */
-export function usePatchSource(patchId: string | undefined, opts?: Opts<PatchSource>) {
+export function usePatchSource(patchKey: string | undefined, opts?: Opts<PatchSource>) {
   return useQuery({
-    queryKey: ['patchSource', patchId],
+    queryKey: ['patchSource', patchKey],
     queryFn: () =>
-      unwrap(api.GET('/api/patches/{patch_id}/source', { params: { path: { patch_id: patchId! } } })),
-    enabled: !!patchId,
-    staleTime: Infinity, // the retained source is immutable — fetch once
+      unwrap(
+        api.GET('/api/patches/{patch_key}/source', {
+          params: { path: { patch_key: patchKey! } },
+        }),
+      ),
+    enabled: !!patchKey,
+    staleTime: Infinity,
     ...opts,
   });
 }

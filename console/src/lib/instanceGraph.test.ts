@@ -300,3 +300,273 @@ describe('buildInstanceGraphModel — loop turn counter', () => {
     expect(arc.turns).toBeUndefined();
   });
 });
+
+function versionLifetimeFixture(): InstanceSnapshot {
+  const taskIds = ['A', 'B', 'C', 'D', 'E', 'F'];
+  const edge = (gateState: string) => ({
+    id: 'ab',
+    code: 'AB',
+    sources: ['A'],
+    targets: ['B'],
+    kind: 'data',
+    gates: [
+      {
+        kind: 'signal',
+        state: gateState,
+        signal_name: 'approval',
+        captures: [],
+        transitions: [],
+      },
+    ],
+  });
+  const graph = (ids: string[], gateState: string, groundA: string) => ({
+    start: 'start',
+    end: 'end',
+    nodes: ids.map((id) => ({
+      id,
+      code: id,
+      kind: 'task',
+      ground: id === 'A' ? groundA : 'pending',
+      grounded_at: id === 'A' && groundA === 'success' ? '2026-08-23T10:20:00Z' : null,
+    })),
+    edges: [edge(gateState)],
+  });
+  const task = (
+    id: string,
+    state: string,
+    transitions: { from: string; to: string; at: string }[],
+  ) => ({
+    ...mkTi(`ti-${id.toLowerCase()}`, id, state),
+    started_at:
+      transitions.find((transition) => transition.to === 'Running')?.at ?? null,
+    completed_at:
+      transitions.find((transition) =>
+        ['Completed', 'Failed', 'Cancelled'].includes(transition.to),
+      )?.at ?? null,
+    transitions,
+  });
+
+  const v0 = graph(['A', 'B', 'C', 'D'], 'Idle', 'pending');
+  const v1 = graph(['A', 'B', 'C', 'D', 'E'], 'Idle', 'pending');
+  const current = graph(taskIds, 'Satisfied', 'success');
+  const v0Closing = graph(['A', 'B', 'C', 'D'], 'Dispatched', 'pending');
+  const v1Closing = graph(['A', 'B', 'C', 'D', 'E'], 'Satisfied', 'success');
+
+  return {
+    id: 'wi-history',
+    workflow_id: 'wf',
+    name: 'history',
+    version: 2,
+    graph: current,
+    version_snapshots: { '0': v0, '1': v1, '2': current },
+    version_closures: {
+      '0': {
+        graph: v0Closing,
+        patch_key: 'patch-1',
+        resulting_version: 1,
+        applied_at: '2026-08-23T10:20:00Z',
+        task_transition_boundaries: {
+          'ti-a': 2,
+          'ti-c': 2,
+          'ti-d': 1,
+        },
+      },
+      '1': {
+        graph: v1Closing,
+        patch_key: 'patch-2',
+        resulting_version: 2,
+        applied_at: '2026-08-23T10:30:00Z',
+        task_transition_boundaries: {
+          'ti-a': 3,
+          'ti-b': 2,
+          'ti-c': 2,
+          'ti-d': 2,
+        },
+      },
+    },
+    lifetime_evidence_availability: 'available',
+    applied_patches: [
+      {
+        patch_key: 'patch-1',
+        prior_version: 0,
+        version: 1,
+        applied_at: '2026-08-23T10:20:00Z',
+        provenance: 'external',
+        reason: null,
+      ops: [{ op: 'AddNode', node_id: 'E', sources: [], targets: [] }],
+      },
+      {
+        patch_key: 'patch-2',
+        prior_version: 1,
+        version: 2,
+        applied_at: '2026-08-23T10:30:00Z',
+        provenance: 'external',
+        reason: null,
+      ops: [{ op: 'AddNode', node_id: 'F', sources: [], targets: [] }],
+      },
+    ],
+    tasks: taskIds.map((id) => mkDef(id, id)),
+    task_instances: [
+      task('A', 'Completed', [
+        { from: 'Queued', to: 'Assigned', at: '2026-08-23T10:05:00Z' },
+        { from: 'Assigned', to: 'Running', at: '2026-08-23T10:10:00Z' },
+        { from: 'Running', to: 'Completed', at: '2026-08-23T10:20:00Z' },
+      ]),
+      task('B', 'Failed', [
+        { from: 'Queued', to: 'Assigned', at: '2026-08-23T10:20:00Z' },
+        { from: 'Assigned', to: 'Running', at: '2026-08-23T10:21:00Z' },
+        { from: 'Running', to: 'Failed', at: '2026-08-23T10:40:00Z' },
+      ]),
+      task('C', 'Completed', [
+        { from: 'Assigned', to: 'Running', at: '2026-08-23T10:01:00Z' },
+        { from: 'Running', to: 'Completed', at: '2026-08-23T10:15:00Z' },
+      ]),
+      task('D', 'Failed', [
+        { from: 'Assigned', to: 'Running', at: '2026-08-23T10:20:00Z' },
+        { from: 'Running', to: 'Failed', at: '2026-08-23T10:20:00Z' },
+      ]),
+      task('F', 'Running', [
+        { from: 'Assigned', to: 'Running', at: '2026-08-23T10:31:00Z' },
+      ]),
+    ],
+    routing_variables: {},
+  } as unknown as InstanceSnapshot;
+}
+
+describe('buildInstanceGraphModel — Instance-version lifetimes', () => {
+  it('cuts v0 by transition ordinal, freezes Running, and exposes later activity neutrally', () => {
+    const model = buildInstanceGraphModel(versionLifetimeFixture(), 0);
+    const a = model.tasks.find((task) => task.id === 'A')!;
+    const b = model.tasks.find((task) => task.id === 'B')!;
+    const c = model.tasks.find((task) => task.id === 'C')!;
+    const d = model.tasks.find((task) => task.id === 'D')!;
+
+    expect(model).toMatchObject({
+      version: 0,
+      current: false,
+      historical: true,
+      boundaryAt: '2026-08-23T10:20:00Z',
+      availability: 'available',
+    });
+    expect(a).toMatchObject({
+      state: 'Running',
+      running: true,
+      animated: false,
+      durationMs: 10 * 60 * 1_000,
+      afterVersionActivity: {
+        state: 'Completed',
+        at: '2026-08-23T10:20:00Z',
+      },
+    });
+    expect(b.state).toBeUndefined();
+    expect(b.afterVersionActivity).toMatchObject({
+      state: 'Assigned',
+      at: '2026-08-23T10:20:00Z',
+    });
+    expect(c).toMatchObject({
+      state: 'Completed',
+      completedAt: '2026-08-23T10:15:00Z',
+      durationMs: 14 * 60 * 1_000,
+    });
+    expect(d.state).toBe('Running');
+    expect(d.afterVersionActivity?.state).toBe('Failed');
+  });
+
+  it('uses each successor Patch as the prior version boundary across multiple Patches', () => {
+    const v1 = buildInstanceGraphModel(versionLifetimeFixture(), 1);
+    expect(v1.boundaryAt).toBe('2026-08-23T10:30:00Z');
+    expect(v1.tasks.find((task) => task.id === 'A')?.state).toBe('Completed');
+    expect(v1.tasks.find((task) => task.id === 'B')).toMatchObject({
+      state: 'Running',
+      animated: false,
+      durationMs: 9 * 60 * 1_000,
+      afterVersionActivity: {
+        state: 'Failed',
+        at: '2026-08-23T10:40:00Z',
+      },
+    });
+  });
+
+  it('takes HyperNode grounding and gate state from the closing graph projection', () => {
+    const v0 = buildInstanceGraphModel(versionLifetimeFixture(), 0);
+    const v1 = buildInstanceGraphModel(versionLifetimeFixture(), 1);
+    expect(v0.tasks.find((task) => task.id === 'A')?.ground).toBe('pending');
+    expect(v0.edges.find((edge) => edge.id === 'ab')?.gates[0]).toMatchObject({
+      state: 'Dispatched',
+      animated: false,
+    });
+    expect(v1.tasks.find((task) => task.id === 'A')?.ground).toBe('success');
+    expect(v1.edges.find((edge) => edge.id === 'ab')?.gates[0]?.state).toBe('Satisfied');
+  });
+
+  it('keeps the current version live and does not manufacture after-version activity', () => {
+    const current = buildInstanceGraphModel(versionLifetimeFixture(), null);
+    expect(current).toMatchObject({
+      version: 2,
+      current: true,
+      historical: false,
+      availability: 'available',
+    });
+    expect(current.tasks.find((task) => task.id === 'B')?.state).toBe('Failed');
+    expect(current.tasks.find((task) => task.id === 'F')).toMatchObject({
+      state: 'Running',
+      running: true,
+      animated: true,
+    });
+    expect(current.tasks.every((task) => task.afterVersionActivity == null)).toBe(true);
+  });
+
+  it('renders retained legacy topology without any latest lifecycle overlay', () => {
+    const snapshot = versionLifetimeFixture();
+    snapshot.lifetime_evidence_availability = 'not_retained';
+    snapshot.version_closures = {};
+    const model = buildInstanceGraphModel(snapshot, 0);
+    expect(model.availability).toBe('lifecycle-not-retained');
+    expect(model.tasks.map((task) => task.id)).toEqual(['A', 'B', 'C', 'D']);
+    expect(model.tasks.every((task) => task.state == null && !task.ghost)).toBe(true);
+    expect(model.edges[0].gates[0].state).toBeUndefined();
+  });
+
+  it('keeps malformed and unavailable selections explicit', () => {
+    expect(buildInstanceGraphModel(versionLifetimeFixture(), Number.NaN).availability).toBe(
+      'invalid-selection',
+    );
+    expect(buildInstanceGraphModel(versionLifetimeFixture(), 3).availability).toBe(
+      'version-unavailable',
+    );
+  });
+
+  it('projects the selected version incoming and closing Patch boundaries', () => {
+    const snapshot = versionLifetimeFixture();
+    const v0 = buildInstanceGraphModel(snapshot, 0);
+    const v1 = buildInstanceGraphModel(snapshot, 1);
+    const current = buildInstanceGraphModel(snapshot, null);
+
+    expect(
+      v0.patchMarkers.map((marker) => ({
+        version: marker.resultingVersion,
+        emphasis: marker.emphasis,
+        regions: marker.affectedRegionCount,
+      })),
+    ).toEqual([{ version: 1, emphasis: 'outgoing', regions: 1 }]);
+    expect(
+      v1.patchMarkers.map((marker) => ({
+        version: marker.resultingVersion,
+        emphasis: marker.emphasis,
+      })),
+    ).toEqual([
+      { version: 1, emphasis: 'incoming' },
+      { version: 2, emphasis: 'outgoing' },
+    ]);
+    expect(
+      current.patchMarkers.map((marker) => ({
+        version: marker.resultingVersion,
+        emphasis: marker.emphasis,
+      })),
+    ).toEqual([{ version: 2, emphasis: 'incoming' }]);
+    expect(current.patchMarkers[0].region.anchor).toEqual({
+      kind: 'node',
+      nodeId: 'F',
+    });
+  });
+});

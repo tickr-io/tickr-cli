@@ -1,6 +1,16 @@
 import { useEffect, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
-import { Calendar, Check, Copy, Play, Radio, RotateCcw, Zap, type LucideIcon } from 'lucide-react';
+import {
+  ArrowRight,
+  Calendar,
+  Check,
+  Copy,
+  Play,
+  Radio,
+  RotateCcw,
+  Zap,
+  type LucideIcon,
+} from 'lucide-react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -179,10 +189,9 @@ function ReplaysCard({
 }
 
 /**
- * Trigger provenance cell: kind with icon; for the signal-borne kinds the
- * originating signal id renders short-mono and copyable, linking to the
- * Context tab's trigger scope (the link target tab is built by the Context
- * slice — until then it lands on the tab's stub).
+ * Trigger provenance cell. Signal-borne triggers keep their exact identity
+ * copyable and expose an explicit action into the durable trigger Context
+ * selection.
  */
 function TriggerCellValue({
   snapshot,
@@ -191,27 +200,36 @@ function TriggerCellValue({
   snapshot: InstanceSnapshot;
   onOpenContext: () => void;
 }) {
-  const p = snapshot.triggered_by;
-  if (!p) return <span className="text-muted-foreground">Unknown</span>;
-  const Icon = TRIGGER_ICON[p.kind] ?? Calendar;
+  const provenance = snapshot.triggered_by;
+  if (!provenance) return <span className="text-muted-foreground">Unknown</span>;
+  const Icon = TRIGGER_ICON[provenance.kind] ?? Calendar;
   return (
     <span className="inline-flex flex-wrap items-center gap-2">
       <span className="inline-flex items-center gap-1.5">
         <Icon size={14} aria-hidden className="text-muted-foreground" />
-        {p.kind === 'Wakeup' && p.name ? `Wakeup · ${p.name}` : p.kind}
+        {provenance.kind === 'Wakeup' && provenance.name
+          ? `Wakeup · ${provenance.name}`
+          : provenance.kind}
       </span>
-      {p.signal_id && (
-        <span className="inline-flex items-center gap-0.5">
-          <button
+      {provenance.signal_id && (
+        <>
+          <span className="inline-flex items-center gap-0.5">
+            <span className="font-mono text-xs text-muted-foreground">
+              {provenance.signal_id.slice(0, 8)}
+            </span>
+            <CopyButton value={provenance.signal_id} label="Copy originating signal id" />
+          </span>
+          <Button
             type="button"
-            className="font-mono text-xs text-muted-foreground underline-offset-2 hover:underline"
-            title="Open the Context tab at the trigger scope"
+            variant="outline"
+            size="sm"
+            className="h-8 gap-1.5 px-2.5 text-xs"
             onClick={onOpenContext}
           >
-            {p.signal_id.slice(0, 8)}
-          </button>
-          <CopyButton value={p.signal_id} label="Copy originating signal id" />
-        </span>
+            View trigger context
+            <ArrowRight size={13} aria-hidden />
+          </Button>
+        </>
       )}
     </span>
   );
@@ -428,24 +446,43 @@ export function InstanceDetailPage() {
     requestedTab && (INSTANCE_TABS as readonly string[]).includes(requestedTab)
       ? requestedTab
       : 'overview';
-  // The version picked in the patch-history timeline (Graph tab), lifted here so
-  // the Code tab focuses the same patch. `null` = the live/current version.
-  const [selectedVersion, setSelectedVersion] = useState<number | null>(null);
-  // True when the user arrived on the Context tab via the Overview's
-  // originating-signal-id link — the trigger grouping highlights once.
-  const [contextFocus, setContextFocus] = useState(false);
-  const setTabParam = (next: string) => {
+  // Graph and Code read the same durable Instance-version selection. The
+  // missing parameter means current; malformed values remain invalid rather
+  // than silently falling back to another version.
+  const instanceVersionParam = searchParams.get('instanceVersion');
+  let selectedVersion: number | null = null;
+  if (instanceVersionParam !== null) {
+    const parsed = Number(instanceVersionParam);
+    selectedVersion =
+      /^(0|[1-9]\d*)$/.test(instanceVersionParam) &&
+      Number.isSafeInteger(parsed)
+        ? parsed
+        : Number.NaN;
+  }
+  const contextScope = searchParams.get('scope');
+
+  const changeTab = (next: string) => {
     const params = new URLSearchParams(searchParams);
     params.set('tab', next);
     setSearchParams(params);
   };
-  const openContextAtTrigger = () => {
-    setContextFocus(true);
-    setTabParam('context');
+  const selectInstanceVersion = (version: number | null) => {
+    const params = new URLSearchParams(searchParams);
+    if (version === null) params.delete('instanceVersion');
+    else params.set('instanceVersion', String(version));
+    setSearchParams(params);
   };
-  const changeTab = (next: string) => {
-    setContextFocus(false);
-    setTabParam(next);
+  const openPatchSource = (version: number) => {
+    const params = new URLSearchParams(searchParams);
+    params.set('tab', 'code');
+    params.set('instanceVersion', String(version));
+    setSearchParams(params);
+  };
+  const openContextAtTrigger = () => {
+    const params = new URLSearchParams(searchParams);
+    params.set('tab', 'context');
+    params.set('scope', 'trigger');
+    setSearchParams(params);
   };
 
   const handle = formatRunHandle(inst.data ? runHandleSource(inst.data) : null);
@@ -554,7 +591,8 @@ export function InstanceDetailPage() {
             <InstanceGraphTab
               snapshot={inst.data}
               selectedVersion={selectedVersion}
-              onSelectVersion={setSelectedVersion}
+              onSelectVersion={selectInstanceVersion}
+              onActivatePatch={openPatchSource}
             />
           ) : (
             !inst.error && <TableLoading rows={4} cols={3} />
@@ -583,7 +621,7 @@ export function InstanceDetailPage() {
               snapshot={inst.data}
               instanceId={instanceId}
               active={tab === 'context'}
-              focusTrigger={contextFocus}
+              focusScope={contextScope}
             />
           ) : (
             !inst.error && <TableLoading rows={4} cols={2} />
@@ -596,6 +634,8 @@ export function InstanceDetailPage() {
               workflowId={workflowId}
               active={tab === 'code'}
               selectedVersion={selectedVersion}
+              onSelectVersion={selectInstanceVersion}
+              onOpenGraph={() => changeTab('graph')}
             />
           ) : (
             !inst.error && <TableLoading rows={6} cols={1} />

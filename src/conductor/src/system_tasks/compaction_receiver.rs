@@ -11,6 +11,8 @@
 //! The relay path remains only stage + `COMPACTION_ACK`: it never performs an
 //! archive repository write.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::proto::{ConductorRelayMessage, EntityType};
 use anyhow::{anyhow, Context, Result};
 use async_nats::{jetstream, Client as NatsClient};
@@ -22,10 +24,15 @@ use tickr_ctx::nats_scope::{
 };
 use tickr_migrations::archive_repository::ArchiveTerminalWorkflowInput;
 use tickr_migrations::backend::WriterRepositoryBundle;
-use tickr_migrations::scope_repository::{
-    decode_tickr_ctx_scope_snapshot, ScopeSnapshotOutcome, ScopeStore, TickrCtxScopeSnapshot,
+use tickr_migrations::context_archive::{
+    context_archive_bundle_digest, decode_context_archive, encode_context_archive_bundle,
+    ContextArchiveBundle, ContextArchiveEntry, ContextArchiveGroup, DecodedContextArchive,
 };
-use tickr_proto::archive as ap;
+use tickr_migrations::scope_repository::{
+    decode_tickr_ctx_scope_snapshot, ScopeReadOutcome, ScopeSnapshotOutcome, ScopeStore,
+    TickrCtxScopeSnapshot,
+};
+use tickr_proto::{archive as ap, runnable as rp};
 use uuid::Uuid;
 
 /// MinIO bucket that `log_uploader` writes per-task gzip blobs to. Mirrors
@@ -48,13 +55,27 @@ pub struct CompactionScopeSnapshot {
     pub value_bytes: usize,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CompactionContextGroup {
+    pub identity: String,
+    pub snapshot: Option<CompactionScopeSnapshot>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CompactionContextSnapshot {
+    pub run: CompactionScopeSnapshot,
+    pub trigger: Option<CompactionContextGroup>,
+    pub gates: BTreeMap<String, CompactionContextGroup>,
+    pub digest: String,
+}
+
 #[async_trait]
 pub trait CompactionScopeSnapshotReader: Send + Sync {
     async fn snapshot(
         &self,
         repository: &WriterRepositoryBundle,
         projection: &ap::ArchiveProjection,
-    ) -> Result<CompactionScopeSnapshot>;
+    ) -> Result<CompactionContextSnapshot>;
 }
 
 pub(crate) struct NatsCompactionScopeSnapshotReader {
@@ -77,25 +98,48 @@ impl CompactionScopeSnapshotReader for NatsCompactionScopeSnapshotReader {
         &self,
         repository: &WriterRepositoryBundle,
         projection: &ap::ArchiveProjection,
-    ) -> Result<CompactionScopeSnapshot> {
-        let workflow_instance_id = workflow_instance_id(projection)?;
+    ) -> Result<CompactionContextSnapshot> {
+        let identities = context_scope_identities(projection)?;
         let owner = tickr_ctx::scope::sanitize_segment(&projection.id);
-        match self.store.snapshot(&owner).await {
-            Ok(snapshot) => Ok(nats_snapshot(snapshot)),
+        let run = match self.store.snapshot(&owner).await {
+            Ok(snapshot) => nats_snapshot(snapshot),
             Err(NatsScopeError::Cleaned { digest, .. }) => {
                 let run_info = repository
-                    .archive_run_info(workflow_instance_id)
+                    .archive_run_info(identities.run)
                     .await
-                    .context("read committed scope archive for Compaction redelivery")?
+                    .context("read committed Context archive for Compaction redelivery")?
                     .ok_or_else(|| {
                         anyhow!(
                             "cleaned tickr-ctx scope `{owner}` has no committed archive enrichment"
                         )
                     })?;
-                snapshot_from_archive(&owner, &digest, &run_info.ctx_envelope)
+                return context_snapshot_from_archive(
+                    projection,
+                    None,
+                    &digest,
+                    &run_info.ctx_envelope,
+                );
             }
-            Err(error) => Err(error).context("snapshot fresh all-NATS ScopeStore"),
+            Err(error) => return Err(error).context("snapshot fresh all-NATS ScopeStore"),
+        };
+        let trigger = match identities.trigger {
+            Some(identity) => Some(
+                required_nats_signal_scope(&self.store, identity)
+                    .await
+                    .context("read originating-trigger tickr-ctx scope")?,
+            ),
+            None => None,
+        };
+        let mut gates = BTreeMap::new();
+        for identity in identities.gates {
+            gates.insert(
+                identity.to_string(),
+                required_nats_signal_scope(&self.store, identity)
+                    .await
+                    .with_context(|| format!("read satisfied-gate tickr-ctx scope `{identity}`"))?,
+            );
         }
+        build_context_snapshot(run, trigger, gates)
     }
 }
 
@@ -103,28 +147,47 @@ impl CompactionScopeSnapshotReader for NatsCompactionScopeSnapshotReader {
 impl CompactionScopeSnapshotReader for RoleCompactionScopeSnapshotReader {
     async fn snapshot(
         &self,
-        _repository: &WriterRepositoryBundle,
+        repository: &WriterRepositoryBundle,
         projection: &ap::ArchiveProjection,
-    ) -> Result<CompactionScopeSnapshot> {
+    ) -> Result<CompactionContextSnapshot> {
+        let identities = context_scope_identities(projection)?;
         let outcome = self
             .store
             .snapshot_tickr_ctx_scope_for_run(&ctx_namespace(), &projection.id, Utc::now())
             .await
             .map_err(|error| anyhow!("snapshot selected ScopeStore: {error}"))?;
-        let snapshot = match outcome {
-            ScopeSnapshotOutcome::Committed(snapshot)
-            | ScopeSnapshotOutcome::Idempotent(snapshot) => snapshot,
-            ScopeSnapshotOutcome::Missing => {
-                return Err(anyhow!("tickr-ctx scope `{}` is missing", projection.id));
-            }
-            ScopeSnapshotOutcome::Bound(bound) => {
-                return Err(anyhow!("tickr-ctx scope exceeded a bound: {bound:?}"));
-            }
-            ScopeSnapshotOutcome::Quarantined { diagnostic, .. } => {
-                return Err(anyhow!("tickr-ctx scope is quarantined: {diagnostic}"));
-            }
+        let run = required_scope_snapshot(outcome, &projection.id)?;
+        if let Some(run_info) = repository
+            .archive_run_info(identities.run)
+            .await
+            .context("read committed Context archive for Compaction redelivery")?
+        {
+            return context_snapshot_from_archive(
+                projection,
+                run.scope_id,
+                &run.digest,
+                &run_info.ctx_envelope,
+            );
+        }
+
+        let trigger = match identities.trigger {
+            Some(identity) => Some(
+                required_role_signal_scope(self.store.as_ref(), identity)
+                    .await
+                    .context("read originating-trigger tickr-ctx scope")?,
+            ),
+            None => None,
         };
-        common_snapshot(snapshot, &projection.id)
+        let mut gates = BTreeMap::new();
+        for identity in identities.gates {
+            gates.insert(
+                identity.to_string(),
+                required_role_signal_scope(self.store.as_ref(), identity)
+                    .await
+                    .with_context(|| format!("read satisfied-gate tickr-ctx scope `{identity}`"))?,
+            );
+        }
+        build_context_snapshot(run, trigger, gates)
     }
 }
 
@@ -167,7 +230,7 @@ pub(crate) async fn persist_compaction_projection_with_scope(
     projection: &ap::ArchiveProjection,
     shipped_at: Option<DateTime<Utc>>,
     nats: &NatsClient,
-    scope_snapshot: &CompactionScopeSnapshot,
+    scope_snapshot: &CompactionContextSnapshot,
 ) -> Result<()> {
     persist_compaction_projection_inner(
         repository,
@@ -185,7 +248,7 @@ pub(crate) async fn terminal_archive_matches_projection_with_scope(
     repository: &WriterRepositoryBundle,
     projection: &ap::ArchiveProjection,
     shipped_at: Option<DateTime<Utc>>,
-    scope_snapshot: &CompactionScopeSnapshot,
+    scope_snapshot: &CompactionContextSnapshot,
 ) -> Result<bool> {
     let workflow_instance_id = Uuid::parse_str(&projection.id).with_context(|| {
         format!(
@@ -199,7 +262,7 @@ pub(crate) async fn terminal_archive_matches_projection_with_scope(
             projection.workflow_id
         )
     })?;
-    let ctx_envelope = scope_archive_entries(scope_snapshot)?;
+    let ctx_envelope = context_archive_payload(scope_snapshot)?;
     let log_uris = derive_log_uris(projection, workflow_id, workflow_instance_id);
     let runtime_params = derive_runtime_params(projection, shipped_at);
     repository
@@ -219,7 +282,7 @@ pub async fn persist_compaction_projection_with_selected_scope(
     repository: &WriterRepositoryBundle,
     projection: &ap::ArchiveProjection,
     shipped_at: Option<DateTime<Utc>>,
-    scope_snapshot: &CompactionScopeSnapshot,
+    scope_snapshot: &CompactionContextSnapshot,
 ) -> Result<()> {
     persist_compaction_projection_inner(
         repository,
@@ -236,7 +299,7 @@ async fn persist_compaction_projection_inner(
     projection: &ap::ArchiveProjection,
     shipped_at: Option<DateTime<Utc>>,
     nats: Option<&NatsClient>,
-    scope_snapshot: Option<&CompactionScopeSnapshot>,
+    scope_snapshot: Option<&CompactionContextSnapshot>,
 ) -> Result<()> {
     let wi_id = Uuid::parse_str(&projection.id).with_context(|| {
         format!(
@@ -251,9 +314,9 @@ async fn persist_compaction_projection_inner(
         )
     })?;
     let ctx_envelope_json = scope_snapshot
-        .map(scope_archive_entries)
+        .map(context_archive_payload)
         .transpose()?
-        .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+        .unwrap_or(serde_json::Value::Null);
     let log_uris_json = derive_log_uris(projection, workflow_id, wi_id);
     let runtime_params_json = derive_runtime_params(projection, shipped_at);
 
@@ -270,9 +333,9 @@ async fn persist_compaction_projection_inner(
     if let (Some(client), Some(snapshot)) = (nats, scope_snapshot) {
         open_nats_scope_store(client)
             .await?
-            .mark_archive_committed(&snapshot.owner, &snapshot.digest)
+            .mark_archive_committed(&snapshot.run.owner, &snapshot.run.digest)
             .await
-            .context("record committed tickr-ctx scope archive")?;
+            .context("record committed run-owned tickr-ctx scope archive")?;
     }
 
     if let Some(nats_client) = nats {
@@ -298,50 +361,253 @@ async fn persist_compaction_projection_inner(
     Ok(())
 }
 
-/// Seal one immutable snapshot through the selected ScopeStore role.
+/// Seal the run-owned scope and copy the complete signal-owned Context evidence
+/// through the formation-selected reader.
 pub async fn seal_ctx_scope(
     repository: &WriterRepositoryBundle,
     reader: &dyn CompactionScopeSnapshotReader,
     projection: &ap::ArchiveProjection,
-) -> Result<CompactionScopeSnapshot> {
+) -> Result<CompactionContextSnapshot> {
     reader.snapshot(repository, projection).await
 }
 
-fn snapshot_from_archive(
-    owner: &str,
-    expected_digest: &str,
-    envelope: &serde_json::Value,
-) -> Result<CompactionScopeSnapshot> {
-    let entries = envelope
-        .as_array()
-        .ok_or_else(|| anyhow!("committed tickr-ctx scope archive is not an entry array"))?
-        .iter()
-        .map(|entry| {
-            let key = entry
-                .get("key")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| anyhow!("committed tickr-ctx scope archive entry has no key"))?
-                .to_owned();
-            let encoded = entry
-                .get("envelope_bytes")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| {
-                    anyhow!("committed tickr-ctx scope archive entry has no opaque bytes")
-                })?;
-            Ok(NatsScopeEntry {
-                key,
-                envelope: hex::decode(encoded)
-                    .context("decode committed tickr-ctx scope envelope bytes")?,
-            })
+#[derive(Debug)]
+struct ContextScopeIdentities {
+    run: Uuid,
+    trigger: Option<Uuid>,
+    gates: BTreeSet<Uuid>,
+}
+
+fn context_scope_identities(projection: &ap::ArchiveProjection) -> Result<ContextScopeIdentities> {
+    let run = workflow_instance_id(projection)?;
+    let trigger = projection
+        .triggered_by
+        .as_ref()
+        .and_then(|provenance| provenance.signal_id.as_deref())
+        .filter(|identity| !identity.is_empty())
+        .map(|identity| {
+            Uuid::parse_str(identity)
+                .with_context(|| format!("originating trigger has invalid signal id `{identity}`"))
         })
-        .collect::<Result<Vec<_>>>()?;
-    let snapshot = nats_snapshot(snapshot_from_entries(owner, entries)?);
-    if snapshot.digest != expected_digest {
+        .transpose()?
+        .filter(|identity| !identity.is_nil());
+    let mut gates = BTreeSet::new();
+    if let Some(graph) = projection
+        .runnable
+        .as_ref()
+        .and_then(|runnable| runnable.graph.as_ref())
+    {
+        for gate in graph.edges.iter().flat_map(|edge| &edge.gates) {
+            let Some(rp::gate_runtime_state::State::Satisfied(satisfied)) =
+                gate.state.as_ref().and_then(|state| state.state.as_ref())
+            else {
+                continue;
+            };
+            let identity = Uuid::parse_str(&satisfied.signal_id).with_context(|| {
+                format!(
+                    "satisfied gate has invalid signal id `{}`",
+                    satisfied.signal_id
+                )
+            })?;
+            if !identity.is_nil() {
+                gates.insert(identity);
+            }
+        }
+    }
+    Ok(ContextScopeIdentities {
+        run,
+        trigger,
+        gates,
+    })
+}
+
+fn required_scope_snapshot(
+    outcome: ScopeSnapshotOutcome,
+    identity: &str,
+) -> Result<CompactionScopeSnapshot> {
+    match outcome {
+        ScopeSnapshotOutcome::Committed(snapshot) | ScopeSnapshotOutcome::Idempotent(snapshot) => {
+            common_snapshot(snapshot, identity)
+        }
+        ScopeSnapshotOutcome::Missing => Err(anyhow!("tickr-ctx scope is missing: `{identity}`")),
+        ScopeSnapshotOutcome::Bound(bound) => Err(anyhow!(
+            "tickr-ctx scope `{identity}` exceeded a bound: {bound:?}"
+        )),
+        ScopeSnapshotOutcome::Quarantined { diagnostic, .. } => Err(anyhow!(
+            "tickr-ctx scope `{identity}` is quarantined: {diagnostic}"
+        )),
+    }
+}
+
+async fn required_nats_signal_scope(
+    store: &NatsScopeStore,
+    identity: Uuid,
+) -> Result<CompactionContextGroup> {
+    let owner = tickr_ctx::scope::sanitize_segment(&identity.to_string());
+    let entries = store
+        .read(&owner)
+        .await?
+        .ok_or_else(|| anyhow!("signal-owned tickr-ctx scope is missing: `{identity}`"))?;
+    let snapshot = nats_snapshot(snapshot_from_entries(&owner, entries)?);
+    Ok(CompactionContextGroup {
+        identity: identity.to_string(),
+        snapshot: Some(snapshot),
+    })
+}
+
+async fn required_role_signal_scope(
+    store: &dyn ScopeStore,
+    identity: Uuid,
+) -> Result<CompactionContextGroup> {
+    let snapshot = match store
+        .read_tickr_ctx_scope(identity, Utc::now())
+        .await
+        .map_err(|error| anyhow!("read selected ScopeStore: {error}"))?
+    {
+        ScopeReadOutcome::Present(values) => {
+            let owner = tickr_ctx::scope::sanitize_segment(&identity.to_string());
+            let entries = values
+                .into_iter()
+                .map(|value| NatsScopeEntry {
+                    key: value.key,
+                    envelope: value.envelope,
+                })
+                .collect();
+            let mut snapshot = nats_snapshot(snapshot_from_entries(&owner, entries)?);
+            snapshot.scope_id = Some(identity);
+            snapshot
+        }
+        ScopeReadOutcome::Archived(snapshot) => common_snapshot(snapshot, &identity.to_string())?,
+        ScopeReadOutcome::Missing => {
+            return Err(anyhow!(
+                "signal-owned tickr-ctx scope is missing: `{identity}`"
+            ));
+        }
+        ScopeReadOutcome::Bound(bound) => {
+            return Err(anyhow!(
+                "signal-owned tickr-ctx scope `{identity}` exceeded a bound: {bound:?}"
+            ));
+        }
+        ScopeReadOutcome::Quarantined { diagnostic, .. } => {
+            return Err(anyhow!(
+                "signal-owned tickr-ctx scope `{identity}` is quarantined: {diagnostic}"
+            ));
+        }
+    };
+    Ok(CompactionContextGroup {
+        identity: identity.to_string(),
+        snapshot: Some(snapshot),
+    })
+}
+
+fn build_context_snapshot(
+    run: CompactionScopeSnapshot,
+    trigger: Option<CompactionContextGroup>,
+    gates: BTreeMap<String, CompactionContextGroup>,
+) -> Result<CompactionContextSnapshot> {
+    let mut snapshot = CompactionContextSnapshot {
+        run,
+        trigger,
+        gates,
+        digest: String::new(),
+    };
+    snapshot.digest = context_archive_bundle_digest(&context_archive_bundle(&snapshot)?)
+        .context("digest complete Context archive bundle")?;
+    Ok(snapshot)
+}
+
+fn context_snapshot_from_archive(
+    projection: &ap::ArchiveProjection,
+    run_scope_id: Option<Uuid>,
+    expected_run_digest: &str,
+    envelope: &serde_json::Value,
+) -> Result<CompactionContextSnapshot> {
+    let identities = context_scope_identities(projection)?;
+    let DecodedContextArchive::Bundle(bundle) =
+        decode_context_archive(envelope).context("decode committed Context archive bundle")?
+    else {
         return Err(anyhow!(
-            "committed tickr-ctx scope archive digest does not match its cleaned snapshot"
+            "committed Context archive is legacy and cannot prove complete signal evidence"
+        ));
+    };
+    if bundle.run.identity != identities.run.to_string() {
+        return Err(anyhow!("committed Context archive run identity changed"));
+    }
+    let mut run = archived_group_snapshot(&bundle.run, run_scope_id)?
+        .ok_or_else(|| anyhow!("committed Context archive has no available run group"))?;
+    if run.digest != expected_run_digest {
+        return Err(anyhow!(
+            "committed Context archive run digest does not match its cleaned snapshot"
         ));
     }
-    Ok(snapshot)
+    run.scope_id = run_scope_id;
+
+    let expected_trigger = identities.trigger.map(|identity| identity.to_string());
+    if bundle.trigger.as_ref().map(|group| group.identity.as_str()) != expected_trigger.as_deref() {
+        return Err(anyhow!(
+            "committed Context archive trigger identity changed"
+        ));
+    }
+    let trigger = bundle
+        .trigger
+        .as_ref()
+        .map(|group| -> Result<CompactionContextGroup> {
+            let snapshot = archived_group_snapshot(group, Uuid::parse_str(&group.identity).ok())?
+                .ok_or_else(|| {
+                anyhow!("committed Context archive trigger group is not retained")
+            })?;
+            Ok(CompactionContextGroup {
+                identity: group.identity.clone(),
+                snapshot: Some(snapshot),
+            })
+        })
+        .transpose()?;
+    let expected_gates = identities
+        .gates
+        .iter()
+        .map(Uuid::to_string)
+        .collect::<BTreeSet<_>>();
+    if bundle.gates.keys().cloned().collect::<BTreeSet<_>>() != expected_gates {
+        return Err(anyhow!("committed Context archive gate identities changed"));
+    }
+    let gates = bundle
+        .gates
+        .iter()
+        .map(|(identity, group)| {
+            let snapshot = archived_group_snapshot(group, Uuid::parse_str(identity).ok())?
+                .ok_or_else(|| {
+                    anyhow!("committed Context archive gate `{identity}` is not retained")
+                })?;
+            Ok((
+                identity.clone(),
+                CompactionContextGroup {
+                    identity: identity.clone(),
+                    snapshot: Some(snapshot),
+                },
+            ))
+        })
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    build_context_snapshot(run, trigger, gates)
+}
+
+fn archived_group_snapshot(
+    group: &ContextArchiveGroup,
+    scope_id: Option<Uuid>,
+) -> Result<Option<CompactionScopeSnapshot>> {
+    if group.availability == tickr_migrations::context_archive::ContextAvailability::NotRetained {
+        return Ok(None);
+    }
+    let entries = group
+        .entries
+        .iter()
+        .map(|entry| NatsScopeEntry {
+            key: entry.key.clone(),
+            envelope: entry.envelope_bytes.clone(),
+        })
+        .collect();
+    let mut snapshot = nats_snapshot(snapshot_from_entries(&group.identity, entries)?);
+    snapshot.scope_id = scope_id;
+    Ok(Some(snapshot))
 }
 
 pub async fn cleanup_ctx_scope(nats: &NatsClient, run_id: &str) -> Result<()> {
@@ -370,20 +636,65 @@ pub(crate) async fn open_nats_scope_reader(
     })
 }
 
-fn scope_archive_entries(snapshot: &CompactionScopeSnapshot) -> Result<serde_json::Value> {
-    snapshot
+/// Encode one already sealed complete Context snapshot for immutable archive storage.
+pub fn context_archive_payload(snapshot: &CompactionContextSnapshot) -> Result<serde_json::Value> {
+    let bundle = context_archive_bundle(snapshot)?;
+    let digest =
+        context_archive_bundle_digest(&bundle).context("digest complete Context archive bundle")?;
+    if digest != snapshot.digest {
+        return Err(anyhow!(
+            "immutable Context archive bundle digest changed after sealing"
+        ));
+    }
+    encode_context_archive_bundle(&bundle).context("encode complete Context archive bundle")
+}
+
+fn context_archive_bundle(snapshot: &CompactionContextSnapshot) -> Result<ContextArchiveBundle> {
+    let run = archive_group(&snapshot.run.owner, Some(&snapshot.run))?;
+    let trigger = snapshot
+        .trigger
+        .as_ref()
+        .map(|group| archive_group(&group.identity, group.snapshot.as_ref()))
+        .transpose()?;
+    let gates = snapshot
+        .gates
+        .iter()
+        .map(|(identity, group)| {
+            archive_group(identity, group.snapshot.as_ref())
+                .map(|archive| (identity.clone(), archive))
+        })
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    Ok(ContextArchiveBundle {
+        run,
+        trigger,
+        gates,
+    })
+}
+
+fn archive_group(
+    identity: &str,
+    snapshot: Option<&CompactionScopeSnapshot>,
+) -> Result<ContextArchiveGroup> {
+    let Some(snapshot) = snapshot else {
+        return Ok(ContextArchiveGroup::not_retained(identity));
+    };
+    let entries = snapshot
         .entries
         .iter()
         .map(|entry| {
-            Ok(serde_json::json!({
-                "key": entry.key,
-                "envelope": serde_json::from_slice::<serde_json::Value>(&entry.envelope)
+            Ok(ContextArchiveEntry {
+                key: entry.key.clone(),
+                envelope: serde_json::from_slice(&entry.envelope)
                     .context("decode validated tickr-ctx envelope for archive response")?,
-                "envelope_bytes": hex::encode(&entry.envelope),
-            }))
+                envelope_bytes: entry.envelope.clone(),
+            })
         })
-        .collect::<Result<Vec<_>>>()
-        .map(serde_json::Value::Array)
+        .collect::<Result<Vec<_>>>()?;
+    Ok(ContextArchiveGroup::available(
+        identity,
+        snapshot.digest.clone(),
+        entries,
+    ))
 }
 
 fn workflow_instance_id(projection: &ap::ArchiveProjection) -> Result<Uuid> {

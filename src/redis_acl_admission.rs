@@ -22,7 +22,10 @@ use tickr_executor::local_pickup::{
     SafeLivenessDeadlineSweeper, SafeLivenessWatchdog, SafePickupWriter,
 };
 use tickr_executor::log_stream::LogStreamProvider;
-use tickr_migrations::{backend::WriterRepositoryBundle, scope_repository::ScopeStore};
+use tickr_migrations::{
+    backend::WriterRepositoryBundle,
+    scope_repository::{ScopeReader, ScopeStore},
+};
 use tickr_proto::coord::{
     CompactionStaging, TaskCancellationAckConsumer, TaskCancellationPublisher,
     TaskDispatchPublisher, TaskEventConsumer, TaskEventWriter,
@@ -84,8 +87,10 @@ use crate::{
         RedisScriptIdentity,
     },
     redis_scope_store::{
-        redis_scope_store_operation_manifest, MonitoredRedisScopeStoreCapability,
-        RedisScopeStoreConfig, RedisScopeStoreError, RedisScopeStoreRoleRegistration,
+        redis_scope_reader_operation_manifest, redis_scope_store_operation_manifest,
+        MonitoredRedisScopeReaderCapability, MonitoredRedisScopeStoreCapability,
+        RedisScopeReaderRoleRegistration, RedisScopeStoreConfig, RedisScopeStoreError,
+        RedisScopeStoreRoleRegistration,
     },
     redis_signal_applied_notifier::{
         redis_signal_applied_notifier_operation_manifest,
@@ -146,6 +151,7 @@ pub fn canonical_redis_operation_manifests(
         redis_lifecycle_work_operation_manifest()?,
         redis_log_staging_operation_manifest()?,
         redis_scope_store_operation_manifest()?,
+        redis_scope_reader_operation_manifest()?,
         redis_ingress_idempotency_operation_manifest()?,
         redis_liveness_watchdog_operation_manifest()?,
         redis_signal_applied_notifier_operation_manifest()?,
@@ -388,6 +394,7 @@ define_role_markers!(
     (LifecycleWorkRole, LifecycleWork),
     (LogStagingRole, LogStaging),
     (ScopeStoreRole, ScopeStore),
+    (ScopeReaderRole, ScopeReader),
     (IngressIdempotencyStoreRole, IngressIdempotencyStore),
     (LivenessWatchdogRole, LivenessWatchdog),
     (SignalAppliedNotifierRole, SignalAppliedNotifier),
@@ -458,6 +465,7 @@ pub(crate) struct RedisRuntimeRoleClients {
     lifecycle_work: Option<RedisRoleClient<LifecycleWorkRole>>,
     log_staging: Option<RedisRoleClient<LogStagingRole>>,
     scope_store: Option<RedisRoleClient<ScopeStoreRole>>,
+    scope_reader: Option<RedisRoleClient<ScopeReaderRole>>,
     ingress_idempotency_store: Option<RedisRoleClient<IngressIdempotencyStoreRole>>,
     liveness_watchdog: Option<RedisRoleClient<LivenessWatchdogRole>>,
     signal_applied_notifier: Option<RedisRoleClient<SignalAppliedNotifierRole>>,
@@ -496,6 +504,7 @@ impl RedisRuntimeRoleClients {
             lifecycle_work: take!(LifecycleWork, LifecycleWorkRole),
             log_staging: take!(LogStaging, LogStagingRole),
             scope_store: take!(ScopeStore, ScopeStoreRole),
+            scope_reader: take!(ScopeReader, ScopeReaderRole),
             ingress_idempotency_store: take!(IngressIdempotencyStore, IngressIdempotencyStoreRole),
             liveness_watchdog: take!(LivenessWatchdog, LivenessWatchdogRole),
             signal_applied_notifier: take!(SignalAppliedNotifier, SignalAppliedNotifierRole),
@@ -545,6 +554,9 @@ impl RedisRuntimeRoleClients {
     pub(crate) fn take_scope_store(&mut self) -> Option<RedisRoleClient<ScopeStoreRole>> {
         self.scope_store.take()
     }
+    pub(crate) fn take_scope_reader(&mut self) -> Option<RedisRoleClient<ScopeReaderRole>> {
+        self.scope_reader.take()
+    }
 
     pub(crate) fn take_ingress_idempotency_store(
         &mut self,
@@ -583,6 +595,7 @@ impl RedisRuntimeRoleClients {
             CoordinationRole::LifecycleWork => self.lifecycle_work.is_some(),
             CoordinationRole::LogStaging => self.log_staging.is_some(),
             CoordinationRole::ScopeStore => self.scope_store.is_some(),
+            CoordinationRole::ScopeReader => self.scope_reader.is_some(),
             CoordinationRole::IngressIdempotencyStore => self.ingress_idempotency_store.is_some(),
             CoordinationRole::LivenessWatchdog => self.liveness_watchdog.is_some(),
             CoordinationRole::SignalAppliedNotifier => self.signal_applied_notifier.is_some(),
@@ -608,6 +621,7 @@ pub struct AdmittedRedisFormation {
     compaction_log_staging: Option<Arc<dyn CompactionLogStaging>>,
     log_streams: Option<Arc<dyn LogStreamProvider>>,
     scope_store: Option<Arc<dyn ScopeStore>>,
+    scope_reader: Option<Arc<dyn ScopeReader>>,
     ingress_idempotency: Option<Arc<dyn IngressIdempotencyStore>>,
     event_ingress: Option<Arc<RedisEventIngress>>,
 }
@@ -1197,12 +1211,56 @@ impl AdmittedRedisFormation {
             monitor.fence(),
             reporter,
         ));
-        self.scope_store = Some(Arc::new(
+        let store = Arc::new(
             registration
                 .build_store(capability)
                 .await
                 .map_err(RedisFormationCompositionError::ScopeStore)?,
+        );
+        self.scope_store = Some(store.clone());
+        Ok(())
+    }
+    /// Compose the API's independently authenticated read-only ScopeReader.
+    pub async fn compose_scope_reader(
+        &mut self,
+        monitor: &Arc<RedisCapabilityMonitor>,
+    ) -> Result<(), RedisFormationCompositionError> {
+        if !monitor.matches_candidate(&self.candidate) {
+            return Err(RedisFormationCompositionError::CandidateMismatch);
+        }
+        if self.scope_reader.is_some() {
+            return Err(RedisFormationCompositionError::ScopeReaderAlreadyComposed);
+        }
+        let role_client = self
+            .role_clients
+            .take_scope_reader()
+            .ok_or(RedisFormationCompositionError::ScopeReaderAlreadyComposed)?;
+        let config = RedisScopeStoreConfig::new(self.candidate.namespace().as_str());
+        let registration = Arc::new(
+            RedisScopeReaderRoleRegistration::new(
+                role_client.connection,
+                config,
+                role_client.manifest_identity,
+            )
+            .map_err(RedisFormationCompositionError::ScopeStore)?,
+        );
+        let reporter = monitor
+            .register_role(RedisRoleCapabilityRegistration::new(
+                CoordinationRole::ScopeReader,
+                registration.clone(),
+                registration.clone(),
+            ))
+            .map_err(RedisFormationCompositionError::RoleRegistration)?;
+        let capability = Arc::new(MonitoredRedisScopeReaderCapability::new(
+            monitor.fence(),
+            reporter,
         ));
+        self.scope_reader = Some(
+            registration
+                .build_reader(capability)
+                .await
+                .map_err(RedisFormationCompositionError::ScopeStore)?,
+        );
         Ok(())
     }
 
@@ -1357,6 +1415,8 @@ impl ReadyRedisFormation {
                         && self.admitted.log_streams.is_some())
                     || (*role == CoordinationRole::ScopeStore
                         && self.admitted.scope_store.is_some())
+                    || (*role == CoordinationRole::ScopeReader
+                        && self.admitted.scope_reader.is_some())
                     || (*role == CoordinationRole::LifecycleWork
                         && self.admitted.lifecycle_work.is_some())
                     || (*role == CoordinationRole::SignalAppliedNotifier
@@ -1370,7 +1430,7 @@ impl ReadyRedisFormation {
     }
 
     /// Erases Redis internals at the component boundary while retaining all
-    /// thirteen authenticated clients under their role identities.
+    /// fourteen authenticated clients under their role identities.
     pub async fn into_role_bundle(
         mut self,
     ) -> Result<DistributedCoordinationBundle, RedisFormationCompositionError> {
@@ -1384,6 +1444,7 @@ impl ReadyRedisFormation {
         let compaction_log_staging = self.admitted.compaction_log_staging.take();
         let log_streams = self.admitted.log_streams.take();
         let scope_store = self.admitted.scope_store.take();
+        let scope_reader = self.admitted.scope_reader.take();
         let mut critical_children = Vec::new();
         let mut role_shutdown = None;
         let signal_applied = match self.admitted.signal_applied.take() {
@@ -1445,6 +1506,9 @@ impl ReadyRedisFormation {
         if scope_store.is_none() {
             take!(take_scope_store);
         }
+        if scope_reader.is_none() {
+            take!(take_scope_reader);
+        }
         if ingress_idempotency.is_none() {
             take!(take_ingress_idempotency_store);
         }
@@ -1470,6 +1534,7 @@ impl ReadyRedisFormation {
             compaction_log_staging,
             log_streams,
             scope_store,
+            scope_reader,
             signal_applied,
             executor_fleet_status,
             ingress_idempotency,
@@ -1495,6 +1560,7 @@ pub struct DistributedCoordinationBundle {
     compaction_log_staging: Option<Arc<dyn CompactionLogStaging>>,
     log_streams: Option<Arc<dyn LogStreamProvider>>,
     scope_store: Option<Arc<dyn ScopeStore>>,
+    scope_reader: Option<Arc<dyn ScopeReader>>,
     signal_applied: Option<SignalAppliedNotificationRoles>,
     executor_fleet_status: Option<Arc<RedisExecutorFleetStatus>>,
     ingress_idempotency: Option<Arc<dyn IngressIdempotencyStore>>,
@@ -1531,7 +1597,8 @@ impl DistributedCoordinationBundle {
                     || (*role == CoordinationRole::LogStaging && self.log_streams.is_some())
                     || (*role == CoordinationRole::ScopeStore && self.scope_store.is_some())
                     || (*role == CoordinationRole::IngressIdempotencyStore
-                        && self.ingress_idempotency.is_some())
+                        || (*role == CoordinationRole::ScopeReader && self.scope_reader.is_some())
+                            && self.ingress_idempotency.is_some())
                     || (*role == CoordinationRole::SignalAppliedNotifier
                         && self.signal_applied.is_some())
                     || (*role == CoordinationRole::ExecutorFleetStatus
@@ -1624,6 +1691,12 @@ impl DistributedCoordinationBundle {
     /// Shared tickr-ctx writer and Compaction snapshot boundary.
     pub fn scope_store(&self) -> Option<Arc<dyn ScopeStore>> {
         self.scope_store.clone()
+    }
+
+    /// API-facing tickr-ctx lookup with every writer and lifecycle operation
+    /// erased at the formation boundary.
+    pub fn scope_reader(&self) -> Option<Arc<dyn ScopeReader>> {
+        self.scope_reader.clone()
     }
 
     /// Compaction receives one immutable selected-role snapshot reader.
@@ -1761,6 +1834,7 @@ pub enum RedisFormationCompositionError {
     CompactionStagingAlreadyComposed,
     LogStagingAlreadyComposed,
     ScopeStoreAlreadyComposed,
+    ScopeReaderAlreadyComposed,
     IngressIdempotencyAlreadyComposed,
     EventIngressAlreadyComposed,
 }
@@ -1831,6 +1905,9 @@ impl fmt::Display for RedisFormationCompositionError {
             Self::ScopeStoreAlreadyComposed => {
                 formatter.write_str("the Redis ScopeStore role is already composed")
             }
+            Self::ScopeReaderAlreadyComposed => {
+                formatter.write_str("the Redis ScopeReader role is already composed")
+            }
             Self::IngressIdempotencyAlreadyComposed => {
                 formatter.write_str("the Redis IngressIdempotencyStore role is already composed")
             }
@@ -1876,6 +1953,7 @@ impl std::error::Error for RedisFormationCompositionError {
             | Self::CompactionStagingAlreadyComposed
             | Self::LogStagingAlreadyComposed
             | Self::ScopeStoreAlreadyComposed
+            | Self::ScopeReaderAlreadyComposed
             | Self::IngressIdempotencyAlreadyComposed
             | Self::EventIngressAlreadyComposed => None,
         }
@@ -1922,6 +2000,7 @@ pub async fn compose_and_reconstruct_all_redis(
         .await?;
     admitted.compose_log_staging(&monitor)?;
     admitted.compose_scope_store(&monitor).await?;
+    admitted.compose_scope_reader(&monitor).await?;
     admitted.compose_ingress_idempotency_store(&monitor)?;
     admitted
         .compose_event_ingress(&monitor, format!("event-ingress-{process_id}"))
@@ -2055,6 +2134,7 @@ pub async fn admit_complete_redis_formation(
         compaction_log_staging: None,
         log_streams: None,
         scope_store: None,
+        scope_reader: None,
         ingress_idempotency: None,
         event_ingress: None,
     })
@@ -2131,7 +2211,7 @@ async fn probe_forbidden_operations(
                         )?;
                         let result: Result<String, _> =
                             command.query_async(&mut *probe_connection).await;
-                        result.is_err()
+                        !matches!(result.as_deref(), Ok("OK"))
                     }
                 }
             }
@@ -2257,6 +2337,9 @@ fn append_command_arguments(
         }
         "SET" => {
             command.arg(target).arg("admission-canary");
+        }
+        "EXPIRE" => {
+            command.arg(target).arg(60);
         }
         "HGET" | "HDEL" => {
             command.arg(target).arg("field");
@@ -2623,6 +2706,7 @@ fn role_name(role: CoordinationRole) -> &'static str {
         CoordinationRole::LifecycleWork => "lifecycle-work",
         CoordinationRole::LogStaging => "log-staging",
         CoordinationRole::ScopeStore => "scope-store",
+        CoordinationRole::ScopeReader => "scope-reader",
         CoordinationRole::IngressIdempotencyStore => "ingress-idempotency-store",
         CoordinationRole::LivenessWatchdog => "liveness-watchdog",
         CoordinationRole::SignalAppliedNotifier => "signal-applied-notifier",
@@ -2681,7 +2765,7 @@ mod tests {
     }
 
     #[test]
-    fn canonical_policy_is_an_exact_projection_of_all_thirteen_manifests() {
+    fn canonical_policy_is_an_exact_projection_of_all_fourteen_manifests() {
         let candidate = candidate();
         let policy = RedisCanonicalAclPolicy::generate(
             candidate.operation_manifests(),

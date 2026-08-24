@@ -4,6 +4,7 @@ import {
   currentVersion,
   graphForVersion,
   computeDelta,
+  computePatchRegions,
 } from './patchHistory';
 import type { InstanceSnapshot, SnapshotGraph } from '@/api/client';
 
@@ -176,5 +177,125 @@ describe('patchHistory — delta', () => {
 
   it('has no delta for the pristine baseline', () => {
     expect(computeDelta(snap(), 0)).toBeNull();
+  });
+});
+
+function regionSnapshot(disconnected: boolean): InstanceSnapshot {
+  const prior: SnapshotGraph = {
+    start: 'start',
+    end: 'end',
+    nodes: [
+      node('A'),
+      node('R'),
+      node('B'),
+      ...(disconnected ? [node('C'), node('S'), node('D')] : []),
+    ],
+    edges: [
+      edge('e-ar', ['A'], ['R']),
+      edge('e-rb', ['R'], ['B']),
+      ...(disconnected
+        ? [edge('e-cs', ['C'], ['S']), edge('e-sd', ['S'], ['D'])]
+        : []),
+    ],
+  } as unknown as SnapshotGraph;
+  const resulting: SnapshotGraph = {
+    start: 'start',
+    end: 'end',
+    nodes: [
+      node('A'),
+      node('X'),
+      node('B'),
+      ...(disconnected ? [node('C'), node('Y'), node('D')] : []),
+    ],
+    edges: [
+      edge('e-ax', ['A'], ['X']),
+      edge('e-xb', ['X'], ['B']),
+      ...(disconnected
+        ? [edge('e-cy', ['C'], ['Y']), edge('e-yd', ['Y'], ['D'])]
+        : []),
+    ],
+  } as unknown as SnapshotGraph;
+  const ops = [
+    { op: 'AddNode', node_id: 'X', sources: [], targets: [] },
+    { op: 'RemoveNode', node_id: 'R', sources: [], targets: [] },
+    { op: 'RemoveEdge', edge_id: 'e-ar', sources: [], targets: [] },
+    { op: 'RemoveEdge', edge_id: 'e-rb', sources: [], targets: [] },
+    { op: 'AddEdge', sources: ['A'], targets: ['X'] },
+    { op: 'AddEdge', sources: ['X'], targets: ['B'] },
+    ...(disconnected
+      ? [
+          { op: 'AddNode', node_id: 'Y', sources: [], targets: [] },
+          { op: 'RemoveNode', node_id: 'S', sources: [], targets: [] },
+          { op: 'RemoveEdge', edge_id: 'e-cs', sources: [], targets: [] },
+          { op: 'RemoveEdge', edge_id: 'e-sd', sources: [], targets: [] },
+          { op: 'AddEdge', sources: ['C'], targets: ['Y'] },
+          { op: 'AddEdge', sources: ['Y'], targets: ['D'] },
+        ]
+      : []),
+  ];
+  return {
+    id: 'instance-regions',
+    workflow_id: 'workflow-regions',
+    version: 1,
+    graph: resulting,
+    version_snapshots: { '0': prior },
+    tasks: [],
+    task_instances: [],
+    routing_variables: {},
+    applied_patches: [
+      {
+        patch_key: 'patch-regions',
+        prior_version: 0,
+        version: 1,
+        provenance: 'external',
+        applied_at: '2026-08-25T12:00:00Z',
+        reason: null,
+        ops,
+        minted_map: {},
+      },
+    ],
+  } as unknown as InstanceSnapshot;
+}
+
+describe('patchHistory — connected changed regions', () => {
+  it('keeps added/removed HyperNodes and HyperEdges in one connected region', () => {
+    const snapshot = regionSnapshot(false);
+    const patch = snapshot.applied_patches![0];
+    const regions = computePatchRegions(snapshot, patch);
+
+    expect(regions).toHaveLength(1);
+    expect(regions[0].changedNodeIds).toEqual(['R', 'X']);
+    expect(regions[0].changedEdgeIds).toEqual([
+      'e-ar',
+      'e-ax',
+      'e-rb',
+      'e-xb',
+    ]);
+    expect(regions[0].anchor).toEqual({ kind: 'edge', edgeId: 'e-ax' });
+  });
+
+  it('emits one deterministic marker region per disconnected effect', () => {
+    const snapshot = regionSnapshot(true);
+    const patch = snapshot.applied_patches![0];
+    const regions = computePatchRegions(snapshot, patch);
+
+    expect(regions).toHaveLength(2);
+    expect(regions.map((region) => region.changedNodeIds)).toEqual([
+      ['R', 'X'],
+      ['S', 'Y'],
+    ]);
+    expect(computePatchRegions(snapshot, patch)).toEqual(regions);
+    expect(buildVersionHistory(snapshot)[1].affectedRegionCount).toBe(2);
+  });
+
+  it('falls back from a missing removed HyperEdge to the region centroid', () => {
+    const snapshot = regionSnapshot(false);
+    const patch = snapshot.applied_patches![0];
+    patch.ops = [{ op: 'RemoveEdge', edge_id: 'e-ar', sources: [], targets: [] }];
+
+    expect(computePatchRegions(snapshot, patch)[0].anchor).toEqual({
+      kind: 'centroid',
+      nodeIds: ['A'],
+    });
   });
 });

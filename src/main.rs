@@ -133,6 +133,9 @@ async fn run_all_redis_api(shutdown: CancellationToken) -> Result<()> {
     let log_streams = bundle
         .log_stream_provider()
         .context("all-Redis API requires the LogStaging role")?;
+    let scope_reader = bundle
+        .scope_reader()
+        .context("all-Redis API requires the read-only ScopeReader role")?;
     let fleet_status = bundle
         .executor_fleet_status()
         .context("all-Redis API requires the ExecutorFleetStatus role")?;
@@ -151,6 +154,7 @@ async fn run_all_redis_api(shutdown: CancellationToken) -> Result<()> {
             command_bus,
             log_streams,
             None,
+            scope_reader,
             fleet_status,
             Some(readiness),
             Some(diagnostics),

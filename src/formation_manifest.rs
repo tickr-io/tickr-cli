@@ -724,6 +724,7 @@ fn role_name(value: CoordinationRole) -> &'static str {
         CoordinationRole::LifecycleWork => "lifecycle-work",
         CoordinationRole::LogStaging => "log-staging",
         CoordinationRole::ScopeStore => "scope-store",
+        CoordinationRole::ScopeReader => "scope-reader",
         CoordinationRole::IngressIdempotencyStore => "ingress-idempotency-store",
         CoordinationRole::LivenessWatchdog => "liveness-watchdog",
         CoordinationRole::SignalAppliedNotifier => "signal-applied-notifier",

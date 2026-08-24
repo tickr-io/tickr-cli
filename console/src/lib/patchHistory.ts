@@ -36,6 +36,8 @@ export interface VersionEntry {
   provenance?: string;
   reason?: string | null;
   appliedAt?: string;
+  /** Number of disconnected changed regions produced by this Patch. */
+  affectedRegionCount: number;
 }
 
 /** A ghostable removed edge: both endpoints still exist in the rendered version,
@@ -57,6 +59,21 @@ export interface VersionDelta {
   /** Removed node ids whose geometry could not be recovered (not drawn) — kept
    * so the caller can note that a removal happened it can't position. */
   removedNodeIds: Set<string>;
+}
+
+export type PatchRegionAnchor =
+  | { kind: 'edge'; edgeId: string }
+  | { kind: 'node'; nodeId: string }
+  | { kind: 'centroid'; nodeIds: string[] };
+
+/** One connected component of a Patch's authoritative primitive effects plus
+ * the immediately adjacent retained topology needed to place it honestly. */
+export interface PatchChangedRegion {
+  changedNodeIds: string[];
+  changedEdgeIds: string[];
+  nodeIds: string[];
+  edgeIds: string[];
+  anchor: PatchRegionAnchor;
 }
 
 /** The current Instance version — the snapshot's own `version`, defaulting to 0
@@ -92,7 +109,13 @@ function operationLabel(snapshot: InstanceSnapshot, patch: AppliedPatchView): st
 export function buildVersionHistory(snapshot: InstanceSnapshot): VersionEntry[] {
   const patches = [...(snapshot.applied_patches ?? [])].sort((a, b) => a.version - b.version);
   const entries: VersionEntry[] = [
-    { version: 0, priorVersion: null, pristine: true, operation: 'pristine' },
+    {
+      version: 0,
+      priorVersion: null,
+      pristine: true,
+      operation: 'pristine',
+      affectedRegionCount: 0,
+    },
   ];
   for (const p of patches) {
     entries.push({
@@ -104,6 +127,7 @@ export function buildVersionHistory(snapshot: InstanceSnapshot): VersionEntry[] 
       provenance: p.provenance,
       reason: p.reason,
       appliedAt: p.applied_at,
+      affectedRegionCount: computePatchRegions(snapshot, p).length,
     });
   }
   return entries;
@@ -122,6 +146,160 @@ export function graphForVersion(
 ): SnapshotGraph | undefined {
   if (version === currentVersion(snapshot)) return snapshot.graph;
   return snapshot.version_snapshots?.[String(version)];
+}
+
+const endpointKey = (sources: string[], targets: string[]) =>
+  `${[...sources].sort().join(',')}>${[...targets].sort().join(',')}`;
+
+const intersects = (left: Set<string>, right: Set<string>) => {
+  for (const value of left) if (right.has(value)) return true;
+  return false;
+};
+
+interface MutablePatchRegion {
+  changedNodeIds: Set<string>;
+  changedEdgeIds: Set<string>;
+  nodeIds: Set<string>;
+  edgeIds: Set<string>;
+}
+
+const mergeRegion = (target: MutablePatchRegion, source: MutablePatchRegion) => {
+  for (const id of source.changedNodeIds) target.changedNodeIds.add(id);
+  for (const id of source.changedEdgeIds) target.changedEdgeIds.add(id);
+  for (const id of source.nodeIds) target.nodeIds.add(id);
+  for (const id of source.edgeIds) target.edgeIds.add(id);
+};
+
+/**
+ * Partition a Patch into connected changed regions. Primitive ops are the
+ * authority; one-hop retained adjacency supplies honest placement geometry
+ * without bridging otherwise disconnected effects through the whole graph.
+ */
+export function computePatchRegions(
+  snapshot: InstanceSnapshot,
+  patch: AppliedPatchView,
+  displayGraph: SnapshotGraph | undefined = graphForVersion(snapshot, patch.version),
+): PatchChangedRegion[] {
+  const prior = graphForVersion(snapshot, patch.prior_version);
+  const resulting = graphForVersion(snapshot, patch.version);
+  const edgeById = new Map(
+    [...(prior?.edges ?? []), ...(resulting?.edges ?? [])].map((edge) => [edge.id, edge]),
+  );
+  const addedEdgeByEndpoints = new Map<string, string[]>();
+  for (const edge of resulting?.edges ?? []) {
+    const key = endpointKey(edge.sources, edge.targets);
+    const ids = addedEdgeByEndpoints.get(key) ?? [];
+    ids.push(edge.id);
+    addedEdgeByEndpoints.set(key, ids);
+  }
+  for (const ids of addedEdgeByEndpoints.values()) ids.sort();
+
+  const atoms: MutablePatchRegion[] = [];
+  for (const op of patch.ops) {
+    const atom: MutablePatchRegion = {
+      changedNodeIds: new Set(),
+      changedEdgeIds: new Set(),
+      nodeIds: new Set([...op.sources, ...op.targets]),
+      edgeIds: new Set(),
+    };
+
+    if ((op.op === 'AddNode' || op.op === 'RemoveNode') && op.node_id) {
+      atom.changedNodeIds.add(op.node_id);
+      atom.nodeIds.add(op.node_id);
+    }
+
+    const edgeId =
+      op.edge_id ??
+      (op.op === 'AddEdge'
+        ? addedEdgeByEndpoints.get(endpointKey(op.sources, op.targets))?.[0]
+        : undefined);
+    if (edgeId) {
+      atom.changedEdgeIds.add(edgeId);
+      atom.edgeIds.add(edgeId);
+      const edge = edgeById.get(edgeId);
+      if (edge) {
+        for (const id of [...edge.sources, ...edge.targets]) atom.nodeIds.add(id);
+      }
+    }
+
+    // A changed HyperNode inherits its incident prior/resulting HyperEdges and
+    // their endpoints as one-hop placement topology.
+    for (const edge of edgeById.values()) {
+      const endpoints = [...edge.sources, ...edge.targets];
+      if (!endpoints.some((id) => atom.changedNodeIds.has(id))) continue;
+      atom.edgeIds.add(edge.id);
+      for (const id of endpoints) atom.nodeIds.add(id);
+    }
+
+    if (
+      atom.changedNodeIds.size > 0 ||
+      atom.changedEdgeIds.size > 0 ||
+      atom.nodeIds.size > 0
+    ) {
+      atoms.push(atom);
+    }
+  }
+
+  atoms.sort((left, right) => {
+    const key = (region: MutablePatchRegion) =>
+      `${[...region.nodeIds].sort().join(',')}|${[...region.edgeIds].sort().join(',')}`;
+    return key(left).localeCompare(key(right));
+  });
+
+  const regions: MutablePatchRegion[] = [];
+  for (const atom of atoms) {
+    const connected = regions
+      .map((region, index) =>
+        intersects(region.nodeIds, atom.nodeIds) || intersects(region.edgeIds, atom.edgeIds)
+          ? index
+          : -1,
+      )
+      .filter((index) => index >= 0);
+    if (connected.length === 0) {
+      regions.push(atom);
+      continue;
+    }
+    const target = regions[connected[0]];
+    mergeRegion(target, atom);
+    for (let index = connected.length - 1; index > 0; index -= 1) {
+      const sourceIndex = connected[index];
+      mergeRegion(target, regions[sourceIndex]);
+      regions.splice(sourceIndex, 1);
+    }
+  }
+
+  const visibleEdgeById = new Map((displayGraph?.edges ?? []).map((edge) => [edge.id, edge]));
+  const visibleNodeIds = new Set((displayGraph?.nodes ?? []).map((node) => node.id));
+  return regions
+    .map((region): PatchChangedRegion => {
+      const changedNodeIds = [...region.changedNodeIds].sort();
+      const changedEdgeIds = [...region.changedEdgeIds].sort();
+      const nodeIds = [...region.nodeIds].sort();
+      const edgeIds = [...region.edgeIds].sort();
+      const boundaryEdgeId = edgeIds.find((id) => {
+        const edge = visibleEdgeById.get(id);
+        if (!edge) return false;
+        if (region.changedEdgeIds.has(id)) return true;
+        const endpoints = [...edge.sources, ...edge.targets];
+        const changedCount = endpoints.filter((endpoint) =>
+          region.changedNodeIds.has(endpoint),
+        ).length;
+        return changedCount > 0 && changedCount < endpoints.length;
+      });
+      const affectedNodeId = changedNodeIds.find((id) => visibleNodeIds.has(id));
+      const centroidNodeIds = nodeIds.filter((id) => visibleNodeIds.has(id));
+      const anchor: PatchRegionAnchor = boundaryEdgeId
+        ? { kind: 'edge', edgeId: boundaryEdgeId }
+        : affectedNodeId
+          ? { kind: 'node', nodeId: affectedNodeId }
+          : { kind: 'centroid', nodeIds: centroidNodeIds };
+      return { changedNodeIds, changedEdgeIds, nodeIds, edgeIds, anchor };
+    })
+    .sort((left, right) => {
+      const key = (region: PatchChangedRegion) =>
+        `${region.nodeIds.join(',')}|${region.edgeIds.join(',')}`;
+      return key(left).localeCompare(key(right));
+    });
 }
 
 /** Match an AddEdge op to the edge it produced in the rendered graph, by exact

@@ -316,7 +316,7 @@ pub struct PatchStatusRow {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PatchSourceRow {
-    pub patch_id: Uuid,
+    pub patch_key: Uuid,
     pub workflow_instance_id: Uuid,
     pub source: Option<PatchSource>,
     pub applied_version: Option<i64>,
@@ -581,11 +581,11 @@ impl ReadOnlyRepositoryBundle {
 
     pub async fn patch_source(
         &self,
-        patch_id: Uuid,
+        patch_key: Uuid,
     ) -> Result<Option<PatchSourceRow>, RepositoryError> {
         match &self.pool {
-            BackendPool::Postgres(pool) => patch_source_postgres(pool, patch_id).await,
-            BackendPool::Sqlite(pool) => patch_source_sqlite(pool, patch_id).await,
+            BackendPool::Postgres(pool) => patch_source_postgres(pool, patch_key).await,
+            BackendPool::Sqlite(pool) => patch_source_sqlite(pool, patch_key).await,
         }
     }
 }
@@ -2272,20 +2272,21 @@ async fn patch_status_sqlite(
 
 async fn patch_source_postgres(
     pool: &PgPool,
-    patch_id: Uuid,
+    patch_key: Uuid,
 ) -> Result<Option<PatchSourceRow>, RepositoryError> {
     type Row = (Uuid, Uuid, Option<String>, Option<String>, Option<i64>);
     let row: Option<Row> = sqlx::query_as(
-        "SELECT patch_id, workflow_instance_id, source, source_format, applied_version FROM workflow_patches WHERE patch_id = $1",
+        "SELECT patch_key, workflow_instance_id, source, source_format, applied_version FROM workflow_patches WHERE patch_key = $1",
     )
-    .bind(patch_id)
+    .bind(patch_key)
     .fetch_optional(pool)
     .await
     .map_err(repository_sqlx_error)?;
+
     row.map(
-        |(patch_id, workflow_instance_id, source, source_format, applied_version)| {
+        |(patch_key, workflow_instance_id, source, source_format, applied_version)| {
             Ok(PatchSourceRow {
-                patch_id,
+                patch_key,
                 workflow_instance_id,
                 source: decode_source(source, source_format)?,
                 applied_version,
@@ -2297,20 +2298,21 @@ async fn patch_source_postgres(
 
 async fn patch_source_sqlite(
     pool: &SqlitePool,
-    patch_id: Uuid,
+    patch_key: Uuid,
 ) -> Result<Option<PatchSourceRow>, RepositoryError> {
     type Row = (String, String, Option<String>, Option<String>, Option<i64>);
     let row: Option<Row> = sqlx::query_as(
-        "SELECT patch_id, workflow_instance_id, source, source_format, applied_version FROM workflow_patches WHERE patch_id = ?1",
+        "SELECT patch_key, workflow_instance_id, source, source_format, applied_version FROM workflow_patches WHERE patch_key = ?1",
     )
-    .bind(encode_uuid(patch_id))
+    .bind(encode_uuid(patch_key))
     .fetch_optional(pool)
     .await
     .map_err(repository_sqlx_error)?;
+
     row.map(
-        |(patch_id, workflow_instance_id, source, source_format, applied_version)| {
+        |(patch_key, workflow_instance_id, source, source_format, applied_version)| {
             Ok(PatchSourceRow {
-                patch_id: decode_uuid(&patch_id).map_err(corrupt_value)?,
+                patch_key: decode_uuid(&patch_key).map_err(corrupt_value)?,
                 workflow_instance_id: decode_uuid(&workflow_instance_id).map_err(corrupt_value)?,
                 source: decode_source(source, source_format)?,
                 applied_version,
@@ -3087,7 +3089,11 @@ mod tests {
         let reader = factory.open_read_only().await.unwrap();
         let external_status = reader.patch_status(external_id).await.unwrap().unwrap();
         assert_eq!(external_status.status, PatchLifecycleStatus::Validating);
-        let external_read = reader.patch_source(external_id).await.unwrap().unwrap();
+        let external_read = reader
+            .patch_source(patch_key(external_instance, external_id))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             external_read.source,
             Some(PatchSource {
@@ -3095,7 +3101,11 @@ mod tests {
                 format: PatchSourceFormat::Nickel,
             })
         );
-        let self_read = reader.patch_source(self_id).await.unwrap().unwrap();
+        let self_read = reader
+            .patch_source(patch_key(self_instance, self_id))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             self_read.source,
             Some(PatchSource {
@@ -3227,7 +3237,7 @@ mod tests {
         );
         assert_eq!(
             reopened_reader
-                .patch_source(self_id)
+                .patch_source(patch_key(self_instance, self_id))
                 .await
                 .unwrap_err()
                 .kind(),

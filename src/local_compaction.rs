@@ -6,8 +6,12 @@
 
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Utc};
-use serde_json::{json, Value};
+use serde_json::json;
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
+use tickr_conductor::system_tasks::compaction_receiver::{
+    context_archive_payload, seal_ctx_scope, RoleCompactionScopeSnapshotReader,
+};
 use tickr_migrations::archive_repository::{
     ArchiveTerminalWorkflowInput, LocalCompactionArchiveCompletion,
 };
@@ -284,23 +288,16 @@ impl<'a> LocalCompactionDrain<'a> {
             .collect::<Vec<_>>();
         validate_streams(projection, &streams)?;
 
-        let snapshot = match self
-            .repository
-            .snapshot_tickr_ctx_scope_for_run(DEFAULT_CTX_NAMESPACE, &projection.id, Utc::now())
+        let scope_reader =
+            RoleCompactionScopeSnapshotReader::new(Arc::new(self.repository.clone()));
+        let context_snapshot = seal_ctx_scope(self.repository, &scope_reader, projection)
             .await
-            .context("snapshot tickr-ctx scope")?
-        {
-            ScopeSnapshotOutcome::Committed(snapshot)
-            | ScopeSnapshotOutcome::Idempotent(snapshot) => snapshot,
-            ScopeSnapshotOutcome::Missing => return Err(anyhow!("tickr-ctx scope is missing")),
-            ScopeSnapshotOutcome::Bound(bound) => {
-                return Err(anyhow!("tickr-ctx scope exceeds its bound: {bound:?}"))
-            }
-            ScopeSnapshotOutcome::Quarantined { diagnostic, .. } => {
-                return Err(anyhow!("tickr-ctx scope is quarantined: {diagnostic}"));
-            }
-        };
-        let ctx_envelope = archive_scope_entries(&snapshot)?;
+            .context("snapshot complete tickr-ctx Context")?;
+        let snapshot = &context_snapshot.run;
+        let scope_id = snapshot
+            .scope_id
+            .ok_or_else(|| anyhow!("selected local run scope has no scope identity"))?;
+        let ctx_envelope = context_archive_payload(&context_snapshot)?;
         observe_compaction_boundary(CompactionBoundary::ScopeSnapshotted);
 
         let mut references = Vec::with_capacity(streams.len());
@@ -327,9 +324,9 @@ impl<'a> LocalCompactionDrain<'a> {
             .unwrap_or_else(Utc::now);
         let runtime_params = json!({
             "tickr_lite_scope": {
-                "scope_id": snapshot.scope_id,
+                "scope_id": scope_id,
                 "digest": snapshot.digest,
-                "row_count": snapshot.row_count,
+                "row_count": snapshot.entries.len(),
                 "value_bytes": snapshot.value_bytes,
             }
         });
@@ -345,7 +342,7 @@ impl<'a> LocalCompactionDrain<'a> {
                 LocalCompactionArchiveCompletion {
                     workflow_instance_id,
                     payload_digest: payload_digest.clone(),
-                    scope_id: snapshot.scope_id,
+                    scope_id,
                     scope_digest: snapshot.digest.clone(),
                     final_log_references,
                     completed_at: Utc::now(),
@@ -365,7 +362,7 @@ impl<'a> LocalCompactionDrain<'a> {
             workflow_instance_id,
             &payload,
             &payload_digest,
-            snapshot.scope_id,
+            scope_id,
             &snapshot.digest,
             &references,
         )
@@ -489,24 +486,6 @@ fn is_permanent_compaction_failure(error: &anyhow::Error) -> bool {
     }
 }
 
-fn archive_scope_entries(
-    snapshot: &tickr_migrations::scope_repository::TickrCtxScopeSnapshot,
-) -> Result<Value> {
-    decode_tickr_ctx_scope_snapshot(snapshot)
-        .context("decode committed tickr-ctx snapshot")?
-        .into_iter()
-        .map(|(key, envelope)| {
-            Ok(json!({
-                "key": key,
-                "envelope": serde_json::from_slice::<Value>(&envelope)
-                    .context("decode opaque tickr-ctx envelope for archive response")?,
-                "envelope_bytes": encode_hex(&envelope),
-            }))
-        })
-        .collect::<Result<Vec<_>>>()
-        .map(Value::Array)
-}
-
 fn validate_streams(
     projection: &tickr_proto::archive::ArchiveProjection,
     streams: &[LogStreamIdentity],
@@ -527,16 +506,6 @@ fn validate_streams(
             "local log stream inventory does not match archived task instances"
         ))
     }
-}
-
-fn encode_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut encoded = Vec::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        encoded.push(HEX[usize::from(byte >> 4)]);
-        encoded.push(HEX[usize::from(byte & 0x0f)]);
-    }
-    String::from_utf8(encoded).expect("hex alphabet is valid UTF-8")
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -1051,8 +1020,8 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            serde_json::from_str::<Value>(&staging_references).unwrap(),
-            serde_json::from_str::<Value>(&run_info_references).unwrap()
+            serde_json::from_str::<serde_json::Value>(&staging_references).unwrap(),
+            serde_json::from_str::<serde_json::Value>(&run_info_references).unwrap()
         );
         let references: Vec<FinalLogReference> = serde_json::from_str(&staging_references).unwrap();
         assert_eq!(references.len(), 1);

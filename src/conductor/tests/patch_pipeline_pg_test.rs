@@ -236,7 +236,7 @@ async fn accepted_patch_retains_verbatim_source_and_read_path_returns_it() {
 
     // Read path: the retained source comes back verbatim, tagged Nickel.
     let source = read_repository(&pool)
-        .patch_source(patch_id)
+        .patch_source(key)
         .await
         .expect("read source")
         .expect("source retained for an accepted patch")
@@ -260,7 +260,7 @@ async fn accepted_patch_retains_verbatim_source_and_read_path_returns_it() {
         .expect("row");
     assert_eq!(row.applied_version, Some(7));
     let source = read_repository(&pool)
-        .patch_source(patch_id)
+        .patch_source(key)
         .await
         .expect("read source")
         .expect("source still retained after apply")

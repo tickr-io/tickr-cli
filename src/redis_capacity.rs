@@ -42,7 +42,7 @@ pub struct RedisRoleCapacityCalibration {
     pub maximum_bytes: u64,
 }
 
-pub const CALIBRATED_ROLE_CAPACITIES: [RedisRoleCapacityCalibration; 13] = [
+pub const CALIBRATED_ROLE_CAPACITIES: [RedisRoleCapacityCalibration; 14] = [
     calibration(
         CoordinationRole::CommandBus,
         "tickr.command-bus.redis-request-reply/1",
@@ -147,6 +147,14 @@ pub const CALIBRATED_ROLE_CAPACITIES: [RedisRoleCapacityCalibration; 13] = [
         measured(56, 4, 256, 2, 2),
         80,
     ),
+    calibration(
+        CoordinationRole::ScopeReader,
+        "tickr.scope-reader.redis-read-only/1",
+        "read-only capability with no retained state",
+        RedisQuotaCleanupBoundary::ReadOnly,
+        measured_kib(64, 16, 16, 16, 16),
+        2,
+    ),
 ];
 
 const fn measured(
@@ -217,7 +225,7 @@ pub struct RedisRoleCapacityLimit {
 pub struct RedisCapacityProfile {
     configured_capacity_bytes: u64,
     required_reserve_bytes: u64,
-    role_capacity_bytes: [u64; 13],
+    role_capacity_bytes: [u64; 14],
     role_capacity_sum_bytes: u64,
 }
 
@@ -230,8 +238,8 @@ impl RedisCapacityProfile {
             return Err(RedisCapacityFailure::UnboundedCapacity);
         }
 
-        let mut role_capacity_bytes = [0; 13];
-        let mut seen = [false; 13];
+        let mut role_capacity_bytes = [0; 14];
+        let mut seen = [false; 14];
         for limit in limits {
             let index = limit.role as usize;
             if seen[index] {
@@ -427,6 +435,7 @@ pub enum RedisQuotaCleanupBoundary {
     NotificationReconciled,
     ObservationExpired,
     EventIngressTerminal,
+    ReadOnly,
 }
 
 pub const fn terminal_cleanup_boundary(role: CoordinationRole) -> RedisQuotaCleanupBoundary {
@@ -439,6 +448,7 @@ pub const fn terminal_cleanup_boundary(role: CoordinationRole) -> RedisQuotaClea
         CoordinationRole::LifecycleWork => RedisQuotaCleanupBoundary::LifecycleSettled,
         CoordinationRole::LogStaging => RedisQuotaCleanupBoundary::LogArchiveCommitted,
         CoordinationRole::ScopeStore => RedisQuotaCleanupBoundary::WorkflowArchived,
+        CoordinationRole::ScopeReader => RedisQuotaCleanupBoundary::ReadOnly,
         CoordinationRole::IngressIdempotencyStore => RedisQuotaCleanupBoundary::IngressTerminal,
         CoordinationRole::LivenessWatchdog => RedisQuotaCleanupBoundary::LivenessTerminal,
         CoordinationRole::SignalAppliedNotifier => {
@@ -459,6 +469,7 @@ const fn cleanup_boundary_name(boundary: RedisQuotaCleanupBoundary) -> &'static 
         RedisQuotaCleanupBoundary::LifecycleSettled => "lifecycle_settled",
         RedisQuotaCleanupBoundary::LogArchiveCommitted => "log_archive_committed",
         RedisQuotaCleanupBoundary::WorkflowArchived => "workflow_archived",
+        RedisQuotaCleanupBoundary::ReadOnly => "read_only",
         RedisQuotaCleanupBoundary::IngressTerminal => "ingress_terminal",
         RedisQuotaCleanupBoundary::LivenessTerminal => "liveness_terminal",
         RedisQuotaCleanupBoundary::NotificationReconciled => "notification_reconciled",
@@ -771,6 +782,7 @@ fn role_name(role: CoordinationRole) -> &'static str {
         CoordinationRole::LifecycleWork => "lifecycle-work",
         CoordinationRole::LogStaging => "log-staging",
         CoordinationRole::ScopeStore => "scope-store",
+        CoordinationRole::ScopeReader => "scope-reader",
         CoordinationRole::IngressIdempotencyStore => "ingress-idempotency-store",
         CoordinationRole::LivenessWatchdog => "liveness-watchdog",
         CoordinationRole::SignalAppliedNotifier => "signal-applied-notifier",

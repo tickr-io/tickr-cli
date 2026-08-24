@@ -452,7 +452,7 @@ impl fmt::Display for RedisCapabilityMonitorError {
             }
             Self::ReconstructionFailed => "registered Redis reconstruction failed",
             Self::IncompleteRoleSet => {
-                "all thirteen Redis role probes and reconstruction callbacks are required"
+                "all fourteen Redis role probes and reconstruction callbacks are required"
             }
             Self::CandidateMismatch => {
                 "the capability monitor does not match the admitted Redis formation"
@@ -764,6 +764,7 @@ fn role_name(role: CoordinationRole) -> &'static str {
         CoordinationRole::LifecycleWork => "lifecycle-work",
         CoordinationRole::LogStaging => "log-staging",
         CoordinationRole::ScopeStore => "scope-store",
+        CoordinationRole::ScopeReader => "scope-reader",
         CoordinationRole::IngressIdempotencyStore => "ingress-idempotency-store",
         CoordinationRole::LivenessWatchdog => "liveness-watchdog",
         CoordinationRole::SignalAppliedNotifier => "signal-applied-notifier",
@@ -787,6 +788,7 @@ fn role_name_by_index(index: usize) -> &'static str {
         10 => role_name(CoordinationRole::SignalAppliedNotifier),
         11 => role_name(CoordinationRole::ExecutorFleetStatus),
         12 => role_name(CoordinationRole::EventIngress),
+        13 => role_name(CoordinationRole::ScopeReader),
         _ => "unknown-role",
     }
 }

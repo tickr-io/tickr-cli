@@ -64,6 +64,7 @@ require_complete_coverage() {
         lifecycle-work
         log-staging
         scope-store
+        scope-reader
         ingress-idempotency-store
         liveness-watchdog
         signal-applied-notifier
@@ -179,6 +180,7 @@ run_ignored_test recovery/primary-local-durability aof-fsync-boundaries tickr re
 run_ignored_test recovery/runtime-capability capability-loss-reconstruction tickr redis_admission_test \
     redis_capability_monitor_real_process_loss_and_recovery_matrix
 
+mark_coverage scope-reader
 run_ignored_test admission/acl-matrix acl-identity-isolation tickr redis_acl_admission_test \
     real_tls_acl_matrix_proves_complete_probe_commit_and_recovery
 run_ignored_test smoke/diagnostics-startup secret-free-diagnostics-and-startup tickr \

@@ -1,64 +1,294 @@
-import { useEffect, useRef } from 'react';
-import { KeyRound } from 'lucide-react';
+import { useEffect, useId, useRef, useState } from 'react';
+import { Check, ChevronDown, ChevronRight, Copy, KeyRound, Search } from 'lucide-react';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
+import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
 import { useInstanceContext } from '@/api/hooks';
 import { ApiError, type CtxEntry, type InstanceSnapshot } from '@/api/client';
-import { EmptyState, QueryError, TableLoading } from '@/components/QueryStates';
+import { QueryError, TableLoading } from '@/components/QueryStates';
 
-function EntryRow({ entry }: { entry: CtxEntry }) {
+const LONG_STRING_LENGTH = 160;
+const KIND_LABEL: Record<string, string> = {
+  string: 'String',
+  int: 'Integer',
+  float: 'Float',
+  bool: 'Boolean',
+  json: 'JSON',
+};
+
+function formatCreatedAt(iso: string) {
+  const date = new Date(iso);
+  return Number.isNaN(date.getTime())
+    ? iso
+    : date.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'medium' });
+}
+
+function CopyValueButton({ value, name }: { value: string; name: string }) {
+  const [copied, setCopied] = useState(false);
   return (
-    <div className="rounded-md border border-border/60 p-2.5" data-ctx-entry={entry.name}>
-      <div className="flex items-center gap-2 text-xs">
-        <span className="font-mono font-medium">{entry.name}</span>
-        <span className="text-muted-foreground">{entry.kind}</span>
-        <span className="ml-auto text-muted-foreground">{entry.producer}</span>
-      </div>
-      <pre className="mt-1.5 whitespace-pre-wrap break-words rounded bg-muted/40 p-2 font-mono text-xs leading-relaxed">
-        {entry.secret ? (
-          <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-            <KeyRound size={12} aria-hidden /> •••••• (secret — masked)
-          </span>
-        ) : !entry.present ? (
-          <span className="text-muted-foreground italic">absent — capture matched nothing</span>
-        ) : typeof entry.value === 'string' ? (
-          // Raw text so real newlines render as line breaks — JSON-encoding a
-          // string escapes them to a literal `\n`.
-          entry.value
-        ) : (
-          JSON.stringify(entry.value, null, 2)
-        )}
-      </pre>
+    <Button
+      type="button"
+      variant="ghost"
+      size="sm"
+      className="h-7 w-7 shrink-0 p-0 text-muted-foreground"
+      aria-label={copied ? `Copied ${name}` : `Copy ${name}`}
+      onClick={() => {
+        void navigator.clipboard.writeText(value).then(() => {
+          setCopied(true);
+          setTimeout(() => setCopied(false), 1_500);
+        });
+      }}
+    >
+      {copied ? <Check size={13} aria-hidden /> : <Copy size={13} aria-hidden />}
+    </Button>
+  );
+}
+
+function EntryMetadata({ entry }: { entry: CtxEntry }) {
+  return (
+    <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground">
+      <span className="min-w-0 truncate" title={entry.producer}>
+        {entry.producer}
+      </span>
+      <span aria-hidden>·</span>
+      <time
+        dateTime={entry.created_at}
+        title={entry.created_at}
+        tabIndex={0}
+        aria-label={`Created at ${entry.created_at}`}
+        className="rounded-sm tabular-nums outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        {formatCreatedAt(entry.created_at)}
+      </time>
     </div>
   );
 }
 
+function JsonEntry({ entry }: { entry: CtxEntry }) {
+  const [expanded, setExpanded] = useState(false);
+  const compact = JSON.stringify(entry.value) ?? 'null';
+  const bytes = new TextEncoder().encode(compact).byteLength;
+  const value = entry.value;
+  const shape = Array.isArray(value)
+    ? `${value.length} ${value.length === 1 ? 'item' : 'items'}`
+    : value !== null && typeof value === 'object'
+      ? `${Object.keys(value).length} ${Object.keys(value).length === 1 ? 'key' : 'keys'}`
+      : value === null
+        ? 'null'
+        : typeof value;
+
+  return (
+    <article
+      className="w-full rounded-md border border-border/60 bg-card p-2.5"
+      data-ctx-entry={entry.name}
+    >
+      <div className="flex min-w-0 items-start gap-2">
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="font-mono font-medium">{entry.name}</span>
+            <Badge variant="outline" className="h-5 px-1.5 font-mono text-[10px]">
+              JSON
+            </Badge>
+          </div>
+          <EntryMetadata entry={entry} />
+        </div>
+        <CopyValueButton value={compact} name={`${entry.name} JSON value`} />
+      </div>
+      <Button
+        type="button"
+        variant="ghost"
+        size="sm"
+        className="mt-1.5 h-7 max-w-full justify-start gap-1.5 px-1.5 font-mono text-xs text-muted-foreground"
+        aria-expanded={expanded}
+        aria-label={`${expanded ? 'Collapse' : 'Expand'} JSON ${entry.name}`}
+        onClick={() => setExpanded((open) => !open)}
+      >
+        {expanded ? (
+          <ChevronDown size={13} aria-hidden />
+        ) : (
+          <ChevronRight size={13} aria-hidden />
+        )}
+        <span className="truncate">
+          {shape} · {bytes.toLocaleString()} {bytes === 1 ? 'byte' : 'bytes'}
+        </span>
+      </Button>
+      {expanded && (
+        <pre className="mt-1.5 max-h-96 overflow-auto whitespace-pre-wrap break-words rounded bg-muted/40 p-2 font-mono text-xs leading-relaxed">
+          {JSON.stringify(entry.value, null, 2) ?? 'null'}
+        </pre>
+      )}
+    </article>
+  );
+}
+
+function ScalarEntry({ entry }: { entry: CtxEntry }) {
+  const [expanded, setExpanded] = useState(false);
+  const value = typeof entry.value === 'string' ? entry.value : String(entry.value);
+  const longString =
+    entry.kind === 'string' &&
+    (value.length > LONG_STRING_LENGTH || value.split('\n').length > 2);
+
+  let renderedValue: React.ReactNode;
+  if (entry.secret) {
+    renderedValue = (
+      <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+        <KeyRound size={12} aria-hidden />
+        •••••• <span className="text-[11px]">(secret masked)</span>
+      </span>
+    );
+  } else if (!entry.present) {
+    renderedValue = <span className="text-muted-foreground italic">No match</span>;
+  } else if (entry.kind === 'bool') {
+    renderedValue = (
+      <Badge variant={entry.value === true ? 'default' : 'secondary'} className="font-mono">
+        {value}
+      </Badge>
+    );
+  } else {
+    renderedValue = (
+      <span
+        className={`whitespace-pre-wrap break-words font-mono text-xs ${
+          entry.kind === 'int' || entry.kind === 'float' ? 'tabular-nums' : ''
+        } ${longString && !expanded ? 'line-clamp-2' : ''}`}
+      >
+        {value}
+      </span>
+    );
+  }
+
+  return (
+    <article
+      className="rounded-md border border-border/60 px-2.5 py-2"
+      data-ctx-entry={entry.name}
+    >
+      <div className="flex min-w-0 items-start gap-2">
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <span className="font-mono text-xs font-medium">{entry.name}</span>
+            <Badge variant="outline" className="h-5 px-1.5 font-mono text-[10px]">
+              {KIND_LABEL[entry.kind] ?? entry.kind}
+            </Badge>
+            <div className="min-w-0 flex-1">{renderedValue}</div>
+          </div>
+          <EntryMetadata entry={entry} />
+        </div>
+        {entry.present && !entry.secret && (
+          <CopyValueButton value={value} name={`${entry.name} value`} />
+        )}
+      </div>
+      {longString && (
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="mt-1 h-6 px-1.5 text-[11px] text-muted-foreground"
+          aria-expanded={expanded}
+          aria-label={`${expanded ? 'Collapse' : 'Expand'} string ${entry.name}`}
+          onClick={() => setExpanded((open) => !open)}
+        >
+          {expanded ? 'Show less' : 'Show full value'}
+        </Button>
+      )}
+    </article>
+  );
+}
+
+function EntryRow({ entry }: { entry: CtxEntry }) {
+  if (entry.present && !entry.secret && entry.kind === 'json') {
+    return <JsonEntry entry={entry} />;
+  }
+  return <ScalarEntry entry={entry} />;
+}
+
 function Grouping({
+  scope,
   title,
   description,
   entries,
-  highlight,
+  visibleEntries,
+  availability,
+  complete,
+  storage,
+  selected,
+  filter,
 }: {
+  scope: string;
   title: string;
   description: string;
   entries: CtxEntry[];
-  highlight?: boolean;
+  visibleEntries: CtxEntry[];
+  availability: string;
+  complete: boolean;
+  storage: string;
+  selected: boolean;
+  filter: string;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    if (highlight) ref.current?.scrollIntoView({ block: 'nearest' });
-  }, [highlight]);
+    if (!selected) return;
+    ref.current?.scrollIntoView({ block: 'nearest' });
+    ref.current?.focus({ preventScroll: true });
+  }, [selected]);
+
+  const availabilityLabel =
+    availability === 'available'
+      ? complete
+        ? 'Available'
+        : 'Available · incomplete'
+      : availability === 'not_retained'
+        ? 'Not retained'
+        : 'Unavailable';
+  const storageLabel =
+    storage === 'live'
+      ? 'Live storage'
+      : storage === 'archive' || storage === 'archived'
+        ? 'Archive storage'
+        : `${storage} storage`;
+
   return (
-    <Card ref={ref} className={highlight ? 'ring-2 ring-ring' : undefined}>
-      <CardHeader>
-        <CardTitle className="text-base">{title}</CardTitle>
+    <Card
+      ref={ref}
+      tabIndex={-1}
+      data-context-scope={scope}
+      data-selected={selected ? 'true' : 'false'}
+      className={selected ? 'outline-none ring-2 ring-ring' : 'outline-none'}
+    >
+      <CardHeader className="gap-2 pb-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <CardTitle className="text-base">{title}</CardTitle>
+          <Badge variant="secondary" className="font-mono text-[10px]">
+            {entries.length} {entries.length === 1 ? 'entry' : 'entries'}
+          </Badge>
+          <Badge variant={availability === 'available' ? 'outline' : 'secondary'}>
+            {availabilityLabel}
+          </Badge>
+          <Badge variant="outline" className="font-mono text-[10px]">
+            {storageLabel}
+          </Badge>
+          {filter && visibleEntries.length !== entries.length && (
+            <span className="text-xs text-muted-foreground">
+              {visibleEntries.length} shown
+            </span>
+          )}
+        </div>
         <CardDescription>{description}</CardDescription>
       </CardHeader>
       <CardContent className="space-y-2">
-        {entries.length === 0 ? (
-          <p className="text-sm text-muted-foreground">No values in this scope.</p>
+        {availability !== 'available' ? (
+          <p className="rounded-md border border-dashed border-border p-3 text-sm text-muted-foreground">
+            {availability === 'not_retained'
+              ? 'This scope was not retained for this Workflow instance.'
+              : `This scope is unavailable (${availability}).`}
+          </p>
+        ) : entries.length === 0 ? (
+          <p className="text-sm text-muted-foreground">Available scope contains no values.</p>
+        ) : visibleEntries.length === 0 ? (
+          <p className="text-sm text-muted-foreground">
+            No keys match “{filter}” in this scope.
+          </p>
         ) : (
-          entries.map((e) => <EntryRow key={e.name} entry={e} />)
+          visibleEntries.map((entry) => <EntryRow key={entry.name} entry={entry} />)
         )}
       </CardContent>
     </Card>
@@ -66,24 +296,25 @@ function Grouping({
 }
 
 /**
- * The Context tab: the run's tickr-ctx scope in run / trigger / gate
- * groupings. Fetches on tab focus; re-polls on the page cadence while the
- * instance is live. `focusTrigger` (the Overview's originating-signal-id
- * deep-link) highlights the trigger grouping on arrival.
+ * Dense evidence reader for the run, originating trigger, and satisfied-gate
+ * tickr-ctx groups. Group selection is supplied by URL state; key filtering
+ * and value expansion remain local to this loaded response.
  */
 export function InstanceContextTab({
   snapshot,
   instanceId,
   active,
-  focusTrigger,
+  focusScope,
 }: {
   snapshot: InstanceSnapshot;
   instanceId: string | undefined;
   active: boolean;
-  focusTrigger: boolean;
+  focusScope?: string | null;
 }) {
-  const live = snapshot.storage === 'live' && snapshot.completed_at == null;
+  const live = snapshot.storage === 'live' && !snapshot.completed_at;
   const ctx = useInstanceContext(instanceId, { enabled: active, live });
+  const [filter, setFilter] = useState('');
+  const filterId = useId();
 
   if (ctx.error) {
     const status = ctx.error instanceof ApiError ? ctx.error.status : undefined;
@@ -109,39 +340,116 @@ export function InstanceContextTab({
   }
   if (!ctx.data) return <TableLoading rows={4} cols={2} />;
 
-  const { run, trigger, gates } = ctx.data;
-  const empty = run.length === 0 && trigger.length === 0 && gates.length === 0;
+  const { run, trigger, gates, storage } = ctx.data;
+  const normalizedFilter = filter.trim().toLocaleLowerCase();
+  const visible = (entries: CtxEntry[]) =>
+    normalizedFilter
+      ? entries.filter((entry) => entry.name.toLocaleLowerCase().includes(normalizedFilter))
+      : entries;
+  const gateScope = focusScope?.startsWith('gate:') ? focusScope.slice('gate:'.length) : null;
+  const validSelection =
+    !focusScope ||
+    focusScope === 'run' ||
+    focusScope === 'trigger' ||
+    (!!gateScope && gates.some((gate) => gate.signal_id === gateScope));
+  const loadedEntryCount =
+    run.entries.length +
+    trigger.entries.length +
+    gates.reduce((count, gate) => count + gate.entries.length, 0);
 
   return (
     <div className="space-y-4">
-      {empty ? (
-        <EmptyState
-          title="No context values"
-          description="Nothing has been published to this run's tickr-ctx scope yet."
-        />
-      ) : (
-        <>
-          <Grouping
-            title="Run scope"
-            description="Task outputs published to the run's shared namespace."
-            entries={run}
-          />
-          <Grouping
-            title="Trigger scope"
-            description="Captures extracted from the triggering signal's payload."
-            entries={trigger}
-            highlight={focusTrigger}
-          />
-          {gates.map((g) => (
-            <Grouping
-              key={g.signal_id}
-              title={`Gate scope · ${g.signal_id.slice(0, 8)}`}
-              description="Captures from the wakeup that satisfied this signal gate."
-              entries={g.entries}
-            />
-          ))}
-        </>
+      {!validSelection && (
+        <Card role="status" className="border-dashed">
+          <CardHeader>
+            <CardTitle className="text-base">Context group unavailable</CardTitle>
+            <CardDescription>
+              The requested group “{focusScope}” is not present in this Context response.
+            </CardDescription>
+          </CardHeader>
+        </Card>
       )}
+
+      <div className="flex flex-col gap-2 rounded-md border border-border/60 bg-card p-3 sm:flex-row sm:items-end sm:justify-between">
+        <div className="w-full max-w-md space-y-1.5">
+          <label htmlFor={filterId} className="text-xs font-medium">
+            Filter Context keys
+          </label>
+          <div className="relative">
+            <Search
+              size={14}
+              aria-hidden
+              className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground"
+            />
+            <Input
+              id={filterId}
+              type="search"
+              value={filter}
+              onChange={(event) => setFilter(event.target.value)}
+              placeholder="Filter by key"
+              className="h-8 pl-8"
+            />
+          </div>
+        </div>
+        <p className="text-xs text-muted-foreground">
+          {loadedEntryCount} {loadedEntryCount === 1 ? 'entry' : 'entries'} loaded
+        </p>
+      </div>
+
+      <Grouping
+        scope="run"
+        title="Run scope"
+        description="Task outputs published to the run's shared namespace."
+        entries={run.entries}
+        visibleEntries={visible(run.entries)}
+        availability={run.availability}
+        complete={run.complete}
+        storage={storage}
+        selected={focusScope === 'run'}
+        filter={filter}
+      />
+      <Grouping
+        scope="trigger"
+        title="Trigger scope"
+        description="Captures extracted from the originating signal's payload."
+        entries={trigger.entries}
+        visibleEntries={visible(trigger.entries)}
+        availability={trigger.availability}
+        complete={trigger.complete}
+        storage={storage}
+        selected={focusScope === 'trigger'}
+        filter={filter}
+      />
+
+      <section className="space-y-3" aria-labelledby="satisfied-gate-context-title">
+        <div className="flex items-center gap-2">
+          <h2 id="satisfied-gate-context-title" className="text-sm font-medium">
+            Satisfied gate scopes
+          </h2>
+          <Badge variant="secondary" className="font-mono text-[10px]">
+            {gates.length}
+          </Badge>
+        </div>
+        {gates.length === 0 ? (
+          <p className="text-sm text-muted-foreground">No satisfied gate scopes on this instance.</p>
+        ) : (
+          gates.map((gate) => (
+            <Grouping
+              key={gate.signal_id}
+              scope={`gate:${gate.signal_id}`}
+              title={`Satisfied gate · ${gate.signal_id.slice(0, 8)}`}
+              description={`Captures from signal ${gate.signal_id} that satisfied this gate.`}
+              entries={gate.entries}
+              visibleEntries={visible(gate.entries)}
+              availability={gate.availability}
+              complete={gate.complete}
+              storage={storage}
+              selected={gateScope === gate.signal_id}
+              filter={filter}
+            />
+          ))
+        )}
+      </section>
     </div>
   );
 }

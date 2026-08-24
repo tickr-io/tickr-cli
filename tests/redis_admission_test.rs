@@ -52,7 +52,9 @@ use tickr::{
     redis_ingress_idempotency::redis_ingress_idempotency_operation_manifest,
     redis_lifecycle_work::redis_lifecycle_work_operation_manifest,
     redis_log_staging::redis_log_staging_operation_manifest,
-    redis_scope_store::redis_scope_store_operation_manifest,
+    redis_scope_store::{
+        redis_scope_reader_operation_manifest, redis_scope_store_operation_manifest,
+    },
     redis_signal_applied_notifier::redis_signal_applied_notifier_operation_manifest,
     redis_task_cancellation::redis_task_cancellation_operation_manifest,
     redis_task_events::redis_task_events_operation_manifest,
@@ -744,6 +746,7 @@ fn operation_manifests() -> Vec<RedisOperationManifest> {
         redis_lifecycle_work_operation_manifest().unwrap(),
         redis_log_staging_operation_manifest().unwrap(),
         redis_scope_store_operation_manifest().unwrap(),
+        redis_scope_reader_operation_manifest().unwrap(),
         redis_ingress_idempotency_operation_manifest().unwrap(),
         redis_liveness_watchdog_operation_manifest().unwrap(),
         redis_signal_applied_notifier_operation_manifest().unwrap(),
@@ -1145,18 +1148,24 @@ async fn redis_role_quota_calibration_covers_all_roles_and_real_pressure() {
                 .unwrap(),
             "aof_current_size",
         );
+        let memory_delta = memory_after.saturating_sub(memory_before);
+        let memory_budget = calibration.measurement.protocol_records_bytes
+            + calibration.measurement.pending_delivery_metadata_bytes;
         assert!(
-            memory_after.saturating_sub(memory_before)
-                <= calibration.measurement.protocol_records_bytes
-                    + calibration.measurement.pending_delivery_metadata_bytes
+            memory_delta <= memory_budget,
+            "{role:?} used {memory_delta} Redis memory bytes against {memory_budget}"
         );
+        let script_delta = script_after.saturating_sub(script_before);
         assert!(
-            script_after.saturating_sub(script_before)
-                <= calibration.measurement.script_overhead_bytes
+            script_delta <= calibration.measurement.script_overhead_bytes,
+            "{role:?} used {script_delta} Redis script bytes against {}",
+            calibration.measurement.script_overhead_bytes
         );
+        let aof_delta = aof_after.saturating_sub(aof_before);
         assert!(
-            aof_after.saturating_sub(aof_before)
-                <= calibration.measurement.aof_progress_headroom_bytes
+            aof_delta <= calibration.measurement.aof_progress_headroom_bytes,
+            "{role:?} used {aof_delta} Redis AOF bytes against {}",
+            calibration.measurement.aof_progress_headroom_bytes
         );
         let reconstruction_memory = info_u64(
             &redis::cmd("INFO")

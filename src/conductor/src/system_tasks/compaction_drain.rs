@@ -54,7 +54,7 @@ use uuid::Uuid;
 use crate::system_tasks::compaction_receiver::{
     cleanup_ctx_scope, open_nats_scope_reader, persist_compaction_projection_with_scope,
     persist_compaction_projection_with_selected_scope, seal_ctx_scope,
-    terminal_archive_matches_projection_with_scope, CompactionScopeSnapshot,
+    terminal_archive_matches_projection_with_scope, CompactionContextSnapshot,
     CompactionScopeSnapshotReader, RoleCompactionScopeSnapshotReader,
 };
 use crate::system_tasks::log_uploader::{
@@ -198,7 +198,7 @@ struct CompactionSeal {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct SelectedCompactionSeal {
-    scope: CompactionScopeSnapshot,
+    scope: CompactionContextSnapshot,
     logs: Vec<LogSeal>,
     compaction: CompactionSeal,
 }
@@ -1548,12 +1548,13 @@ async fn cleanup_selected_one(
     let scope_id = completion
         .selected_seal
         .scope
+        .run
         .scope_id
-        .ok_or_else(|| anyhow!("selected ScopeStore seal has no stable scope identity"))?;
+        .ok_or_else(|| anyhow!("selected ScopeStore seal has no stable run-scope identity"))?;
     scope_store
         .record_verified_archive_commit(
             scope_id,
-            &completion.selected_seal.scope.digest,
+            &completion.selected_seal.scope.run.digest,
             &completion.archive_identity,
             Utc::now(),
         )
@@ -1563,7 +1564,7 @@ async fn cleanup_selected_one(
     scope_store
         .cleanup_after_verified_archive_commit(
             scope_id,
-            &completion.selected_seal.scope.digest,
+            &completion.selected_seal.scope.run.digest,
             &completion.archive_identity,
             Utc::now(),
         )
@@ -2218,6 +2219,7 @@ mod tests {
     const NATS_ENV: &str = "TICKR_TEST_COMPACTION_NATS_URL";
     const DATABASE_ENV: &str = "TICKR_TEST_COMPACTION_DATABASE_URL";
     const PAYLOAD_ENV: &str = "TICKR_TEST_COMPACTION_PAYLOAD_PATH";
+    const EXPECT_ACK_ENV: &str = "TICKR_TEST_COMPACTION_EXPECT_ACK";
 
     async fn start_nats() -> Option<(
         testcontainers_modules::testcontainers::ContainerAsync<Nats>,
@@ -2490,6 +2492,7 @@ mod tests {
 
     fn run_child(
         boundary: Option<&str>,
+        expect_ack: bool,
         nats_url: &str,
         database_url: &str,
         log_storage_endpoint: &str,
@@ -2506,6 +2509,7 @@ mod tests {
             .env(NATS_ENV, nats_url)
             .env(DATABASE_ENV, database_url)
             .env(PAYLOAD_ENV, payload_path)
+            .env(EXPECT_ACK_ENV, if expect_ack { "1" } else { "0" })
             .env("TICKR_LOG_STORAGE_ENDPOINT", log_storage_endpoint)
             .env("TICKR_LOG_STORAGE_BUCKET", "tickr-logs")
             .env("TICKR_LOG_STORAGE_ACCESS_KEY_ID", log_storage_access_key)
@@ -2551,9 +2555,12 @@ mod tests {
             crate::system_tasks::log_uploader::production_log_storage()?,
             shutdown.clone(),
         ));
-        tokio::time::timeout(Duration::from_secs(5), ack_rx.recv())
-            .await?
-            .ok_or_else(|| anyhow!("CompactionAck channel closed"))?;
+        if std::env::var(EXPECT_ACK_ENV).as_deref() != Ok("0") {
+            tokio::time::timeout(Duration::from_secs(20), ack_rx.recv())
+                .await
+                .map_err(|_| anyhow!("CompactionAck not observed within 20 seconds"))?
+                .ok_or_else(|| anyhow!("CompactionAck channel closed"))?;
+        }
         let js = jetstream::new(nats);
         let mut stream = js.get_stream(STREAM_NAME).await?;
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -2626,6 +2633,7 @@ mod tests {
 
             let crashed = run_child(
                 Some(boundary),
+                true,
                 &nats_url,
                 &database_url,
                 &log_storage_endpoint,
@@ -2641,6 +2649,7 @@ mod tests {
 
             let recovered = run_child(
                 None,
+                true,
                 &nats_url,
                 &database_url,
                 &log_storage_endpoint,
@@ -2719,6 +2728,7 @@ mod tests {
 
             let duplicate = run_child(
                 None,
+                false,
                 &nats_url,
                 &database_url,
                 &log_storage_endpoint,
