@@ -90,7 +90,7 @@ fresh:
     -overmind quit
     bash -c 'source .envrc; exec docker compose --project-name tickr-cli-dev --file docker-compose-infra.yml down'
     rm -rf infra logs
-    mkdir -p infra logs
+    mkdir -p infra/postgres-data/data infra/jetstream-data infra/minio-data logs
     just infra-up
     just _wait-migrate
     bash -c 'source .envrc; exec overmind start -D'
