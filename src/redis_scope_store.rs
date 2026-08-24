@@ -13,10 +13,11 @@ use sha2::{Digest, Sha256};
 use tickr_migrations::scope_repository::{
     CreateTickrCtxScopeInput, DeleteTickrCtxScopeInput, ScopeBoundViolation, ScopeCleanupOutcome,
     ScopeCreationOutcome, ScopeDeleteOutcome, ScopeEnvelopeRejection, ScopeMutationRejection,
-    ScopeReadOutcome, ScopeSnapshotOutcome, ScopeStore, ScopeStoreError as BoxedScopeStoreError,
-    ScopeStoreFuture, ScopeValueInput, ScopeWriteOutcome, StoredScopeValue, TickrCtxScopeSnapshot,
-    TickrCtxScopeState, WriteTickrCtxScopeInput, MAX_SCOPE_AGE_SECONDS, MAX_SCOPE_BYTES,
-    MAX_SCOPE_REQUEST_BYTES, MAX_SCOPE_REQUEST_VALUES, MAX_SCOPE_ROWS, MAX_SCOPE_VALUE_BYTES,
+    ScopeReadOutcome, ScopeReader, ScopeReaderError, ScopeReaderFuture, ScopeSnapshotOutcome,
+    ScopeStore, ScopeStoreError as BoxedScopeStoreError, ScopeStoreFuture, ScopeValueInput,
+    ScopeWriteOutcome, StoredScopeValue, TickrCtxScopeSnapshot, TickrCtxScopeState,
+    WriteTickrCtxScopeInput, MAX_SCOPE_AGE_SECONDS, MAX_SCOPE_BYTES, MAX_SCOPE_REQUEST_BYTES,
+    MAX_SCOPE_REQUEST_VALUES, MAX_SCOPE_ROWS, MAX_SCOPE_VALUE_BYTES,
     TICKR_CTX_SCOPE_PROTOCOL_VERSION,
 };
 use uuid::Uuid;
@@ -43,6 +44,8 @@ use crate::{
 
 pub const REDIS_SCOPE_STORE_PROTOCOL: ProtocolIdentity =
     ProtocolIdentity::new("tickr.scope-store.redis-opaque-snapshot", 1);
+pub const REDIS_SCOPE_READER_PROTOCOL: ProtocolIdentity =
+    ProtocolIdentity::new("tickr.scope-reader.redis-read-only", 1);
 
 const MAX_FORMATION_NAMESPACE_BYTES: usize = 127;
 const MAX_SCOPE_NAMESPACE_BYTES: usize = 128;
@@ -58,6 +61,7 @@ const SNAPSHOT_MAGIC: &[u8] = b"TICKR_CTX_SCOPE\0\x01";
 const REDIS_SCOPE_STORE_COMMANDS: &[&str] = &[
     "DEL", "EVAL", "GET", "HDEL", "HGET", "HGETALL", "HINCRBY", "HMGET", "HSET", "SET", "WAITAOF",
 ];
+const REDIS_SCOPE_READER_COMMANDS: &[&str] = &["GET", "HGET"];
 const SCOPE_STORE_SCRIPT_NAME: &str = "scope-store-v1";
 const SCOPE_STORE_SCRIPT_SHA256: &str =
     "0de299966fcef24ede65c723df409b667c30e30b7285366ec676d4443e7c2189";
@@ -301,6 +305,43 @@ impl RedisScopeStoreCapability for MonitoredRedisScopeStoreCapability {
     fn report_quota(&self, state: RedisScopeStoreQuotaState) {
         self.reporter.report_quota_state(state.role_projection());
     }
+}
+pub struct MonitoredRedisScopeReaderCapability {
+    fence: RedisGenerationFence,
+    reporter: RedisRoleCapabilityReporter,
+}
+
+impl MonitoredRedisScopeReaderCapability {
+    pub fn new(fence: RedisGenerationFence, reporter: RedisRoleCapabilityReporter) -> Self {
+        Self { fence, reporter }
+    }
+}
+
+impl RedisScopeStoreCapability for MonitoredRedisScopeReaderCapability {
+    fn guard_admission(&self) -> Result<u64, RedisScopeStoreError> {
+        self.fence
+            .guard_admission()
+            .map_err(|_| RedisScopeStoreError::Unavailable)?;
+        let snapshot = self.fence.snapshot();
+        if snapshot.state != RedisCapabilityFenceState::Open {
+            return Err(RedisScopeStoreError::Unavailable);
+        }
+        Ok(snapshot.generation)
+    }
+
+    fn guard_acknowledgement(&self, generation: u64) -> Result<(), RedisScopeStoreError> {
+        let snapshot = self.fence.snapshot();
+        if snapshot.state != RedisCapabilityFenceState::Open || snapshot.generation != generation {
+            return Err(RedisScopeStoreError::Unavailable);
+        }
+        Ok(())
+    }
+
+    fn report_failure(&self, failure: RedisRoleCapabilityFailure) {
+        self.reporter.report(failure);
+    }
+
+    fn report_quota(&self, _state: RedisScopeStoreQuotaState) {}
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -1330,6 +1371,23 @@ impl RedisScopeStore {
     }
 }
 
+impl ScopeReader for RedisScopeStore {
+    fn read_tickr_ctx_scope(&self, scope_id: Uuid, now: DateTime<Utc>) -> ScopeReaderFuture<'_> {
+        Box::pin(async move {
+            RedisScopeStore::read_tickr_ctx_scope(self, scope_id, now)
+                .await
+                .map_err(|error| match error {
+                    RedisScopeStoreError::CorruptScope
+                    | RedisScopeStoreError::Bound(_)
+                    | RedisScopeStoreError::Accounting => {
+                        ScopeReaderError::corrupt_stored_value(error.to_string())
+                    }
+                    _ => ScopeReaderError::unavailable(error.to_string()),
+                })
+        })
+    }
+}
+
 impl ScopeStore for RedisScopeStore {
     fn create_tickr_ctx_scope<'a>(
         &'a self,
@@ -1445,6 +1503,116 @@ impl RedisScopeStoreCapability for ReconstructionScopeCapability {
     fn report_failure(&self, _failure: RedisRoleCapabilityFailure) {}
 
     fn report_quota(&self, _state: RedisScopeStoreQuotaState) {}
+}
+
+/// Admitted read-only ScopeReader role. Its Redis credential can inspect the
+/// ScopeStore documents but cannot execute any lifecycle or mutation command.
+pub(crate) struct RedisScopeReaderRoleRegistration {
+    connection: MultiplexedConnection,
+    config: RedisScopeStoreConfig,
+    manifest_identity: RedisOperationManifestIdentity,
+}
+
+impl RedisScopeReaderRoleRegistration {
+    pub(crate) fn new(
+        connection: MultiplexedConnection,
+        config: RedisScopeStoreConfig,
+        manifest_identity: RedisOperationManifestIdentity,
+    ) -> Result<Self, RedisScopeStoreError> {
+        config.validate()?;
+        Ok(Self {
+            connection,
+            config,
+            manifest_identity,
+        })
+    }
+
+    pub(crate) async fn build_reader(
+        &self,
+        capability: Arc<dyn RedisScopeStoreCapability>,
+    ) -> Result<Arc<dyn ScopeReader>, RedisScopeStoreError> {
+        Ok(Arc::new(RedisScopeStore {
+            connection: self.connection.clone(),
+            keys: RedisScopeStoreKeys::new(&self.config.formation_namespace),
+            config: Arc::new(self.config.clone()),
+            durability: RedisDurabilityGuard::default(),
+            capability,
+        }))
+    }
+
+    fn context_matches(&self, context: &RedisRoleProbeContext) -> bool {
+        context.role() == CoordinationRole::ScopeReader
+            && context.manifest_identity() == &self.manifest_identity
+            && redis_scope_reader_operation_manifest()
+                .map(|manifest| manifest.identity() == context.manifest_identity())
+                .unwrap_or(false)
+    }
+
+    async fn denied(&self, command: &mut redis::Cmd) -> bool {
+        let mut connection = self.connection.clone();
+        match command.query_async::<redis::Value>(&mut connection).await {
+            Err(error) => error.code() == Some("NOPERM"),
+            Ok(_) => false,
+        }
+    }
+}
+
+#[async_trait]
+impl RedisRoleCapabilityProbe for RedisScopeReaderRoleRegistration {
+    async fn probe_required_operations(
+        &self,
+        context: &RedisRoleProbeContext,
+    ) -> Result<(), RedisRoleCapabilityFailure> {
+        if !self.context_matches(context) {
+            return Err(RedisRoleCapabilityFailure::Accounting);
+        }
+        let keys = RedisScopeStoreKeys::new(&self.config.formation_namespace);
+        let mut connection = self.connection.clone();
+        redis::cmd("GET")
+            .arg(keys.scope(Uuid::nil()))
+            .query_async::<redis::Value>(&mut connection)
+            .await
+            .map_err(|_| RedisRoleCapabilityFailure::RequiredOperation)?;
+        redis::cmd("HGET")
+            .arg(&keys.cleaned)
+            .arg(Uuid::nil().to_string())
+            .query_async::<redis::Value>(&mut connection)
+            .await
+            .map(|_| ())
+            .map_err(|_| RedisRoleCapabilityFailure::RequiredOperation)
+    }
+
+    async fn probe_representative_denials(
+        &self,
+        context: &RedisRoleProbeContext,
+    ) -> Result<(), RedisRoleCapabilityFailure> {
+        if !self.context_matches(context) {
+            return Err(RedisRoleCapabilityFailure::RepresentativeDenial);
+        }
+        let key = RedisScopeStoreKeys::new(&self.config.formation_namespace).scope(Uuid::nil());
+        let write_denied = self
+            .denied(redis::cmd("SET").arg(&key).arg("forbidden"))
+            .await;
+        let delete_denied = self.denied(redis::cmd("DEL").arg(&key)).await;
+        let expiry_denied = self.denied(redis::cmd("EXPIRE").arg(&key).arg(60)).await;
+        let admin_denied = self.denied(redis::cmd("ACL").arg("LIST")).await;
+        (write_denied && delete_denied && expiry_denied && admin_denied)
+            .then_some(())
+            .ok_or(RedisRoleCapabilityFailure::RepresentativeDenial)
+    }
+}
+
+#[async_trait]
+impl RedisReconstructionCallback for RedisScopeReaderRoleRegistration {
+    async fn reconstruct(
+        &self,
+        context: &RedisRoleProbeContext,
+    ) -> Result<(), RedisReconstructionFailure> {
+        if !self.context_matches(context) {
+            return Err(RedisReconstructionFailure::GenerationConflict);
+        }
+        Ok(())
+    }
 }
 
 /// Admitted ScopeStore role registered before readiness and released only as
@@ -1595,6 +1763,38 @@ pub fn redis_scope_store_operation_manifest(
                 CoordinationRole::LogStaging,
             ),
             RedisForbiddenOperation::administrative("FLUSHALL"),
+        ],
+    )
+}
+pub fn redis_scope_reader_operation_manifest(
+) -> Result<RedisOperationManifest, RedisOperationManifestError> {
+    RedisOperationManifest::new(
+        CoordinationRole::ScopeReader,
+        REDIS_SCOPE_READER_PROTOCOL,
+        REDIS_SCOPE_READER_COMMANDS.to_vec(),
+        vec![],
+        vec![
+            "tickr:{namespace}:scope-store:cleaned",
+            "tickr:{namespace}:scope-store:scope-metrics",
+            "tickr:{namespace}:scope-store:scopes:*",
+        ],
+        vec![],
+        vec![
+            RedisRequiredOperationCanary::new(
+                RedisOperation::command("GET"),
+                RedisNamespacePattern::key("tickr:{namespace}:scope-store:scopes:*"),
+            ),
+            RedisRequiredOperationCanary::new(
+                RedisOperation::command("HGET"),
+                RedisNamespacePattern::key("tickr:{namespace}:scope-store:cleaned"),
+            ),
+        ],
+        vec![
+            RedisForbiddenOperation::cross_role(
+                RedisOperation::command("SET"),
+                CoordinationRole::ScopeStore,
+            ),
+            RedisForbiddenOperation::administrative("ACL LIST"),
         ],
     )
 }
@@ -2207,6 +2407,20 @@ mod tests {
     use super::*;
 
     const ENVELOPE: &[u8] = br#"{ "v": 2, "value": "opaque", "lineage": "kept exactly" }"#;
+
+    #[test]
+    fn reader_manifest_is_read_only_and_denies_mutation_and_administration() {
+        let manifest = redis_scope_reader_operation_manifest().expect("valid reader manifest");
+        assert_eq!(manifest.role(), CoordinationRole::ScopeReader);
+        assert_eq!(manifest.protocol(), REDIS_SCOPE_READER_PROTOCOL);
+        assert_eq!(manifest.commands(), REDIS_SCOPE_READER_COMMANDS);
+        for forbidden in ["SET", "DEL", "EXPIRE", "WAITAOF", "EVAL", "FLUSHALL"] {
+            assert!(!manifest.commands().contains(&forbidden));
+        }
+        assert!(manifest.scripts().is_empty());
+        assert_eq!(manifest.required_canaries().len(), 2);
+        assert_eq!(manifest.forbidden_operations().len(), 2);
+    }
 
     #[test]
     fn operation_manifest_registers_every_runtime_operation() {

@@ -258,7 +258,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/patches/{patch_id}/source": {
+    "/api/patches/{patch_key}/source": {
         parameters: {
             query?: never;
             header?: never;
@@ -972,26 +972,26 @@ export interface components {
          * @enum {string}
          */
         ComponentStatus: "healthy" | "degraded" | "unhealthy";
-        /** @description Public API contract. */
         CtxEntry: {
             created_at: string;
-            /** @description Public API contract. */
             kind: string;
-            /** @description Public API contract. */
             name: string;
-            /** @description Public API contract. */
             present: boolean;
-            /** @description Public API contract. */
             producer: string;
             secret: boolean;
-            /** @description Public API contract. */
             value?: unknown;
         };
-        /** @description Public API contract. */
         CtxGateScopeView: {
+            availability: string;
+            complete: boolean;
             entries: components["schemas"]["CtxEntry"][];
             signal_code: string;
             signal_id: string;
+        };
+        CtxScopeView: {
+            availability: string;
+            complete: boolean;
+            entries: components["schemas"]["CtxEntry"][];
         };
         /** @description Public API contract. */
         DataPlaneSqlHealth: {
@@ -1374,7 +1374,7 @@ export interface components {
          * @description Public API contract.
          * @enum {string}
          */
-        HealthCoordinationRole: "command_bus" | "task_dispatch" | "task_events" | "task_cancellation" | "compaction_staging" | "lifecycle_work" | "log_staging" | "scope_store" | "ingress_idempotency_store" | "liveness_watchdog" | "signal_applied_notifier" | "executor_fleet_status" | "event_ingress";
+        HealthCoordinationRole: "command_bus" | "task_dispatch" | "task_events" | "task_cancellation" | "compaction_staging" | "lifecycle_work" | "log_staging" | "scope_store" | "scope_reader" | "ingress_idempotency_store" | "liveness_watchdog" | "signal_applied_notifier" | "executor_fleet_status" | "event_ingress";
         /**
          * @description Public API contract.
          * @enum {string}
@@ -1456,12 +1456,11 @@ export interface components {
             signal_name?: string | null;
             task?: string | null;
         };
-        /** @description Public API contract. */
         InstanceContext: {
             gates: components["schemas"]["CtxGateScopeView"][];
-            run: components["schemas"]["CtxEntry"][];
+            run: components["schemas"]["CtxScopeView"];
             storage: string;
-            trigger: components["schemas"]["CtxEntry"][];
+            trigger: components["schemas"]["CtxScopeView"];
         };
         InstanceSnapshot: {
             applied_patches?: components["schemas"]["AppliedPatchView"][] | null;
@@ -1470,6 +1469,7 @@ export interface components {
             completed_tasks: number;
             graph: components["schemas"]["SnapshotGraph"];
             id: string;
+            lifetime_evidence_availability?: string | null;
             name: string;
             routing_variables: {
                 [key: string]: components["schemas"]["RoutingValueView"];
@@ -1490,6 +1490,9 @@ export interface components {
             triggered_by?: null | components["schemas"]["TriggerProvenanceView"];
             /** Format: int32 */
             version?: number | null;
+            version_closures?: {
+                [key: string]: components["schemas"]["InstanceVersionClosure"];
+            } | null;
             version_snapshots?: {
                 [key: string]: components["schemas"]["SnapshotGraph"];
             } | null;
@@ -1498,6 +1501,16 @@ export interface components {
             workflow_name: string;
             /** Format: int64 */
             workflow_version: number;
+        };
+        InstanceVersionClosure: {
+            applied_at: string;
+            graph: components["schemas"]["SnapshotGraph"];
+            patch_key: string;
+            /** Format: int32 */
+            resulting_version: number;
+            task_transition_boundaries: {
+                [key: string]: number;
+            };
         };
         NormalizedEvent: {
             facts: components["schemas"]["EventFacts"];
@@ -1537,9 +1550,9 @@ export interface components {
         PatchSource: {
             /** Format: int64 */
             applied_version?: number | null;
-            patch_id: string;
-            source: string;
-            source_format: string;
+            patch_key: string;
+            source?: string | null;
+            source_format?: string | null;
             workflow_instance_code: string;
             workflow_instance_id: string;
         };
@@ -2425,7 +2438,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                patch_id: string;
+                patch_key: string;
             };
             cookie?: never;
         };

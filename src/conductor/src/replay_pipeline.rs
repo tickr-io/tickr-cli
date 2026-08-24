@@ -49,6 +49,7 @@ use anyhow::{Context, Result};
 use async_nats::Client as NatsClient;
 use chrono::Utc;
 use tickr_migrations::backend::{RepositoryError, WriterRepositoryBundle};
+use tickr_migrations::context_archive::{decode_context_archive, DecodedContextArchive};
 use tickr_migrations::replay_repository::{
     ReplayDriveLoadOutcome, ReplayLifecycleInput, ReplayLifecycleInsertOutcome,
     ReplayLifecycleStatus, ReplayRedriveCandidate, ReplaySettlementOutcome, ReplaySource,
@@ -303,7 +304,8 @@ pub async fn process_replay(
         }
     };
     let workflow_id = archived.workflow_id;
-    let source_run = source_run_from_repository(req.source_instance_id, &archived);
+    let source_run = source_run_from_repository(req.source_instance_id, &archived)
+        .map_err(ReplayError::Archive)?;
 
     // Fireability is validated before the lifecycle insert. Invalid input
     // therefore cannot leave a partial replay row.
@@ -329,7 +331,7 @@ pub async fn process_replay(
 
     let ancestors = gather_ancestors(repositories, &source_run)
         .await
-        .map_err(ReplayError::Persist)?;
+        .map_err(ReplayError::Archive)?;
     parent_hydration_gate(&source_run, &ancestors).map_err(map_rehydration_reject)?;
 
     let (shadow_writes, shadowed_names) = build_shadow_writes(
@@ -592,7 +594,7 @@ async fn build_drive_inputs(
     shadow_writes: Vec<CarriedKey>,
 ) -> Result<DriveInputs> {
     let workflow_id = archived.workflow_id;
-    let source_run = source_run_from_repository(row.source_instance_id, archived);
+    let source_run = source_run_from_repository(row.source_instance_id, archived)?;
     let expected_replay_id = replay_instance_id(workflow_id, row.source_instance_id, row.signal_id);
     let legacy_replay_id = legacy_replay_instance_id(row.source_instance_id, row.signal_id);
     if row.replay_instance_id != expected_replay_id && row.replay_instance_id != legacy_replay_id {
@@ -819,28 +821,28 @@ fn ingress_for_existing(row: ReplayRow) -> ReplayIngress {
     }
 }
 
-fn source_run_from_repository(source_instance_id: Uuid, source: &ReplaySource) -> ArchivedRun {
-    let ctx_dump = source
-        .ctx_envelope
-        .as_array()
+fn replay_run_context(value: &serde_json::Value) -> Result<Vec<ArchivedCtxEntry>> {
+    let entries =
+        match decode_context_archive(value).map_err(|error| anyhow::anyhow!(error.to_string()))? {
+            DecodedContextArchive::Bundle(bundle) => bundle.run.entries,
+            DecodedContextArchive::LegacyRun(entries) => entries,
+        };
+    Ok(entries
         .into_iter()
-        .flatten()
-        .filter_map(|entry| {
-            let key = entry.get("key")?.as_str()?.to_string();
-            let envelope = entry.get("envelope")?.clone();
-            let envelope_bytes = entry
-                .get("envelope_bytes")
-                .and_then(serde_json::Value::as_str)
-                .and_then(|encoded| hex::decode(encoded).ok())
-                .unwrap_or_else(|| serde_json::to_vec(&envelope).unwrap_or_default());
-            Some(ArchivedCtxEntry {
-                key,
-                envelope,
-                envelope_bytes,
-            })
+        .map(|entry| ArchivedCtxEntry {
+            key: entry.key,
+            envelope: entry.envelope,
+            envelope_bytes: entry.envelope_bytes,
         })
-        .collect();
-    ArchivedRun {
+        .collect())
+}
+
+fn source_run_from_repository(
+    source_instance_id: Uuid,
+    source: &ReplaySource,
+) -> Result<ArchivedRun> {
+    let ctx_dump = replay_run_context(&source.ctx_envelope)?;
+    Ok(ArchivedRun {
         instance_id: source_instance_id,
         replay_source: source.replay_source,
         task_instances: source
@@ -852,7 +854,7 @@ fn source_run_from_repository(source_instance_id: Uuid, source: &ReplaySource) -
             })
             .collect(),
         ctx_dump,
-    }
+    })
 }
 
 /// Gather chained replay ancestors through the same selected terminal-archive
@@ -860,7 +862,7 @@ fn source_run_from_repository(source_instance_id: Uuid, source: &ReplaySource) -
 async fn gather_ancestors(
     repositories: &WriterRepositoryBundle,
     source: &ArchivedRun,
-) -> Result<HashMap<Uuid, ArchivedRun>, RepositoryError> {
+) -> Result<HashMap<Uuid, ArchivedRun>> {
     let mut ancestors = HashMap::new();
     let mut next = source.replay_source;
     let mut guard = 0usize;
@@ -871,7 +873,7 @@ async fn gather_ancestors(
         let Some(parent) = repositories.replay_source(parent_id).await? else {
             break;
         };
-        let run = source_run_from_repository(parent_id, &parent);
+        let run = source_run_from_repository(parent_id, &parent)?;
         next = run.replay_source;
         ancestors.insert(parent_id, run);
         guard += 1;
@@ -976,5 +978,49 @@ mod identity_tests {
         assert_eq!(&replay_id.as_bytes()[..4], &workflow_id.as_bytes()[..4]);
         assert_eq!(replay_id.get_version_num(), 5);
         assert_eq!(replay_id.get_variant(), uuid::Variant::RFC4122);
+    }
+
+    #[test]
+    fn replay_hydrates_only_the_archived_run_group() {
+        use std::collections::BTreeMap;
+        use tickr_migrations::context_archive::{
+            encode_context_archive_bundle, ContextArchiveBundle, ContextArchiveEntry,
+            ContextArchiveGroup,
+        };
+        use tickr_migrations::scope_repository::tickr_ctx_scope_snapshot_digest;
+
+        fn group(identity: &str, name: &str) -> ContextArchiveGroup {
+            let envelope = serde_json::json!({"v": 2, "value": name});
+            let envelope_bytes = serde_json::to_vec(&envelope).unwrap();
+            let key = format!("{identity}/{name}");
+            let digest =
+                tickr_ctx_scope_snapshot_digest([(key.as_str(), envelope_bytes.as_slice())]);
+            ContextArchiveGroup::available(
+                identity,
+                digest,
+                vec![ContextArchiveEntry {
+                    key,
+                    envelope,
+                    envelope_bytes,
+                }],
+            )
+        }
+
+        let run_id = Uuid::new_v4().to_string();
+        let trigger_id = Uuid::new_v4().to_string();
+        let gate_id = Uuid::new_v4().to_string();
+        let bundle = ContextArchiveBundle {
+            run: group(&run_id, "run-owned"),
+            trigger: Some(group(&trigger_id, "trigger-owned")),
+            gates: BTreeMap::from([(gate_id.clone(), group(&gate_id, "gate-owned"))]),
+        };
+        let encoded = encode_context_archive_bundle(&bundle).unwrap();
+        let hydrated = replay_run_context(&encoded).unwrap();
+
+        assert_eq!(hydrated.len(), 1);
+        assert_eq!(hydrated[0].key, format!("{run_id}/run-owned"));
+        assert!(hydrated
+            .iter()
+            .all(|entry| !entry.key.starts_with(&trigger_id) && !entry.key.starts_with(&gate_id)));
     }
 }

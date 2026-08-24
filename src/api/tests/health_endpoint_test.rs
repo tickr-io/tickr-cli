@@ -1138,6 +1138,11 @@ fn lite_formation_health() -> ResolvedFormationHealth {
             "tickr.scope-store.sqlite",
         ),
         (
+            HealthCoordinationRole::ScopeReader,
+            HealthRoleImplementation::LocalSqlite,
+            "tickr.scope-reader.sqlite-query-only",
+        ),
+        (
             HealthCoordinationRole::IngressIdempotencyStore,
             HealthRoleImplementation::Disabled,
             "tickr.ingress-idempotency.disabled",
@@ -1235,7 +1240,7 @@ fn test_console_asset(path: &str) -> Option<ConsoleAsset> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_lite_health_reports_ready_degraded_unready_failure_and_reconnect_states() {
-    let (directory, _url, repositories) = migrated_sqlite_repository().await;
+    let (_directory, _url, repositories) = migrated_sqlite_repository().await;
     let (control_plane_url, control_plane_state) = spawn_mutable_control_plane().await;
     let control_plane = Arc::new(
         ControlPlaneClient::new(
@@ -1368,7 +1373,7 @@ async fn live_lite_health_reports_ready_degraded_unready_failure_and_reconnect_s
     assert_eq!(healthy["executors"]["observed_executors"], 1);
     assert_eq!(healthy["executors"]["configured_process_slots"], 4);
     assert_eq!(healthy["executors"]["in_flight_count"], 0);
-    assert_eq!(healthy["formation"]["roles"].as_array().unwrap().len(), 13);
+    assert_eq!(healthy["formation"]["roles"].as_array().unwrap().len(), 14);
     assert_eq!(healthy["event_pull"]["status"], "healthy");
     assert_eq!(healthy["event_pull"]["fetched"], 0);
     assert_eq!(healthy["event_pull"]["inserted"], 0);

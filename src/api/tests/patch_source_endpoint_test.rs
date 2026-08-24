@@ -3,7 +3,7 @@
 //!
 //! The read path returns a Patch's retained source exactly as submitted
 //! (Nickel or JSON), alongside the `applied_version` that joins it to the
-//! server-side applied-patch effect. `None` only for an unknown `patch_id`.
+//! server-side applied-Patch effect. `None` means an unknown `patch_key`.
 //!
 //! Requires Docker. Skipped automatically when Docker isn't available.
 
@@ -99,9 +99,10 @@ async fn read_path_returns_retained_source() -> Result<(), Box<dyn std::error::E
     .await;
 
     let external = repository
-        .patch_source(external_id)
+        .patch_source(external_key)
         .await?
-        .expect("external patch source");
+        .expect("external Patch source by patch_key");
+    assert_eq!(external.patch_key, external_key);
     let external_source = external.source.expect("retained source");
     assert_eq!(external_source.text, nickel);
     assert_eq!(external_source.format, PatchSourceFormat::Nickel);
@@ -109,17 +110,22 @@ async fn read_path_returns_retained_source() -> Result<(), Box<dyn std::error::E
     assert_eq!(external.workflow_instance_id, wi);
 
     let self_patch = repository
-        .patch_source(self_id)
+        .patch_source(self_key)
         .await?
-        .expect("self patch source");
+        .expect("self-Patch source by patch_key");
+    assert_eq!(self_patch.patch_key, self_key);
     let self_source = self_patch.source.expect("retained source");
     assert_eq!(self_source.text, json);
     assert_eq!(self_source.format, PatchSourceFormat::Json);
     assert_eq!(self_patch.applied_version, Some(10));
 
     assert!(
+        repository.patch_source(external_id).await?.is_none(),
+        "patch_id is not an authored-source lookup alias"
+    );
+    assert!(
         repository.patch_source(Uuid::new_v4()).await?.is_none(),
-        "unknown patch_id resolves to None"
+        "unknown patch_key resolves to None"
     );
     Ok(())
 }

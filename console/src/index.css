@@ -133,14 +133,14 @@
 .io-secret { background: hsl(var(--destructive) / .08); color: hsl(var(--destructive)); }
 .io-emit { background: hsl(var(--warning) / .12); color: hsl(var(--warning)); }
 .pre { max-height: 460px; overflow: auto; border-radius: 6px; background: hsl(var(--muted) / .4); padding: 16px; font-size: 12px; line-height: 1.6; font-family: var(--font-mono); white-space: pre-wrap; margin: 0; }
-.ncl-src { max-height: 460px; }
-.ncl-src code { font-family: var(--font-mono); background: none; padding: 0; }
-.ncl-src .hljs-keyword, .ncl-src .hljs-built_in { color: hsl(var(--primary)); font-weight: 500; }
-.ncl-src .hljs-string { color: hsl(var(--success)); }
-.ncl-src .hljs-comment { color: hsl(var(--muted-foreground)); font-style: italic; }
-.ncl-src .hljs-number, .ncl-src .hljs-literal { color: hsl(var(--info)); }
-.ncl-src .hljs-attr, .ncl-src .hljs-name { color: hsl(var(--foreground)); }
-.ncl-src .hljs-meta, .ncl-src .hljs-symbol { color: hsl(var(--warning)); }
+.source-code { max-height: 460px; }
+.source-code code { font-family: var(--font-mono); background: none; padding: 0; }
+.source-code .hljs-keyword, .source-code .hljs-built_in { color: hsl(var(--primary)); font-weight: 500; }
+.source-code .hljs-string { color: hsl(var(--success)); }
+.source-code .hljs-comment { color: hsl(var(--muted-foreground)); font-style: italic; }
+.source-code .hljs-number, .source-code .hljs-literal { color: hsl(var(--info)); }
+.source-code .hljs-attr, .source-code .hljs-name { color: hsl(var(--foreground)); }
+.source-code .hljs-meta, .source-code .hljs-symbol { color: hsl(var(--warning)); }
 
 /* hypergraph (static task graph) */
 .hg-viewport {
@@ -415,6 +415,27 @@
 
 /* Patch-history timeline: pristine baseline followed by applied versions.
    Selected versions paint their stored graph plus the neutral Patch marker. */
+/* Canonical Patch marker: a neutral stitched HyperEdge, never a status hue.
+   Geometry stays crisp at the 12–16px rail and graph scale. */
+.patch-marker-glyph { display: inline-flex; align-items: center; gap: 2px; height: 16px; color: hsl(var(--foreground) / .76); font-family: var(--font-mono); line-height: 1; white-space: nowrap; }
+.patch-marker-line { width: 12px; height: 0; border-top: 1.5px solid currentColor; }
+.patch-marker-seam { display: inline-flex; align-items: center; justify-content: center; width: 8px; height: 12px; border: 1px solid currentColor; border-radius: 2px; background: hsl(var(--card)); }
+.patch-marker-stitch { width: 0; height: 8px; border-left: 1.5px dashed currentColor; }
+.patch-marker-version { margin-left: 2px; color: inherit; font-size: 10px; font-weight: 650; letter-spacing: .01em; }
+.patch-marker-glyph.is-outgoing { opacity: .48; }
+.patch-marker-glyph.is-outgoing .patch-marker-line { border-top-style: dashed; }
+.patch-marker-glyph.is-outgoing .patch-marker-seam { border-style: dashed; }
+.instance-version-baseline { display: inline-flex; align-items: center; gap: 2px; height: 16px; color: hsl(var(--muted-foreground)); font-family: var(--font-mono); line-height: 1; white-space: nowrap; }
+.instance-version-baseline-line { width: 28px; height: 0; border-top: 1.5px solid currentColor; }
+.instance-version-baseline-origin { width: 5px; height: 5px; margin-left: -18px; margin-right: 11px; border-radius: 9999px; background: currentColor; }
+.hg-patch-marker { position: absolute; z-index: 6; display: inline-flex; align-items: center; min-width: 0; padding: 1px 3px; transform: translate(-50%, -50%); border: 1px solid hsl(var(--border)); border-radius: 4px; background: hsl(var(--card) / .96); color: hsl(var(--foreground)); cursor: pointer; box-shadow: 0 1px 2px rgb(0 0 0 / .08); }
+.hg-patch-marker:hover { border-color: hsl(var(--foreground) / .45); }
+.hg-patch-marker:focus-visible { outline: 2px solid hsl(var(--primary)); outline-offset: 2px; }
+.hg-patch-marker.is-outgoing { border-style: dashed; opacity: .62; }
+
+/* Patch-history timeline (evolution navigator): a discrete row of version pills
+   — the pristine baseline, then one per applied patch. Selecting one drives the
+   graph's stored-snapshot render + delta wash and the code tab's focus. */
 .hg-timeline { display: flex; flex-wrap: wrap; align-items: stretch; gap: 4px; margin-bottom: 16px; }
 .hg-tl-seg { display: inline-flex; align-items: center; gap: 4px; }
 .hg-tl-arrow { color: hsl(var(--muted-foreground) / .6); font-size: 13px; user-select: none; }
@@ -436,3 +457,12 @@
    unavailable state for those rows rather than reconstructing by Patch replay. */
 .hg-pristine-note { padding: 24px 16px; border: 1px dashed hsl(var(--border)); border-radius: 8px; background: hsl(var(--muted) / .2); color: hsl(var(--muted-foreground)); font-size: 13px; line-height: 1.5; }
 .hg-badgewrap.preview .hg-gate { box-shadow: 0 0 0 2px hsl(var(--foreground) / .28); }
+
+/* A retained topology with no complete lifetime record stays visible but
+   carries an explicit, non-status notice. */
+.hg-lifecycle-note { margin-bottom: 12px; padding: 10px 12px; border: 1px dashed hsl(var(--border)); border-radius: 7px; background: hsl(var(--muted) / .2); color: hsl(var(--muted-foreground)); font-size: 12px; }
+
+/* Later activity is an offset neutral echo, never the state hue of the selected
+   version and never the hatched/dashed full-node grammar of a grounded ghost. */
+.hg-after-version { position: absolute; top: 3px; right: 4px; z-index: 2; display: inline-flex; align-items: center; height: 14px; padding: 0 4px; border: 1px dashed hsl(var(--muted-foreground) / .55); border-radius: 3px; background: hsl(var(--card) / .9); color: hsl(var(--muted-foreground)); font-family: var(--font-mono); font-size: 8px; font-weight: 600; line-height: 1; opacity: .68; pointer-events: none; }
+.hg-leg-after { width: 14px; height: 9px; border: 1px dashed hsl(var(--muted-foreground) / .55); border-radius: 2px; background: hsl(var(--muted) / .25); opacity: .68; transform: translate(2px, -1px); }

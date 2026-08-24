@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tickr_executor::local_pickup::ExecutorFleetStatus;
 use tickr_executor::log_stream::{AllNatsLogStreamProvider, LogStreamProvider};
+use tickr_migrations::scope_repository::ScopeReader;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -73,12 +74,17 @@ pub async fn run_api_with_selected_fleet_status(
     nats: Option<async_nats::Client>,
     executor_fleet: Arc<dyn ExecutorFleetStatus>,
 ) -> Result<()> {
+    let scope_reader: Arc<dyn ScopeReader> = match nats.as_ref() {
+        Some(client) => Arc::new(http::ctx_reader::NatsScopeReader::new(client.clone())),
+        None => repositories.clone(),
+    };
     run_api_with_runtime_readiness(
         shutdown_token,
         repositories,
         command_bus,
         log_streams,
         nats,
+        scope_reader,
         executor_fleet,
         None,
         None,
@@ -92,6 +98,7 @@ pub async fn run_api_with_runtime_readiness(
     command_bus: CommandBus,
     log_streams: Arc<dyn LogStreamProvider>,
     nats: Option<async_nats::Client>,
+    scope_reader: Arc<dyn ScopeReader>,
     executor_fleet: Arc<dyn ExecutorFleetStatus>,
     readiness: Option<http::routes::FormationReadiness>,
     diagnostics: Option<http::routes::FormationDiagnostics>,
@@ -107,6 +114,7 @@ pub async fn run_api_with_runtime_readiness(
             nats,
             log_streams,
             http_repositories,
+            scope_reader,
             command_bus,
             executor_fleet,
             readiness,

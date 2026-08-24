@@ -751,6 +751,7 @@ fn role_name(value: CoordinationRole) -> &'static str {
         CoordinationRole::LifecycleWork => "lifecycle-work",
         CoordinationRole::LogStaging => "log-staging",
         CoordinationRole::ScopeStore => "scope-store",
+        CoordinationRole::ScopeReader => "scope-reader",
         CoordinationRole::IngressIdempotencyStore => "ingress-idempotency-store",
         CoordinationRole::LivenessWatchdog => "liveness-watchdog",
         CoordinationRole::SignalAppliedNotifier => "signal-applied-notifier",
@@ -804,6 +805,7 @@ mod tests {
             CoordinationRole::LifecycleWork => "tickr:{namespace}:lifecycle-work:records:*",
             CoordinationRole::LogStaging => "tickr:{namespace}:log-staging:records:*",
             CoordinationRole::ScopeStore => "tickr:{namespace}:scope-store:records:*",
+            CoordinationRole::ScopeReader => "tickr:{namespace}:scope-store:scopes:*",
             CoordinationRole::IngressIdempotencyStore => {
                 "tickr:{namespace}:ingress-idempotency-store:records:*"
             }

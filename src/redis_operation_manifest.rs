@@ -214,10 +214,15 @@ impl RedisOperationManifest {
         }
 
         let expected_prefix = format!("tickr:{{namespace}}:{}:", role_name(role));
+        let reader_prefix = "tickr:{namespace}:scope-store:";
         if key_patterns
             .iter()
             .chain(channel_patterns.iter())
-            .any(|pattern| !valid_namespace_pattern(pattern, &expected_prefix))
+            .any(|pattern| {
+                !valid_namespace_pattern(pattern, &expected_prefix)
+                    && !(role == CoordinationRole::ScopeReader
+                        && valid_namespace_pattern(pattern, reader_prefix))
+            })
             || key_patterns.is_empty() && channel_patterns.is_empty()
         {
             return Err(RedisOperationManifestError::new(
@@ -254,7 +259,10 @@ impl RedisOperationManifest {
             match forbidden.target {
                 RedisForbiddenTarget::CoordinationRole(target_role) => {
                     has_cross_role_probe = true;
-                    if target_role == role || !operation_is_registered(forbidden.operation) {
+                    if target_role == role
+                        || (!operation_is_registered(forbidden.operation)
+                            && role != CoordinationRole::ScopeReader)
+                    {
                         return Err(RedisOperationManifestError::new(
                             RedisOperationManifestFailure::CrossRoleManifest,
                         ));
@@ -633,6 +641,7 @@ fn role_name(role: CoordinationRole) -> &'static str {
         CoordinationRole::LifecycleWork => "lifecycle-work",
         CoordinationRole::LogStaging => "log-staging",
         CoordinationRole::ScopeStore => "scope-store",
+        CoordinationRole::ScopeReader => "scope-reader",
         CoordinationRole::IngressIdempotencyStore => "ingress-idempotency-store",
         CoordinationRole::LivenessWatchdog => "liveness-watchdog",
         CoordinationRole::SignalAppliedNotifier => "signal-applied-notifier",
@@ -735,6 +744,7 @@ mod tests {
             CoordinationRole::LifecycleWork => "tickr:{namespace}:lifecycle-work:records:*",
             CoordinationRole::LogStaging => "tickr:{namespace}:log-staging:records:*",
             CoordinationRole::ScopeStore => "tickr:{namespace}:scope-store:records:*",
+            CoordinationRole::ScopeReader => "tickr:{namespace}:scope-store:scopes:*",
             CoordinationRole::IngressIdempotencyStore => {
                 "tickr:{namespace}:ingress-idempotency-store:records:*"
             }

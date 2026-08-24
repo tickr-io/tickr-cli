@@ -35,6 +35,8 @@ pub(crate) struct InstanceSnapshotDoc {
     version: Option<u32>,
     applied_patches: Option<Vec<AppliedPatchViewDoc>>,
     version_snapshots: Option<HashMap<u32, SnapshotGraphDoc>>,
+    version_closures: Option<HashMap<u32, InstanceVersionClosureDoc>>,
+    lifetime_evidence_availability: Option<String>,
 }
 
 #[derive(ToSchema)]
@@ -193,6 +195,16 @@ pub(crate) struct AppliedPatchViewDoc {
 }
 
 #[derive(ToSchema)]
+#[schema(as = InstanceVersionClosure)]
+pub(crate) struct InstanceVersionClosureDoc {
+    graph: SnapshotGraphDoc,
+    patch_key: String,
+    resulting_version: u32,
+    applied_at: String,
+    task_transition_boundaries: HashMap<String, u32>,
+}
+
+#[derive(ToSchema)]
 #[schema(as = PatchOpView)]
 pub(crate) struct PatchOpViewDoc {
     op: String,
@@ -205,11 +217,11 @@ pub(crate) struct PatchOpViewDoc {
 #[derive(ToSchema)]
 #[schema(as = PatchSource)]
 pub(crate) struct PatchSourceDoc {
-    patch_id: String,
+    patch_key: String,
     workflow_instance_id: String,
     workflow_instance_code: String,
-    source: String,
-    source_format: String,
+    source: Option<String>,
+    source_format: Option<String>,
     applied_version: Option<i64>,
 }
 

@@ -95,7 +95,7 @@ async fn relay_failure_and_redelivery_preserve_one_sqlite_ingress_row() {
     let status = reader.patch_status(patch_id).await.unwrap().unwrap();
     assert_eq!(status.status.as_str(), "Validating");
     let retained = reader
-        .patch_source(patch_id)
+        .patch_source(patch_key(workflow_instance_id, patch_id))
         .await
         .unwrap()
         .unwrap()

@@ -135,6 +135,7 @@ fn lite_health_descriptor(
                 CoordinationRole::LifecycleWork => HealthCoordinationRole::LifecycleWork,
                 CoordinationRole::LogStaging => HealthCoordinationRole::LogStaging,
                 CoordinationRole::ScopeStore => HealthCoordinationRole::ScopeStore,
+                CoordinationRole::ScopeReader => HealthCoordinationRole::ScopeReader,
                 CoordinationRole::IngressIdempotencyStore => {
                     HealthCoordinationRole::IngressIdempotencyStore
                 }

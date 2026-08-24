@@ -54,7 +54,7 @@ use uuid::Uuid;
 use crate::system_tasks::compaction_receiver::{
     cleanup_ctx_scope, open_nats_scope_reader, persist_compaction_projection_with_scope,
     persist_compaction_projection_with_selected_scope, seal_ctx_scope,
-    terminal_archive_matches_projection_with_scope, CompactionScopeSnapshot,
+    terminal_archive_matches_projection_with_scope, CompactionContextSnapshot,
     CompactionScopeSnapshotReader, RoleCompactionScopeSnapshotReader,
 };
 use crate::system_tasks::log_uploader::{
@@ -198,7 +198,7 @@ struct CompactionSeal {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct SelectedCompactionSeal {
-    scope: CompactionScopeSnapshot,
+    scope: CompactionContextSnapshot,
     logs: Vec<LogSeal>,
     compaction: CompactionSeal,
 }
@@ -1548,12 +1548,13 @@ async fn cleanup_selected_one(
     let scope_id = completion
         .selected_seal
         .scope
+        .run
         .scope_id
-        .ok_or_else(|| anyhow!("selected ScopeStore seal has no stable scope identity"))?;
+        .ok_or_else(|| anyhow!("selected ScopeStore seal has no stable run-scope identity"))?;
     scope_store
         .record_verified_archive_commit(
             scope_id,
-            &completion.selected_seal.scope.digest,
+            &completion.selected_seal.scope.run.digest,
             &completion.archive_identity,
             Utc::now(),
         )
@@ -1563,7 +1564,7 @@ async fn cleanup_selected_one(
     scope_store
         .cleanup_after_verified_archive_commit(
             scope_id,
-            &completion.selected_seal.scope.digest,
+            &completion.selected_seal.scope.run.digest,
             &completion.archive_identity,
             Utc::now(),
         )

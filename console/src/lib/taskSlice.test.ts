@@ -199,9 +199,28 @@ function ctxEntry(name: string, value: unknown, producer = 'extract'): CtxEntry 
 function ctxFixture(): InstanceContext {
   return {
     storage: 'live',
-    run: [ctxEntry('rows', 42), ctxEntry('api_token', null), ctxEntry('region', 'eu-west-1')],
-    trigger: [ctxEntry('order_id', 'C-123', 'signal sig-1')],
-    gates: [{ signal_id: 'sig-9', entries: [ctxEntry('approver', 'kim', 'wakeup sig-9')] }],
+    run: {
+      availability: 'available',
+      complete: true,
+      entries: [
+        ctxEntry('rows', 42),
+        ctxEntry('api_token', null),
+        ctxEntry('region', 'eu-west-1'),
+      ],
+    },
+    trigger: {
+      availability: 'available',
+      complete: true,
+      entries: [ctxEntry('order_id', 'C-123', 'signal sig-1')],
+    },
+    gates: [
+      {
+        signal_id: 'sig-9',
+        availability: 'available',
+        complete: true,
+        entries: [ctxEntry('approver', 'kim', 'wakeup sig-9')],
+      },
+    ],
   } as InstanceContext;
 }
 

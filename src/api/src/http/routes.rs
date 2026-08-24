@@ -238,6 +238,7 @@ pub struct AppState {
     nats: Option<Arc<Client>>,
     command_bus: CommandBus,
     repositories: Arc<tickr_migrations::backend::ReadOnlyRepositoryBundle>,
+    scope_reader: Arc<dyn tickr_migrations::scope_repository::ScopeReader>,
     // HTTP client to the Control plane's HTTP subquery channel for live-state
     // reads. Separate from the Conductor relay so UI query load cannot
     // head-of-line block system communication.
@@ -1694,15 +1695,10 @@ fn satisfied_gate_signal_ids(archived: &tickr_proto::instance::ArchivedInstance)
     ids
 }
 
-/// Handler for `GET /api/workflows/instances/{id}/context` — the run's
-/// tickr-ctx scope in run / trigger / gate groupings (the Context tab).
+/// Handler for `GET /api/workflows/instances/{id}/context`.
 ///
-/// Archive-first like the snapshot: archived instances read the compaction
-/// enrichment from `workflow_run_info`; live instances read the tenant's
-/// NATS KV directly, read-only (the ctx KV reader). Both paths classify
-/// through the same pure grouping function. A missing scope is an empty
-/// grouping; a KV connection failure is a 503 — "no values" and "ctx store
-/// unreachable" stay distinguishable.
+/// Archive-first preserves terminal handoff atomicity. Live lookup receives a
+/// formation-selected ScopeReader, never a ScopeStore or repository writer.
 #[utoipa::path(summary = "API operation", description = "Public HTTP operation.", get, path = "/api/workflows/instances/{id}/context", responses((status = 200, body = super::ctx_reader::InstanceContextResponse), (status = 400), (status = 404), (status = 500), (status = 503)))]
 async fn get_instance_context_handler(
     Path(instance_id): Path<String>,
@@ -1719,59 +1715,54 @@ async fn get_instance_context_handler(
         }
     };
 
-    // 1. Archive first: one repository detail read returns the projection and
-    //    its linked run enrichment.
     match state.repositories.archived_workflow_detail(id).await {
         Ok(Some(detail)) => {
             let archived = detail.instance;
-            let enrichment = detail
-                .run_info
-                .map(|run_info| run_info.ctx_envelope)
-                .unwrap_or(serde_json::Value::Array(Vec::new()));
-            let entries = super::ctx_reader::entries_from_enrichment(&enrichment);
-            // The originating (trigger) signal id and the satisfied gate ids are
-            // read from the archive projection's trigger provenance and
-            // per-gate state, matching the live snapshot fields.
-            let trigger_sid = archived
+            let trigger_signal_id = archived
                 .triggered_by
                 .as_ref()
-                .and_then(|p| p.signal_id.clone());
-            let gate_sids = satisfied_gate_signal_ids(&archived);
-            let groups = super::ctx_reader::classify_entries(
-                &entries,
+                .and_then(|provenance| provenance.signal_id.as_deref());
+            let gate_signal_ids = satisfied_gate_signal_ids(&archived);
+            let enrichment = detail
+                .run_info
+                .as_ref()
+                .map(|run_info| &run_info.ctx_envelope);
+            return match super::ctx_reader::read_archived_context(
+                enrichment,
                 &id.to_string(),
-                trigger_sid.as_deref(),
-                &gate_sids,
-            );
-            return (
-                StatusCode::OK,
-                Json(super::ctx_reader::InstanceContextResponse {
-                    storage: "archived".to_string(),
-                    run: groups.run,
-                    trigger: groups.trigger,
-                    gates: groups.gates,
-                }),
-            )
-                .into_response();
+                trigger_signal_id,
+                &gate_signal_ids,
+            ) {
+                Ok(groups) => (
+                    StatusCode::OK,
+                    Json(super::ctx_reader::InstanceContextResponse {
+                        storage: "archived".to_owned(),
+                        run: groups.run,
+                        trigger: groups.trigger,
+                        gates: groups.gates,
+                    }),
+                )
+                    .into_response(),
+                Err(error) => context_error_response(id, error),
+            };
         }
         Ok(None) => { /* fall through to live */ }
-        Err(e) => {
+        Err(error) => {
             eprintln!(
                 "get_instance_context_handler: archive lookup failed for {} ({}): {}",
                 id,
                 typed_code("WI", id),
-                e
+                error
             );
             return public_http_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("archive lookup: {e}"),
+                format!("archive lookup: {error}"),
             );
         }
     }
 
-    // 2. Live: learn the scope ids from the live snapshot, then read the KV.
     let snapshot = match state.control_plane.get_workflow_instance(id).await {
-        Ok(s) => s,
+        Ok(snapshot) => snapshot,
         Err(super::control_plane_client::ControlPlaneClientError::NotFound) => {
             return (
                 StatusCode::NOT_FOUND,
@@ -1779,75 +1770,83 @@ async fn get_instance_context_handler(
             )
                 .into_response();
         }
-        Err(e) => {
+        Err(error) => {
             eprintln!(
-                "get_instance_context_handler: live store failed for {id} ({}): {e}",
+                "get_instance_context_handler: live store failed for {id} ({}): {error}",
                 typed_code("WI", id)
             );
             return public_http_error(
                 StatusCode::SERVICE_UNAVAILABLE,
-                format!("live store unreachable: {e}"),
+                format!("live store unreachable: {error}"),
             );
         }
     };
-
-    let trigger_sid = snapshot
+    let trigger_signal_id = match snapshot
         .triggered_by
         .as_ref()
-        .and_then(|p| p.signal_id.clone());
+        .and_then(|provenance| provenance.signal_id.as_deref())
+        .map(uuid::Uuid::parse_str)
+        .transpose()
+    {
+        Ok(identity) => identity,
+        Err(error) => {
+            return public_http_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("live trigger signal identity is invalid: {error}"),
+            );
+        }
+    };
     let nil = uuid::Uuid::nil().to_string();
-    // The instance-graph gate rendering reads the proto snapshot's per-gate
-    // state directly (`state` is the rendered token, `signal_id` the satisfied
-    // lineage) — no server `GateState` is matched on the live-read path.
-    let mut gate_sids: Vec<String> = snapshot
+    let gate_signal_ids = snapshot
         .graph
         .iter()
-        .flat_map(|g| g.edges.iter())
-        .flat_map(|e| e.gates.iter())
-        .filter(|g| g.state == "Satisfied")
-        .filter_map(|g| g.signal_id.clone())
-        .filter(|sid| sid != &nil)
-        .collect();
-    gate_sids.sort();
-    gate_sids.dedup();
-
-    let mut prefixes = vec![id.to_string()];
-    if let Some(sid) = &trigger_sid {
-        prefixes.push(sid.clone());
-    }
-    prefixes.extend(gate_sids.iter().cloned());
-
-    let Some(nats) = state.nats.as_deref() else {
-        return public_http_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "live context is not available until the local scope projection is composed",
-        );
-    };
-    match super::ctx_reader::read_live_entries(nats, &prefixes).await {
-        Ok(entries) => {
-            let groups = super::ctx_reader::classify_entries(
-                &entries,
-                &id.to_string(),
-                trigger_sid.as_deref(),
-                &gate_sids,
+        .flat_map(|graph| graph.edges.iter())
+        .flat_map(|edge| edge.gates.iter())
+        .filter(|gate| gate.state == "Satisfied")
+        .filter_map(|gate| gate.signal_id.as_deref())
+        .filter(|identity| *identity != nil)
+        .map(uuid::Uuid::parse_str)
+        .collect::<Result<std::collections::BTreeSet<_>, _>>();
+    let gate_signal_ids = match gate_signal_ids {
+        Ok(identities) => identities.into_iter().collect::<Vec<_>>(),
+        Err(error) => {
+            return public_http_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("live gate signal identity is invalid: {error}"),
             );
-            (
-                StatusCode::OK,
-                Json(super::ctx_reader::InstanceContextResponse {
-                    storage: "live".to_string(),
-                    run: groups.run,
-                    trigger: groups.trigger,
-                    gates: groups.gates,
-                }),
-            )
-                .into_response()
         }
-        Err(e) => {
-            eprintln!(
-                "get_instance_context_handler: live context read failed for {id} ({}): {e}",
-                typed_code("WI", id)
-            );
-            public_http_error(StatusCode::SERVICE_UNAVAILABLE, e.to_string())
+    };
+
+    match super::ctx_reader::read_live_context(
+        state.scope_reader.as_ref(),
+        id,
+        trigger_signal_id,
+        &gate_signal_ids,
+    )
+    .await
+    {
+        Ok(groups) => (
+            StatusCode::OK,
+            Json(super::ctx_reader::InstanceContextResponse {
+                storage: "live".to_owned(),
+                run: groups.run,
+                trigger: groups.trigger,
+                gates: groups.gates,
+            }),
+        )
+            .into_response(),
+        Err(error) => context_error_response(id, error),
+    }
+}
+
+fn context_error_response(id: Uuid, error: super::ctx_reader::CtxReadError) -> Response {
+    eprintln!("get_instance_context_handler: Context read failed for {id}: {error}");
+    match error {
+        super::ctx_reader::CtxReadError::Unavailable(message) => {
+            public_http_error(StatusCode::SERVICE_UNAVAILABLE, message)
+        }
+        super::ctx_reader::CtxReadError::CorruptStoredValue(message) => {
+            public_http_error(StatusCode::INTERNAL_SERVER_ERROR, message)
         }
     }
 }
@@ -2588,24 +2587,35 @@ async fn get_patch_status_handler(
     }
 }
 
-/// `GET /api/patches/{patch_id}/source` — the Patch's retained authored source,
-/// exactly as submitted (Nickel for an external patch, the JSON document for a
-/// self-patch). The code tab fetches this and renders it beside the workflow's
-/// Nickel and the server's lowered effect; `applied_version` joins the source
-/// to that effect by patch/version. 404 for an unknown `patch_id`.
-#[utoipa::path(summary = "API operation", description = "Public HTTP operation.", get, path = "/api/patches/{patch_id}/source", responses((status = 200, body = super::openapi::PatchSourceDoc), (status = 400), (status = 404), (status = 500)))]
+/// `GET /api/patches/{patch_key}/source` — Patch's retained authored source,
+/// exactly as submitted (Nickel for an external Patch, JSON for a self-Patch).
+/// The stable `patch_key` is the same identity carried by `AppliedPatchView`;
+/// `patch_id` is deliberately not accepted on this authored-history path.
+#[utoipa::path(
+    summary = "API operation",
+    description = "Public HTTP operation.",
+    get,
+    path = "/api/patches/{patch_key}/source",
+    responses(
+        (status = 200, body = super::openapi::PatchSourceDoc),
+        (status = 400),
+        (status = 404),
+        (status = 500)
+    )
+)]
 async fn get_patch_source_handler(
     State(state): State<Arc<AppState>>,
-    Path(patch_id): Path<String>,
+    Path(patch_key): Path<String>,
 ) -> Response {
-    let Ok(id) = Uuid::parse_str(&patch_id) else {
+    let Ok(key) = Uuid::parse_str(&patch_key) else {
         return (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "invalid patch_id"})),
+            Json(serde_json::json!({"error": "invalid patch_key"})),
         )
             .into_response();
     };
-    match state.repositories.patch_source(id).await {
+
+    match state.repositories.patch_source(key).await {
         Ok(Some(row)) => {
             let (source, source_format) = match row.source {
                 Some(source) => (Some(source.text), Some(source.format.as_str().to_owned())),
@@ -2614,7 +2624,7 @@ async fn get_patch_source_handler(
             (
                 StatusCode::OK,
                 Json(serde_json::json!({
-                    "patch_id": row.patch_id,
+                    "patch_key": row.patch_key,
                     "workflow_instance_id": row.workflow_instance_id,
                     "workflow_instance_code": typed_code("WI", row.workflow_instance_id),
                     "source": source,
@@ -2626,11 +2636,11 @@ async fn get_patch_source_handler(
         }
         Ok(None) => (
             StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "no patch with that id"})),
+            Json(serde_json::json!({"error": "no patch with key"})),
         )
             .into_response(),
         Err(e) => {
-            eprintln!("get_patch_source_handler: read failed for {id}: {e}");
+            eprintln!("get_patch_source_handler: read failed for {key}: {e}");
             public_http_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("patch source read failed: {e}"),
@@ -5083,10 +5093,18 @@ pub fn build_app_state_with_fleet_status(
     logs: Arc<super::logs_resolver::LogsResolver>,
     executor_fleet: Arc<dyn tickr_executor::local_pickup::ExecutorFleetStatus>,
 ) -> Arc<AppState> {
+    let scope_reader: Arc<dyn tickr_migrations::scope_repository::ScopeReader> = match nats.as_ref()
+    {
+        Some(client) => Arc::new(super::ctx_reader::NatsScopeReader::new(
+            client.as_ref().clone(),
+        )),
+        None => repositories.clone(),
+    };
     build_app_state_with_runtime_readiness(
         nats,
         command_bus,
         repositories,
+        scope_reader,
         control_plane,
         logs,
         executor_fleet,
@@ -5099,6 +5117,7 @@ pub fn build_app_state_with_runtime_readiness(
     nats: Option<Arc<Client>>,
     command_bus: CommandBus,
     repositories: Arc<tickr_migrations::backend::ReadOnlyRepositoryBundle>,
+    scope_reader: Arc<dyn tickr_migrations::scope_repository::ScopeReader>,
     control_plane: Arc<super::control_plane_client::ControlPlaneClient>,
     logs: Arc<super::logs_resolver::LogsResolver>,
     executor_fleet: Arc<dyn tickr_executor::local_pickup::ExecutorFleetStatus>,
@@ -5109,6 +5128,7 @@ pub fn build_app_state_with_runtime_readiness(
         nats,
         command_bus,
         repositories,
+        scope_reader,
         control_plane,
         logs,
         deadlines: CommandDeadlines::default(),
@@ -5137,7 +5157,8 @@ pub fn build_lite_app_state(
     Arc::new(AppState {
         nats: None,
         command_bus,
-        repositories,
+        repositories: repositories.clone(),
+        scope_reader: repositories.clone(),
         control_plane,
         logs,
         deadlines: CommandDeadlines::default(),
@@ -5219,11 +5240,17 @@ pub async fn start_http_server_with_fleet_status(
     command_bus: CommandBus,
     executor_fleet: Arc<dyn tickr_executor::local_pickup::ExecutorFleetStatus>,
 ) -> Result<()> {
+    let scope_reader: Arc<dyn tickr_migrations::scope_repository::ScopeReader> = match nats.as_ref()
+    {
+        Some(client) => Arc::new(super::ctx_reader::NatsScopeReader::new(client.clone())),
+        None => repositories.clone(),
+    };
     start_http_server_with_runtime_readiness(
         shutdown_rx,
         nats,
         log_streams,
         repositories,
+        scope_reader,
         command_bus,
         executor_fleet,
         None,
@@ -5238,6 +5265,7 @@ pub async fn start_http_server_with_runtime_readiness(
     nats: Option<Client>,
     log_streams: Arc<dyn LogStreamProvider>,
     repositories: Arc<tickr_migrations::backend::ReadOnlyRepositoryBundle>,
+    scope_reader: Arc<dyn tickr_migrations::scope_repository::ScopeReader>,
     command_bus: CommandBus,
     executor_fleet: Arc<dyn tickr_executor::local_pickup::ExecutorFleetStatus>,
     readiness: Option<FormationReadiness>,
@@ -5253,6 +5281,7 @@ pub async fn start_http_server_with_runtime_readiness(
         nats.map(Arc::new),
         command_bus,
         repositories,
+        scope_reader,
         control_plane,
         logs,
         executor_fleet,

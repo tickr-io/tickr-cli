@@ -1,14 +1,15 @@
 import { describe, it, expect, vi } from 'vitest';
 import { act, render, fireEvent, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import { InstanceGraphTab } from './InstanceGraphTab';
 import type { InstanceSnapshot } from '@/api/client';
 
-// The tab navigates on node click, so every render needs a router context.
+// The tab navigates on node activation, so every render needs a router context.
 const renderTab = (snapshot: InstanceSnapshot) =>
   render(<InstanceGraphTab snapshot={snapshot} />, { wrapper: MemoryRouter });
 
-// Surfaces the live router path so a click's navigation is observable.
+// Surfaces the live router path so navigation is observable.
 function LocationProbe() {
   return <div data-testid="loc">{useLocation().pathname}</div>;
 }
@@ -94,11 +95,22 @@ function fixture(): InstanceSnapshot {
     graph: {
       start: 'n-start',
       end: 'n-end',
-      nodes: ids.map((id) => ({ id, kind: 'task', ground: 'pending', grounded_at: null })),
+      nodes: ids.map((id) => ({
+        id,
+        kind: 'task',
+        ground: 'pending',
+        grounded_at: null,
+      })),
       edges: [
-        { id: 'ae', sources: ['A'], targets: ['E'], kind: 'data', gates: [] }, // frontier
+        { id: 'ae', sources: ['A'], targets: ['E'], kind: 'data', gates: [] },
         { id: 'ab', sources: ['A'], targets: ['B'], kind: 'data', gates: [] },
-        { id: 'bc', sources: ['B'], targets: ['C'], kind: 'data', gates: [mkSignalGate('Dispatched')] },
+        {
+          id: 'bc',
+          sources: ['B'],
+          targets: ['C'],
+          kind: 'data',
+          gates: [mkSignalGate('Dispatched')],
+        },
         { id: 'cd', sources: ['C'], targets: ['D'], kind: 'data', gates: [] },
       ],
     },
@@ -116,6 +128,24 @@ function fixture(): InstanceSnapshot {
 
 function versionedFixture(): InstanceSnapshot {
   const snapshot = fixture();
+  const taskA = snapshot.task_instances.find((task) => task.id === 'ti-a')!;
+  taskA.state = 'Completed';
+  taskA.started_at = '2026-08-23T11:00:00Z';
+  taskA.completed_at = '2026-08-23T13:00:00Z';
+  taskA.transitions = [
+    { from: 'Assigned', to: 'Running', at: '2026-08-23T11:00:00Z' },
+    { from: 'Running', to: 'Completed', at: '2026-08-23T13:00:00Z' },
+  ];
+  snapshot.task_instances.push({
+    ...mkTi('ti-e', 'E', 'Completed'),
+    started_at: '2026-08-23T13:05:00Z',
+    completed_at: '2026-08-23T13:10:00Z',
+    transitions: [
+      { from: 'Assigned', to: 'Running', at: '2026-08-23T13:05:00Z' },
+      { from: 'Running', to: 'Completed', at: '2026-08-23T13:10:00Z' },
+    ],
+  });
+
   const pristineGraph = {
     start: 'n-start',
     end: 'n-end',
@@ -138,6 +168,16 @@ function versionedFixture(): InstanceSnapshot {
       { id: 'be', sources: ['B'], targets: ['E'], kind: 'data', gates: [] },
     ],
   };
+  const v0ClosingGraph = {
+    ...pristineGraph,
+    edges: [
+      {
+        ...pristineGraph.edges[0],
+        gates: [mkSignalGate('Dispatched')],
+      },
+    ],
+  };
+
   return {
     ...snapshot,
     version: 1,
@@ -159,6 +199,16 @@ function versionedFixture(): InstanceSnapshot {
       },
     ],
     version_snapshots: { '0': pristineGraph, '1': patchedGraph },
+    lifetime_evidence_availability: 'available',
+    version_closures: {
+      '0': {
+        graph: v0ClosingGraph,
+        patch_key: 'patch-1',
+        resulting_version: 1,
+        applied_at: '2026-08-23T12:00:00Z',
+        task_transition_boundaries: { 'ti-a': 1 },
+      },
+    },
   } as unknown as InstanceSnapshot;
 }
 
@@ -230,6 +280,7 @@ describe('InstanceGraphTab', () => {
       />,
       { wrapper: MemoryRouter },
     );
+
     fireEvent.click(view.container.querySelector('[data-task="B"]')!);
     fireEvent.click(screen.getByRole('button', { name: 'Zoom in' }));
     const viewport = view.container.querySelector('.hg-viewport')!;
@@ -263,7 +314,8 @@ describe('InstanceGraphTab', () => {
     const recovered = {
       ...snapshot,
       task_instances: snapshot.task_instances.map((task) =>
-        task.task_id === 'B' ? { ...task, state: 'Completed' } : task),
+        task.task_id === 'B' ? { ...task, state: 'Completed' } : task,
+      ),
     } as InstanceSnapshot;
     view.rerender(
       <InstanceGraphTab
@@ -271,7 +323,9 @@ describe('InstanceGraphTab', () => {
         freshness={{ updatedAt: Date.now(), refreshing: false }}
       />,
     );
-    expect(view.container.querySelector('[data-freshness="updated"]')).toHaveTextContent('Updated');
+    expect(view.container.querySelector('[data-freshness="updated"]')).toHaveTextContent(
+      'Updated',
+    );
     expect(screen.getByRole('complementary')).toHaveTextContent('Task instance ti-b');
     expect(viewport).toHaveAttribute('data-camera-scale', camera.scale);
 
@@ -295,9 +349,11 @@ describe('InstanceGraphTab', () => {
     );
     expect(view.container.querySelector('[data-task="B"]')).toBeNull();
     expect(screen.queryByRole('complementary')).toBeNull();
-    expect(await screen.findByText(
-      'Selection cleared because refreshed graph no longer contains semantic identity.',
-    )).toBeVisible();
+    expect(
+      await screen.findByText(
+        'Selection cleared because refreshed graph no longer contains semantic identity.',
+      ),
+    ).toBeVisible();
     expect(screen.queryByRole('complementary')).toBeNull();
   });
 
@@ -347,7 +403,16 @@ describe('InstanceGraphTab', () => {
     expect(pristine.container.querySelector('[data-task="E"]')).not.toBeNull();
     expect(pristine.container.querySelector('[data-task="B"]')).toBeNull();
     expect(pristine.queryByText(/no retained v0 snapshot/i)).toBeNull();
-    expect(pristine.container.querySelector('[data-patch-marker]')).toBeNull();
+    expect(
+      pristine.container.querySelector(
+        '[data-patch-marker="1"][data-marker-emphasis="incoming"]',
+      ),
+    ).toBeNull();
+    expect(
+      pristine.container.querySelector(
+        '[data-patch-marker="1"][data-marker-emphasis="outgoing"]',
+      ),
+    ).not.toBeNull();
     pristine.unmount();
 
     const patched = render(
@@ -355,11 +420,15 @@ describe('InstanceGraphTab', () => {
         <InstanceGraphTab snapshot={snapshot} selectedVersion={1} />
       </MemoryRouter>,
     );
-    expect(patched.container.querySelector('[data-task="B"]')).not.toHaveAttribute('data-added');
-    expect(patched.container.querySelector('[data-ghost-edge]')).toBeNull();
-    expect(patched.container.querySelector('[data-patch-marker="1"]')).toHaveTextContent(
-      '────[┊]──── v1',
+    expect(patched.container.querySelector('[data-task="B"]')).not.toHaveAttribute(
+      'data-added',
     );
+    expect(patched.container.querySelector('[data-ghost-edge]')).toBeNull();
+    const marker = patched.container.querySelector('[data-patch-marker="1"]');
+    expect(marker).toHaveTextContent('v1');
+    expect(
+      marker?.querySelector('.patch-marker-seam .patch-marker-stitch'),
+    ).toBeInTheDocument();
     expect(patched.container.querySelector('[data-patch-marker] svg')).toBeNull();
   });
 
@@ -373,6 +442,83 @@ describe('InstanceGraphTab', () => {
     );
     expect(legacy.getByText(/no retained v0 snapshot/i)).toBeInTheDocument();
     expect(legacy.container.querySelector('[data-task]')).toBeNull();
+  });
+
+  it('freezes historical motion, duration, and gate waiting at the closing Patch', () => {
+    const view = render(
+      <MemoryRouter>
+        <InstanceGraphTab snapshot={versionedFixture()} selectedVersion={0} />
+      </MemoryRouter>,
+    );
+    const taskA = view.container.querySelector('[data-task="A"]')!;
+    const gate = view.container.querySelector('[data-gate-state="Dispatched"]')!;
+
+    expect(taskA).toHaveAttribute('data-state', 'in_progress');
+    expect(taskA).toHaveAttribute('data-motion', 'none');
+    expect(taskA).not.toHaveClass('running');
+    expect(taskA.querySelector('[data-elapsed]')).toBeNull();
+    expect(taskA.querySelector('[data-duration]')).toHaveTextContent('Running · 1h 0m');
+    expect(taskA.querySelector('[data-duration]')).toHaveAttribute(
+      'title',
+      'Elapsed through the closing Patch',
+    );
+    expect(gate).not.toHaveClass('hg-gate-dispatched');
+    expect(view.container.querySelector('[data-historical="true"]')).not.toBeNull();
+  });
+
+  it('renders later activity as an accessible neutral echo with its own Legend entry', () => {
+    const view = render(
+      <MemoryRouter>
+        <InstanceGraphTab snapshot={versionedFixture()} selectedVersion={0} />
+      </MemoryRouter>,
+    );
+    const taskE = view.container.querySelector('[data-task="E"]')!;
+    const after = view.getByLabelText(
+      'E: after this Instance version, transitioned to Running at 2026-08-23T13:05:00Z.',
+    );
+
+    expect(taskE).toHaveAttribute('data-state', 'never-minted');
+    expect(taskE).toHaveAttribute('data-token', 'neutral');
+    expect(after).toHaveAttribute('data-after-version', 'Running');
+    expect(after).toHaveClass('hg-after-version');
+    expect(view.getByText('After this Instance version')).toBeInTheDocument();
+    expect(view.container.querySelector('[data-legend-state="after-version"]')).toHaveClass(
+      'hg-leg-after',
+    );
+  });
+
+  it('renders retained legacy topology with an honest unavailable lifecycle', () => {
+    const snapshot = versionedFixture();
+    snapshot.lifetime_evidence_availability = 'not_retained';
+    snapshot.version_closures = {};
+    const view = render(
+      <MemoryRouter>
+        <InstanceGraphTab snapshot={snapshot} selectedVersion={0} />
+      </MemoryRouter>,
+    );
+
+    expect(view.getByText('Lifecycle at this version was not retained')).toBeInTheDocument();
+    expect(view.container.querySelectorAll('[data-task]')).toHaveLength(2);
+    expect(view.container.querySelector('[data-task="A"]')).toHaveAttribute(
+      'data-state',
+      'never-minted',
+    );
+    expect(view.container.querySelector('[data-task="A"]')).toHaveAttribute(
+      'data-token',
+      'neutral',
+    );
+    expect(view.container.querySelector('[data-after-version]')).toBeNull();
+    expect(view.container.querySelector('[data-gate-state]')).toBeNull();
+  });
+
+  it('does not fall back from an unavailable Instance-version selection', () => {
+    const view = render(
+      <MemoryRouter>
+        <InstanceGraphTab snapshot={versionedFixture()} selectedVersion={9} />
+      </MemoryRouter>,
+    );
+    expect(view.getByText(/Instance version v9 is not present/i)).toBeInTheDocument();
+    expect(view.container.querySelector('[data-task]')).toBeNull();
   });
 
   it('renders ordinary cancellation neutral and timeout cancellation destructive', () => {
@@ -398,14 +544,13 @@ describe('InstanceGraphTab', () => {
 
   it('renders a never-minted task neutral, distinct from any active state', () => {
     const { container } = renderTab(fixture());
-    const e = container.querySelector('[data-task="E"]')!;
-    expect(e.getAttribute('data-state')).toBe('never-minted');
+    const taskE = container.querySelector('[data-task="E"]')!;
+    expect(taskE).toHaveAttribute('data-state', 'never-minted');
+    expect(taskE).toHaveAttribute('data-token', 'neutral');
     const neutral = dotBg(container, 'E');
-    expect(e).toHaveAttribute('data-token', 'neutral');
-    // distinct from the active (coloured) states.
-    expect(neutral).not.toBe(dotBg(container, 'A')); // completed
-    expect(neutral).not.toBe(dotBg(container, 'B')); // running
-    expect(neutral).not.toBe(dotBg(container, 'C')); // failed
+    expect(neutral).not.toBe(dotBg(container, 'A'));
+    expect(neutral).not.toBe(dotBg(container, 'B'));
+    expect(neutral).not.toBe(dotBg(container, 'C'));
   });
 
   // A Ghost is grounded without a minted task instance. GroundKind remains
@@ -420,9 +565,27 @@ describe('InstanceGraphTab', () => {
         start: 'n-start',
         end: 'n-end',
         nodes: [
-          { id: 'A', kind: 'task', ground: 'success', grounded_at: '2026-06-12T10:00:00Z', ghost: false },
-          { id: 'G', kind: 'task', ground: 'success', grounded_at: '2026-06-12T10:01:00Z', ghost: true },
-          { id: 'E', kind: 'task', ground: 'pending', grounded_at: null, ghost: false },
+          {
+            id: 'A',
+            kind: 'task',
+            ground: 'success',
+            grounded_at: '2026-06-12T10:00:00Z',
+            ghost: false,
+          },
+          {
+            id: 'G',
+            kind: 'task',
+            ground: 'success',
+            grounded_at: '2026-06-12T10:01:00Z',
+            ghost: true,
+          },
+          {
+            id: 'E',
+            kind: 'task',
+            ground: 'pending',
+            grounded_at: null,
+            ghost: false,
+          },
         ],
         edges: [
           { id: 'ag', sources: ['A'], targets: ['G'], kind: 'data', gates: [] },
@@ -430,7 +593,6 @@ describe('InstanceGraphTab', () => {
         ],
       },
       tasks: ids.map((id) => mkDef(id, id)),
-      // A ran (has an instance); G is a ghost (none); E never minted.
       task_instances: [mkTi('ti-a', 'A', 'Completed')],
       routing_variables: {},
     } as unknown as InstanceSnapshot;
@@ -455,33 +617,46 @@ describe('InstanceGraphTab', () => {
 
   it('gives only running tasks the running motion channel', () => {
     const { container } = renderTab(fixture());
-    expect(container.querySelector('[data-task="B"]')).toHaveAttribute('data-motion', 'running');
+    expect(container.querySelector('[data-task="B"]')).toHaveAttribute(
+      'data-motion',
+      'running',
+    );
     expect(container.querySelector('[data-task="B"]')).toHaveClass('running');
-    expect(container.querySelector('[data-task="A"]')).toHaveAttribute('data-motion', 'none');
+    expect(container.querySelector('[data-task="A"]')).toHaveAttribute(
+      'data-motion',
+      'none',
+    );
     expect(container.querySelector('[data-task="A"]')).not.toHaveClass('running');
   });
 
   it('marks a dispatched gate with the loud-pulse class', () => {
     const { container } = renderTab(fixture());
     const gate = container.querySelector('[data-gate-state="Dispatched"]')!;
-    expect(gate.classList.contains('hg-gate-dispatched')).toBe(true);
+    expect(gate).toHaveClass('hg-gate-dispatched');
   });
 
   it.each([
     ['signal', 'Dispatched', mkSignalGate('Dispatched')],
-    ['timer', 'Satisfied', {
-      ...mkSignalGate('Satisfied'),
-      kind: 'timer',
-      signal_id: null,
-      signal_name: null,
-      duration_secs: 30,
-    }],
+    [
+      'timer',
+      'Satisfied',
+      {
+        ...mkSignalGate('Satisfied'),
+        kind: 'timer',
+        signal_id: null,
+        signal_name: null,
+        duration_secs: 30,
+      },
+    ],
     ['predicate', 'Rejected', mkPredicateGate('region', 'west', 'Rejected')],
     ['signal', 'Cancelled', mkSignalGate('Cancelled')],
   ])('preserves %s Gate type while layering %s state', (kind, state, gate) => {
     const snapshot = fixture();
-    const graph = snapshot.graph as unknown as { edges: Array<{ gates: unknown[] }> };
+    const graph = snapshot.graph as unknown as {
+      edges: Array<{ gates: unknown[] }>;
+    };
     graph.edges[2].gates = [gate];
+
     const { container } = renderTab(snapshot);
     const badge = container.querySelector(`[data-gate-kind="${kind}"]`) as HTMLElement;
     expect(badge).toHaveAttribute('data-gate-state', state);
@@ -494,13 +669,18 @@ describe('InstanceGraphTab', () => {
 
   it('statically brightens the frontier edge (completed → not-started)', () => {
     const { container } = renderTab(fixture());
-    expect(container.querySelector('[data-edge="ae"]')!.getAttribute('data-frontier')).toBe('true');
-    expect(container.querySelector('[data-edge="ab"]')!.getAttribute('data-frontier')).toBeNull();
+    expect(container.querySelector('[data-edge="ae"]')).toHaveAttribute(
+      'data-frontier',
+      'true',
+    );
+    expect(container.querySelector('[data-edge="ab"]')).not.toHaveAttribute(
+      'data-frontier',
+    );
   });
 
   // A producer task (A declares routing var `x`) feeding a downstream predicate
   // gate (on edge `cd`) that reads `x` — the shared producer↔gate adjacency the
-  // selection highlight rides.
+  // selection preview rides.
   function producerFixture(): InstanceSnapshot {
     const ids = ['A', 'B', 'C', 'D'];
     return {
@@ -510,16 +690,30 @@ describe('InstanceGraphTab', () => {
       graph: {
         start: 'n-start',
         end: 'n-end',
-        nodes: ids.map((id) => ({ id, kind: 'task', ground: 'pending', grounded_at: null })),
+        nodes: ids.map((id) => ({
+          id,
+          kind: 'task',
+          ground: 'pending',
+          grounded_at: null,
+        })),
         edges: [
           { id: 'ab', sources: ['A'], targets: ['B'], kind: 'data', gates: [] },
           { id: 'bc', sources: ['B'], targets: ['C'], kind: 'data', gates: [] },
-          { id: 'cd', sources: ['C'], targets: ['D'], kind: 'data', gates: [mkPredicateGate('x')] },
+          {
+            id: 'cd',
+            sources: ['C'],
+            targets: ['D'],
+            kind: 'data',
+            gates: [mkPredicateGate('x')],
+          },
         ],
       },
       tasks: ids.map((id) =>
         id === 'A'
-          ? { ...mkDef('A', 'A'), routing_vars: [{ name: 'x', var_type: 'int' }] }
+          ? {
+              ...mkDef('A', 'A'),
+              routing_vars: [{ name: 'x', var_type: 'int' }],
+            }
           : mkDef(id, id),
       ),
       task_instances: [],
@@ -532,23 +726,20 @@ describe('InstanceGraphTab', () => {
     const gateWrap = () => container.querySelector('[data-gate-edge="cd"]')!;
     const nodeA = container.querySelector('[data-task="A"]') as HTMLButtonElement;
 
-    // Nothing hovered → no highlight on the predicate gate reading A's routing var.
-    expect(gateWrap().getAttribute('data-active')).toBeNull();
+    expect(gateWrap()).not.toHaveAttribute('data-active');
 
-    // Hovering the producer A highlights gate edge `cd` (which reads `x`).
     fireEvent.mouseEnter(nodeA);
-    expect(nodeA.getAttribute('data-hovered')).toBe('true');
-    expect(gateWrap().getAttribute('data-active')).toBe('true');
-    expect(gateWrap().classList.contains('preview')).toBe(true);
-    // An unrelated edge dims while the highlight is active.
-    expect(container.querySelector('[data-edge="bc"]')!.getAttribute('data-active')).toBeNull();
+    expect(nodeA).toHaveAttribute('data-hovered', 'true');
+    expect(gateWrap()).toHaveAttribute('data-active', 'true');
+    expect(gateWrap()).toHaveClass('preview');
+    expect(container.querySelector('[data-edge="bc"]')).not.toHaveAttribute(
+      'data-active',
+    );
 
-    // Leaving the node restores the plain view — the highlight can't get stuck.
     fireEvent.mouseLeave(nodeA);
-    expect(nodeA.getAttribute('data-hovered')).toBeNull();
-    expect(gateWrap().getAttribute('data-active')).toBeNull();
+    expect(nodeA).not.toHaveAttribute('data-hovered');
+    expect(gateWrap()).not.toHaveAttribute('data-active');
   });
-
 
   it('operates a live predicate decision and arm without replacing traversal paint', () => {
     const targets = ['west', 'east', 'central'];
@@ -570,11 +761,20 @@ describe('InstanceGraphTab', () => {
           sources: ['route'],
           targets: [target],
           kind: 'data',
-          gates: [mkPredicateGate('region', target, target === 'east' ? 'Dispatched' : 'Idle')],
+          gates: [
+            mkPredicateGate(
+              'region',
+              target,
+              target === 'east' ? 'Dispatched' : 'Idle',
+            ),
+          ],
         })),
       },
       tasks: [
-        { ...mkDef('route', 'route'), routing_vars: [{ name: 'region', var_type: 'string' }] },
+        {
+          ...mkDef('route', 'route'),
+          routing_vars: [{ name: 'region', var_type: 'string' }],
+        },
         ...targets.map((target) => mkDef(target, target)),
       ],
       task_instances: [],
@@ -582,23 +782,30 @@ describe('InstanceGraphTab', () => {
     } as unknown as InstanceSnapshot;
 
     const { container } = renderTab(snapshot);
-    expect(container.querySelectorAll('[data-predicate-decision-routes="region"]')).toHaveLength(1);
+    expect(
+      container.querySelectorAll('[data-predicate-decision-routes="region"]'),
+    ).toHaveLength(1);
     expect(container.querySelectorAll('path[data-decision-arm]')).toHaveLength(3);
     expect(container.querySelectorAll('[data-gate-edge]')).toHaveLength(0);
     expect(container.querySelector('[data-routing-alias="R1"]')).toHaveTextContent('R1');
-    expect(container.querySelector('[data-gate-state="dispatched"]')).toHaveClass('hg-gate-dispatched');
+    expect(container.querySelector('[data-gate-state="dispatched"]')).toHaveClass(
+      'hg-gate-dispatched',
+    );
+
     const arms = [...container.querySelectorAll('path[data-decision-arm]')];
     const geometry = arms.map((path) => path.getAttribute('d'));
     const paint = arms.map((path) => path.getAttribute('stroke'));
 
     fireEvent.click(container.querySelector('[data-decision="region"]')!);
     expect(arms.map((path) => path.getAttribute('stroke'))).toEqual(paint);
-    expect(arms.every((path) => path.getAttribute('stroke-width') === '2.5')).toBe(true);
-    expect(arms.map((path) => path.getAttribute('d'))).toEqual(geometry);
-    const decisionInspector = screen.getByRole(
-      'complementary',
-      { name: /Selected Predicate decision R1/ },
+    expect(arms.every((path) => path.getAttribute('stroke-width') === '2.5')).toBe(
+      true,
     );
+    expect(arms.map((path) => path.getAttribute('d'))).toEqual(geometry);
+
+    const decisionInspector = screen.getByRole('complementary', {
+      name: /Selected Predicate decision R1/,
+    });
     expect(decisionInspector).toHaveTextContent('Routing variableregion');
     expect(decisionInspector).toHaveTextContent('region == "east"');
 
@@ -608,13 +815,20 @@ describe('InstanceGraphTab', () => {
       )!,
       { key: ' ' },
     );
-    expect(container.querySelector('path[data-decision-arm="east"]'))
-      .toHaveAttribute('stroke-width', '2.5');
-    expect(container.querySelector('path[data-decision-arm="west"]'))
-      .toHaveAttribute('stroke-width', '1.5');
-    expect(container.querySelector('[data-decision-arm-label="east"]'))
-      .toHaveAttribute('data-gate-state', 'dispatched');
+    expect(container.querySelector('path[data-decision-arm="east"]')).toHaveAttribute(
+      'stroke-width',
+      '2.5',
+    );
+    expect(container.querySelector('path[data-decision-arm="west"]')).toHaveAttribute(
+      'stroke-width',
+      '1.5',
+    );
+    expect(container.querySelector('[data-decision-arm-label="east"]')).toHaveAttribute(
+      'data-gate-state',
+      'dispatched',
+    );
   });
+
   it('selects a minted Task without navigation and activates its existing destination explicitly', () => {
     const { container, getByTestId, getByRole } = render(
       <MemoryRouter initialEntries={['/start']}>
@@ -627,15 +841,18 @@ describe('InstanceGraphTab', () => {
     expect(nodeA).toHaveClass('hg-navigable');
 
     fireEvent.click(nodeA);
-    expect(getByTestId('loc').textContent).toBe('/start');
+    expect(getByTestId('loc')).toHaveTextContent('/start');
     expect(nodeA).toHaveClass('sel', 'touched');
     expect(nodeA).toHaveAttribute('data-state', 'completed');
     expect(nodeA.getAttribute('style')).toBe(geometry);
-    expect(getByRole('complementary', { name: /Selected A, Regular Task/ }))
-      .toHaveTextContent('StateCompletedExecutionTask instance ti-a');
+    expect(
+      getByRole('complementary', { name: /Selected A, Regular Task/ }),
+    ).toHaveTextContent('StateCompletedExecutionTask instance ti-a');
 
     fireEvent.click(getByRole('button', { name: 'Open Task instance' }));
-    expect(getByTestId('loc').textContent).toBe('/workflows/wf/instances/wi/tasks/ti-a');
+    expect(getByTestId('loc')).toHaveTextContent(
+      '/workflows/wf/instances/wi/tasks/ti-a',
+    );
   });
 
   it('selects a never-minted Task without exposing or following a destination', () => {
@@ -647,36 +864,34 @@ describe('InstanceGraphTab', () => {
     );
     const nodeE = container.querySelector('[data-task="E"]') as HTMLButtonElement;
     expect(nodeE).not.toHaveClass('hg-navigable');
+
     fireEvent.click(nodeE);
     fireEvent.doubleClick(nodeE);
-    expect(getByTestId('loc').textContent).toBe('/start');
-    expect(screen.getByRole('complementary', { name: /Selected E, Regular Task/ }))
-      .toHaveTextContent('ExecutionNever minted');
+
+    expect(getByTestId('loc')).toHaveTextContent('/start');
+    expect(
+      screen.getByRole('complementary', { name: /Selected E, Regular Task/ }),
+    ).toHaveTextContent('ExecutionNever minted');
     expect(screen.queryByRole('button', { name: 'Open Task instance' })).toBeNull();
   });
 
   it('shows a settled time-to-complete on a finished node, and no nix path anywhere', () => {
-    const snap = fixture();
-    // Give A a terminal time: 10:00:00 → 10:01:04 = 1m 4s.
-    (snap.task_instances as unknown as Record<string, unknown>[]).find(
-      (ti) => ti.id === 'ti-a',
+    const snapshot = fixture();
+    (snapshot.task_instances as unknown as Record<string, unknown>[]).find(
+      (task) => task.id === 'ti-a',
     )!.completed_at = '2026-06-12T10:01:04Z';
-    const { container } = renderTab(snap);
+    const { container } = renderTab(snapshot);
 
-    // The completed node A carries its duration, not a live elapsed tick…
-    const durA = container.querySelector('[data-task="A"] [data-duration]');
-    expect(durA?.textContent).toBe('Completed · 1m 4s');
+    const duration = container.querySelector('[data-task="A"] [data-duration]');
+    expect(duration).toHaveTextContent('Completed · 1m 4s');
     expect(container.querySelector('[data-task="A"] [data-elapsed]')).toBeNull();
-    // …while the running node B still ticks elapsed, not a duration.
     expect(container.querySelector('[data-task="B"] [data-elapsed]')).not.toBeNull();
     expect(container.querySelector('[data-task="B"] [data-duration]')).toBeNull();
-    // The `path:` nix-expression subline is gone from the graph entirely.
     expect(container.querySelector('.hg-nix')).toBeNull();
   });
 
-  // A 2-task loop ring (L1⇄L2, every step kind loop) whose members have each
-  // parked twice — two completed turns. A turn parks and re-queues the SAME
-  // instance, so the turn record is the transitions into Parked.
+  // A 2-task loop lane whose members have each parked twice. A turn parks and
+  // re-queues the same instance, so transitions into Parked record turns.
   function loopFixture(
     firstState = 'Running',
     firstCancelReason?: string,
@@ -696,11 +911,27 @@ describe('InstanceGraphTab', () => {
         start: 'n-start',
         end: 'n-end',
         nodes: [
-          { id: 'L1', kind: 'task', ground: 'pending', grounded_at: null },
-          { id: 'L2', kind: 'task', ground: 'pending', grounded_at: null },
+          {
+            id: 'L1',
+            kind: 'task',
+            ground: 'pending',
+            grounded_at: null,
+          },
+          {
+            id: 'L2',
+            kind: 'task',
+            ground: 'pending',
+            grounded_at: null,
+          },
         ],
         edges: [
-          { id: 'entry', sources: ['n-start'], targets: ['L1'], kind: 'data', gates: [] },
+          {
+            id: 'entry',
+            sources: ['n-start'],
+            targets: ['L1'],
+            kind: 'data',
+            gates: [],
+          },
           {
             id: 'fwd',
             sources: ['L1'],
@@ -734,7 +965,11 @@ describe('InstanceGraphTab', () => {
           transitions: parkTwice,
         },
         {
-          ...mkTi('ti-l2', 'L2', firstState === 'Completed' ? 'Completed' : 'Queued'),
+          ...mkTi(
+            'ti-l2',
+            'L2',
+            firstState === 'Completed' ? 'Completed' : 'Queued',
+          ),
           transitions: parkTwice,
         },
       ],
@@ -746,32 +981,55 @@ describe('InstanceGraphTab', () => {
     const { container } = renderTab(loopFixture());
 
     const lane = container.querySelector('[data-loop-lane="back"]')!;
-    expect(lane.getAttribute('data-loop-silhouette')).toBe('italic-ellipse');
+    expect(lane).toHaveAttribute('data-loop-silhouette', 'italic-ellipse');
     expect(lane.querySelectorAll('[data-loop-segment]')).toHaveLength(2);
-    expect(lane.querySelector('[data-loop-segment="fwd"]')?.getAttribute('data-current-segment'))
-      .toBe('true');
-    expect(lane.querySelector('[data-loop-segment="fwd"]')?.getAttribute('stroke'))
-      .toBe('hsl(var(--info))');
-    expect(lane.querySelector('[data-loop-segment="back"]')?.getAttribute('stroke'))
-      .toBe('hsl(var(--warning) / .7)');
-    expect(container.querySelectorAll('[data-gate-edge="fwd"], [data-gate-edge="back"]'))
-      .toHaveLength(0);
-    expect(container.querySelector('[data-loop-control-fact="back"]'))
-      .toHaveTextContent('↻ R1 · turn 2');
-    expect(container.querySelector('[data-loop-done="back"]')).toHaveTextContent('R1done');
+    expect(lane.querySelector('[data-loop-segment="fwd"]')).toHaveAttribute(
+      'data-current-segment',
+      'true',
+    );
+    expect(lane.querySelector('[data-loop-segment="fwd"]')).toHaveAttribute(
+      'stroke',
+      'hsl(var(--info))',
+    );
+    expect(lane.querySelector('[data-loop-segment="back"]')).toHaveAttribute(
+      'stroke',
+      'hsl(var(--warning) / .7)',
+    );
+    expect(
+      container.querySelectorAll('[data-gate-edge="fwd"], [data-gate-edge="back"]'),
+    ).toHaveLength(0);
+    expect(container.querySelector('[data-loop-control-fact="back"]')).toHaveTextContent(
+      '↻ R1 · turn 2',
+    );
+    expect(container.querySelector('[data-loop-done="back"]')).toHaveTextContent(
+      'R1done',
+    );
 
     fireEvent.click(container.querySelector('[data-loop-hit="back"]')!);
-    expect(lane.querySelector('[data-loop-segment="fwd"]'))
-      .toHaveAttribute('stroke', 'hsl(var(--info))');
-    expect(lane.querySelector('[data-loop-segment="back"]'))
-      .toHaveAttribute('stroke', 'hsl(var(--warning) / .7)');
-    expect(lane.querySelector('[data-loop-segment="back"]'))
-      .toHaveAttribute('stroke-width', '2');
-    expect(container.querySelector('[data-task="L1"]')).toHaveAttribute('data-state', 'in_progress');
-    const loopInspector = screen.getByRole('complementary', { name: /Selected Loop lane R1/ });
+    expect(lane.querySelector('[data-loop-segment="fwd"]')).toHaveAttribute(
+      'stroke',
+      'hsl(var(--info))',
+    );
+    expect(lane.querySelector('[data-loop-segment="back"]')).toHaveAttribute(
+      'stroke',
+      'hsl(var(--warning) / .7)',
+    );
+    expect(lane.querySelector('[data-loop-segment="back"]')).toHaveAttribute(
+      'stroke-width',
+      '2',
+    );
+    expect(container.querySelector('[data-task="L1"]')).toHaveAttribute(
+      'data-state',
+      'in_progress',
+    );
+
+    const loopInspector = screen.getByRole('complementary', {
+      name: /Selected Loop lane R1/,
+    });
     expect(loopInspector).toHaveTextContent('Ordered participantsL1, L2');
     expect(loopInspector).toHaveTextContent('Turn2');
   });
+
   it.each([
     ['Completed', undefined, 'done'],
     ['Failed', undefined, 'failed'],
@@ -781,9 +1039,61 @@ describe('InstanceGraphTab', () => {
     const { container } = renderTab(loopFixture(state, reason, 'Idle'));
     const fact = container.querySelector('[data-loop-control-fact="back"]')!;
 
-    expect(fact.getAttribute('data-loop-terminal')).toBe(expected);
+    expect(fact).toHaveAttribute('data-loop-terminal', expected);
     expect(fact).toHaveTextContent(`R1 · ${expected} · turn 2`);
     expect(container.querySelector('[data-loop-fail]')).toBeNull();
     expect(container.querySelector('[data-current-segment]')).toBeNull();
+  });
+
+  it('renders the canonical Patch marker with complete non-colour detail and keyboard activation', async () => {
+    const user = userEvent.setup();
+    let activatedVersion: number | undefined;
+    const { container } = render(
+      <MemoryRouter>
+        <InstanceGraphTab
+          snapshot={versionedFixture()}
+          onActivatePatch={(version) => {
+            activatedVersion = version;
+          }}
+        />
+      </MemoryRouter>,
+    );
+    const marker = container.querySelector(
+      '[data-patch-marker="1"]',
+    ) as HTMLButtonElement;
+
+    expect(marker).toHaveAttribute('data-patch-key', 'patch-1');
+    expect(marker).toHaveAttribute('data-marker-emphasis', 'incoming');
+    expect(marker).toHaveAttribute('data-marker-anchor', 'edge');
+    expect(marker).toHaveAccessibleName(
+      /resulting Instance version v1.*Provenance: external.*Applied: 2026-08-23T12:00:00Z.*Reason not provided.*Affected regions: 1/i,
+    );
+
+    marker.focus();
+    await user.keyboard('{Enter}');
+    expect(activatedVersion).toBe(1);
+  });
+
+  it('uses a baseline for v0 and a faint dashed outgoing Patch marker at its boundary', () => {
+    const { container } = render(
+      <MemoryRouter>
+        <InstanceGraphTab snapshot={versionedFixture()} selectedVersion={0} />
+      </MemoryRouter>,
+    );
+    const baseline = container.querySelector(
+      '[data-tl-version="0"] .instance-version-baseline',
+    );
+    const outgoing = container.querySelector(
+      '[data-patch-marker="1"][data-marker-emphasis="outgoing"]',
+    );
+
+    expect(baseline).toBeInTheDocument();
+    expect(
+      container.querySelector('[data-tl-version="1"] .patch-marker-glyph'),
+    ).toBeInTheDocument();
+    expect(outgoing).toHaveAttribute('data-patch-key', 'patch-1');
+    expect(outgoing).toHaveClass('is-outgoing');
+    expect(outgoing?.querySelector('.patch-marker-glyph')).toHaveClass('is-outgoing');
+    expect(outgoing?.querySelector('svg')).toBeNull();
   });
 });

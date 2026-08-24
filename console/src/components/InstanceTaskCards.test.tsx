@@ -23,6 +23,7 @@ function task(id: string, name: string): SnapshotTaskDef {
 function attempt(taskId: string, number: number, state: string): SnapshotTaskInstance {
   return {
     id: `${taskId}-attempt-${number}`,
+    task_instance_code: `TI-${number}`,
     task_id: taskId,
     name: taskId,
     task_type: 'RegularTask',
@@ -37,6 +38,7 @@ function attempt(taskId: string, number: number, state: string): SnapshotTaskIns
 
 const snapshot: InstanceSnapshot = {
   id: 'instance',
+  workflow_instance_code: 'WI-TEST01',
   workflow_id: 'workflow',
   workflow_name: 'adversarial-order',
   workflow_version: 1,

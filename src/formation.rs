@@ -1,6 +1,6 @@
 use std::{array, error::Error, fmt};
 
-const COORDINATION_ROLE_COUNT: usize = 13;
+const COORDINATION_ROLE_COUNT: usize = 14;
 
 /// A named Data-plane formation profile.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -76,6 +76,7 @@ pub enum CoordinationRole {
     SignalAppliedNotifier = 10,
     ExecutorFleetStatus = 11,
     EventIngress = 12,
+    ScopeReader = 13,
 }
 
 pub const ALL_COORDINATION_ROLES: [CoordinationRole; COORDINATION_ROLE_COUNT] = [
@@ -92,6 +93,7 @@ pub const ALL_COORDINATION_ROLES: [CoordinationRole; COORDINATION_ROLE_COUNT] = 
     CoordinationRole::SignalAppliedNotifier,
     CoordinationRole::ExecutorFleetStatus,
     CoordinationRole::EventIngress,
+    CoordinationRole::ScopeReader,
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -612,6 +614,7 @@ fn profile_roles(profile: FormationProfile) -> ResolvedCoordinationRoles {
                     | CoordinationRole::CompactionStaging
                     | CoordinationRole::LifecycleWork
                     | CoordinationRole::ScopeStore
+                    | CoordinationRole::ScopeReader
                     | CoordinationRole::LivenessWatchdog => RoleImplementation::LocalSqlite,
                 },
             };
@@ -649,6 +652,9 @@ fn protocol_identity(profile: FormationProfile, role: CoordinationRole) -> Proto
         }
         (FormationProfile::AllNats, CoordinationRole::ScopeStore) => {
             "tickr.all-nats.scope-store.jetstream-kv"
+        }
+        (FormationProfile::AllNats, CoordinationRole::ScopeReader) => {
+            "tickr.all-nats.scope-reader.jetstream-kv"
         }
         (FormationProfile::AllNats, CoordinationRole::IngressIdempotencyStore) => {
             "tickr.all-nats.ingress-idempotency.jetstream-kv"
@@ -689,6 +695,9 @@ fn protocol_identity(profile: FormationProfile, role: CoordinationRole) -> Proto
         (FormationProfile::AllRedis, CoordinationRole::ScopeStore) => {
             "tickr.scope-store.redis-opaque-snapshot"
         }
+        (FormationProfile::AllRedis, CoordinationRole::ScopeReader) => {
+            "tickr.scope-reader.redis-read-only"
+        }
         (FormationProfile::AllRedis, CoordinationRole::IngressIdempotencyStore) => {
             "tickr.ingress-idempotency.redis-lease"
         }
@@ -724,6 +733,9 @@ fn protocol_identity(profile: FormationProfile, role: CoordinationRole) -> Proto
             "tickr.log-staging.local-journal"
         }
         (FormationProfile::LiteLocal, CoordinationRole::ScopeStore) => "tickr.scope-store.sqlite",
+        (FormationProfile::LiteLocal, CoordinationRole::ScopeReader) => {
+            "tickr.scope-reader.sqlite-query-only"
+        }
         (FormationProfile::LiteLocal, CoordinationRole::IngressIdempotencyStore) => {
             "tickr.ingress-idempotency.disabled"
         }

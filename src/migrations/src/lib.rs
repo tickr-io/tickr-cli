@@ -13,6 +13,7 @@ pub mod archive_repository;
 pub mod backend;
 pub mod compaction_quarantine_repository;
 pub mod compaction_repository;
+pub mod context_archive;
 pub mod definition_repository;
 pub mod encoding;
 pub mod event_repository;

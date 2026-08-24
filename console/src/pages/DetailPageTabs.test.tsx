@@ -1,5 +1,11 @@
-import { render, screen } from '@testing-library/react';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { fireEvent, render, screen } from '@testing-library/react';
+import {
+  MemoryRouter,
+  Route,
+  Routes,
+  useLocation,
+  useNavigate,
+} from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { InstanceSnapshot } from '@/api/client';
 import {
@@ -8,6 +14,8 @@ import {
   useInstanceSnapshot,
   useInstanceReplays,
   useReplayRun,
+  usePatchSource,
+  useWorkflowDetail,
 } from '@/api/hooks';
 import { InstanceDetailPage } from './InstanceDetailPage';
 import { TaskDetailPage } from './TaskDetailPage';
@@ -21,6 +29,8 @@ vi.mock('@/api/hooks', async (importOriginal) => {
     useInstanceReplays: vi.fn(),
     useCancelTask: vi.fn(),
     useReplayRun: vi.fn(),
+    usePatchSource: vi.fn(),
+    useWorkflowDetail: vi.fn(),
   };
 });
 
@@ -78,17 +88,43 @@ const snapshot: InstanceSnapshot = {
   routing_variables: {},
 };
 
+function LocationProbe() {
+  const location = useLocation();
+  const navigate = useNavigate();
+  return (
+    <>
+      <output data-testid="location">
+        {location.pathname}
+        {location.search}
+      </output>
+      <button type="button" onClick={() => navigate(-1)}>
+        Browser back
+      </button>
+    </>
+  );
+}
+
 function renderRoute(path: string, element: React.ReactNode) {
   return render(
     <MemoryRouter initialEntries={[path]}>
       <Routes>
         <Route
           path="/workflows/:workflowId/instances/:instanceId"
-          element={element}
+          element={
+            <>
+              {element}
+              <LocationProbe />
+            </>
+          }
         />
         <Route
           path="/workflows/:workflowId/instances/:instanceId/tasks/:taskId"
-          element={element}
+          element={
+            <>
+              {element}
+              <LocationProbe />
+            </>
+          }
         />
       </Routes>
     </MemoryRouter>,
@@ -121,6 +157,23 @@ describe('detail-page URL tabs', () => {
       mutate: vi.fn(),
       error: null,
     } as never);
+    vi.mocked(usePatchSource).mockReturnValue({
+      data: {
+        patch_key: 'patch-1',
+        source: 'ops = []',
+        source_format: 'nickel',
+        applied_version: 1,
+      },
+      isLoading: false,
+      error: null,
+      refetch: vi.fn(),
+    } as never);
+    vi.mocked(useWorkflowDetail).mockReturnValue({
+      data: undefined,
+      isLoading: false,
+      error: null,
+      refetch: vi.fn(),
+    } as never);
   });
 
   it('opens an Instance view from its tab query parameter', () => {
@@ -150,5 +203,69 @@ describe('detail-page URL tabs', () => {
     );
 
     expect(screen.getByRole('tab', { name: 'Overview' })).toHaveAttribute('data-state', 'active');
+  });
+
+  it('opens a Patch marker source through durable URL state and browser back', () => {
+    const patchedSnapshot = {
+      ...snapshot,
+      version: 1,
+      graph: {
+        start: 'start',
+        end: 'end',
+        nodes: [
+          {
+            id: 'task-1',
+            code: 'T1',
+            kind: 'task',
+            ground: 'pending',
+            grounded_at: null,
+          },
+        ],
+        edges: [],
+      },
+      applied_patches: [
+        {
+          patch_key: 'patch-1',
+          prior_version: 0,
+          version: 1,
+          provenance: 'external',
+          applied_at: '2026-08-25T12:00:00Z',
+          reason: null,
+          ops: [{ op: 'AddNode', node_id: 'task-1', sources: [], targets: [] }],
+          minted_map: {},
+        },
+      ],
+      version_snapshots: {
+        '0': { start: 'start', end: 'end', nodes: [], edges: [] },
+      },
+    } as unknown as InstanceSnapshot;
+    vi.mocked(useInstanceSnapshot).mockReturnValue({
+      data: patchedSnapshot,
+      isLoading: false,
+      error: null,
+      refetch: vi.fn(),
+    } as never);
+    const { container } = renderRoute(
+      '/workflows/workflow-1/instances/instance-1?tab=graph',
+      <InstanceDetailPage />,
+    );
+
+    fireEvent.click(container.querySelector('[data-patch-marker="patch-1"]')!);
+    expect(screen.getByTestId('location')).toHaveTextContent(
+      '/workflows/workflow-1/instances/instance-1?tab=code&instanceVersion=1',
+    );
+    expect(screen.getByRole('tab', { name: 'Code' })).toHaveAttribute(
+      'data-state',
+      'active',
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Browser back' }));
+    expect(screen.getByTestId('location')).toHaveTextContent(
+      '/workflows/workflow-1/instances/instance-1?tab=graph',
+    );
+    expect(screen.getByRole('tab', { name: 'Graph' })).toHaveAttribute(
+      'data-state',
+      'active',
+    );
   });
 });

@@ -89,7 +89,9 @@ use tickr_executor::{
 use tickr_migrations::{
     apply_target,
     backend::WriterRepositoryBundle,
-    scope_repository::{CreateTickrCtxScopeInput, ScopeCreationOutcome, ScopeValueInput},
+    scope_repository::{
+        CreateTickrCtxScopeInput, ScopeCreationOutcome, ScopeReadOutcome, ScopeValueInput,
+    },
     MigrationTarget,
 };
 use tickr_proto::{
@@ -313,6 +315,32 @@ async fn admin_connection(
         },
     )
     .expect("build admin TLS client");
+    client.get_multiplexed_tokio_connection().await
+}
+async fn role_connection(
+    process: &RedisProcess,
+    fixture: &TlsFixture,
+    material: &[RoleMaterial],
+    role: CoordinationRole,
+) -> Result<MultiplexedConnection, redis::RedisError> {
+    let credential = material
+        .iter()
+        .find(|entry| entry.role == role)
+        .expect("role credential");
+    let connection_info = format!(
+        "rediss://{}:{}@localhost:{}/",
+        credential.identity, credential.secret, process.port
+    )
+    .parse::<ConnectionInfo>()
+    .expect("parse role connection");
+    let client = redis::Client::build_with_tls(
+        connection_info,
+        TlsCertificates {
+            client_tls: None,
+            root_cert: Some(fixture.trust_roots.as_bytes().to_vec()),
+        },
+    )
+    .expect("build role TLS client");
     client.get_multiplexed_tokio_connection().await
 }
 
@@ -750,6 +778,7 @@ async fn real_tls_acl_matrix_proves_complete_probe_commit_and_recovery() {
         .unwrap();
     admitted.compose_log_staging(&monitor).unwrap();
     admitted.compose_scope_store(&monitor).await.unwrap();
+    admitted.compose_scope_reader(&monitor).await.unwrap();
     admitted
         .compose_event_ingress(&monitor, "conductor-production")
         .await
@@ -784,6 +813,7 @@ async fn real_tls_acl_matrix_proves_complete_probe_commit_and_recovery() {
     );
     assert!(role_bundle.is_ready());
     assert!(role_bundle.executor_fleet_status().is_some());
+    assert!(role_bundle.scope_reader().is_some());
     let signal_applied = role_bundle
         .signal_applied_roles()
         .expect("admitted SignalAppliedNotifier role");
@@ -831,6 +861,37 @@ async fn real_tls_acl_matrix_proves_complete_probe_commit_and_recovery() {
     let scope_store = role_bundle
         .scope_store()
         .expect("admitted Executor ScopeStore role");
+    let api_scope_reader = role_bundle
+        .scope_reader()
+        .expect("admitted API ScopeReader role");
+    let reader_scope_id = Uuid::new_v4();
+    let reader_run_id = reader_scope_id.to_string();
+    let reader_key = format!("{reader_run_id}/reader-value");
+    assert!(matches!(
+        scope_store
+            .create_tickr_ctx_scope(CreateTickrCtxScopeInput {
+                scope_id: reader_scope_id,
+                namespace,
+                run_id: &reader_run_id,
+                claim_id: Uuid::new_v4(),
+                values: &[ScopeValueInput {
+                    key: &reader_key,
+                    envelope: RECOVERY_SCOPE_ENVELOPE,
+                }],
+                now: Utc::now(),
+            })
+            .await
+            .unwrap(),
+        ScopeCreationOutcome::Created
+    ));
+    assert!(matches!(
+        api_scope_reader
+            .read_tickr_ctx_scope(reader_scope_id, Utc::now())
+            .await
+            .unwrap(),
+        ScopeReadOutcome::Present(values)
+            if values.len() == 1 && values[0].envelope == RECOVERY_SCOPE_ENVELOPE
+    ));
     let (writer_client, writer) = TickrCtxScopeWriter::new(Arc::clone(&scope_store));
     let (ctx_handle, endpoint) =
         TickrCtxEndpoint::bind_distributed_after_recovery(writer_client).unwrap();
@@ -854,6 +915,54 @@ async fn real_tls_acl_matrix_proves_complete_probe_commit_and_recovery() {
     endpoint_task.await.unwrap().unwrap();
     writer_task.await.unwrap().unwrap();
     assert!(role_bundle.compaction_scope_reader().is_some());
+    let scope_key = format!(
+        "tickr:{{{namespace}}}:scope-store:scopes:{}",
+        Uuid::new_v4()
+    );
+    let mut admin = admin_connection(&process, &fixture).await.unwrap();
+    redis::cmd("SET")
+        .arg(&scope_key)
+        .arg("reader-visible")
+        .query_async::<()>(&mut admin)
+        .await
+        .unwrap();
+    let mut reader = role_connection(&process, &fixture, &material, CoordinationRole::ScopeReader)
+        .await
+        .unwrap();
+    assert_eq!(
+        redis::cmd("GET")
+            .arg(&scope_key)
+            .query_async::<String>(&mut reader)
+            .await
+            .unwrap(),
+        "reader-visible"
+    );
+    let denied = redis::cmd("SET")
+        .arg(&scope_key)
+        .arg("forbidden")
+        .query_async::<()>(&mut reader)
+        .await
+        .expect_err("ScopeReader credential must deny writes");
+    assert_eq!(denied.code(), Some("NOPERM"));
+    let denied_delete = redis::cmd("DEL")
+        .arg(&scope_key)
+        .query_async::<()>(&mut reader)
+        .await
+        .expect_err("ScopeReader credential must deny deletes");
+    assert_eq!(denied_delete.code(), Some("NOPERM"));
+    let denied_expiry = redis::cmd("EXPIRE")
+        .arg(&scope_key)
+        .arg(60)
+        .query_async::<()>(&mut reader)
+        .await
+        .expect_err("ScopeReader credential must deny expiry");
+    assert_eq!(denied_expiry.code(), Some("NOPERM"));
+    let denied_admin = redis::cmd("ACL")
+        .arg("LIST")
+        .query_async::<()>(&mut reader)
+        .await
+        .expect_err("ScopeReader credential must deny administration");
+    assert_eq!(denied_admin.code(), Some("NOPERM"));
     assert!(
         role_bundle.event_ingress().is_some(),
         "admitted EventIngress role must be released to the Conductor"
@@ -1717,6 +1826,7 @@ fn recovery_role_name(role: CoordinationRole) -> &'static str {
         CoordinationRole::LifecycleWork => "lifecycle-work",
         CoordinationRole::LogStaging => "log-staging",
         CoordinationRole::ScopeStore => "scope-store",
+        CoordinationRole::ScopeReader => "scope-reader",
         CoordinationRole::IngressIdempotencyStore => "ingress-idempotency-store",
         CoordinationRole::LivenessWatchdog => "liveness-watchdog",
         CoordinationRole::SignalAppliedNotifier => "signal-applied-notifier",

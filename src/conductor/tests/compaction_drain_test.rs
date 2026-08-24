@@ -41,9 +41,11 @@ use tickr_conductor::system_tasks::compaction_drain;
 use tickr_conductor::system_tasks::compaction_receiver::persist_compaction_projection;
 use tickr_conductor::system_tasks::{run_compaction_drain, stage_compaction_payload};
 use tickr_migrations::backend::WriterRepositoryBundle;
+use tickr_migrations::context_archive::{decode_context_archive, DecodedContextArchive};
 use tickr_migrations::signal_repository::SignalCapturesInput;
 use tickr_proto::archive::{ArchiveProjection, CompactionEnvelope};
-use tickr_proto::instance::SnapshotTaskInstance;
+use tickr_proto::instance::{SnapshotTaskInstance, TriggerProvenanceView};
+use tickr_proto::runnable as rp;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -54,6 +56,8 @@ struct Payload {
     instance_id: Uuid,
     state: &'static str,
     tasks: Vec<SnapshotTaskInstance>,
+    trigger_signal_id: Option<Uuid>,
+    gate_signal_id: Option<Uuid>,
 }
 
 /// One archived task-instance row at the fidelity the projection carries.
@@ -76,6 +80,8 @@ fn build_payload(state: &'static str, task_count: usize) -> Payload {
         instance_id: Uuid::new_v4(),
         state,
         tasks: (0..task_count).map(|_| snapshot_task(state)).collect(),
+        trigger_signal_id: None,
+        gate_signal_id: None,
     }
 }
 
@@ -88,6 +94,30 @@ fn encode_proto_job(p: &Payload) -> Vec<u8> {
         state: p.state.to_string(),
         scheduled_at: Some(Utc::now().to_rfc3339()),
         task_instances: p.tasks.clone(),
+        triggered_by: p.trigger_signal_id.map(|signal_id| TriggerProvenanceView {
+            kind: "External".to_owned(),
+            signal_id: Some(signal_id.to_string()),
+            ..Default::default()
+        }),
+        runnable: p.gate_signal_id.map(|signal_id| rp::RunnableProjection {
+            graph: Some(rp::RunnableGraph {
+                edges: vec![rp::RunnableEdge {
+                    gates: vec![rp::RunnableGate {
+                        state: Some(rp::GateRuntimeState {
+                            state: Some(rp::gate_runtime_state::State::Satisfied(
+                                rp::gate_runtime_state::Satisfied {
+                                    signal_id: signal_id.to_string(),
+                                },
+                            )),
+                        }),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
         ..Default::default()
     };
     CompactionEnvelope {
@@ -172,9 +202,11 @@ fn memory_operator() -> Operator {
     Operator::new(Memory::default()).unwrap().finish()
 }
 
-async fn seed_scope(
+async fn seed_context_scope(
     nats: &async_nats::Client,
-    payload: &Payload,
+    owner: Uuid,
+    name: &str,
+    envelope: &[u8],
 ) -> Result<(), Box<dyn std::error::Error>> {
     let namespace = "default";
     let bucket = tickr_ctx::scope::bucket_for_namespace(namespace);
@@ -192,13 +224,20 @@ async fn seed_scope(
             .await?
         }
     };
-    let owner = payload.instance_id.to_string();
+    let owner = owner.to_string();
     let store = tickr_ctx::nats_scope::NatsScopeStore::new(kv, namespace)?;
     store.ensure_scope(&owner).await?;
     store
-        .put(format!("{owner}/result"), SCOPE_ENVELOPE.to_vec())
+        .put(format!("{owner}/{name}"), envelope.to_vec())
         .await?;
     Ok(())
+}
+
+async fn seed_scope(
+    nats: &async_nats::Client,
+    payload: &Payload,
+) -> Result<(), Box<dyn std::error::Error>> {
+    seed_context_scope(nats, payload.instance_id, "result", SCOPE_ENVELOPE).await
 }
 
 fn gunzip(bytes: &[u8]) -> Vec<u8> {
@@ -434,6 +473,36 @@ async fn compaction_rejects_missing_and_corrupt_scope() -> Result<(), Box<dyn st
             .expect_err("missing scope must fail Compaction");
     assert!(missing_error.to_string().contains("seal tickr-ctx scope"));
 
+    let mut missing_trigger = build_payload("Completed", 0);
+    missing_trigger.trigger_signal_id = Some(Uuid::new_v4());
+    seed_scope(&nats, &missing_trigger).await?;
+    let missing_trigger_projection =
+        CompactionEnvelope::decode(encode_proto_job(&missing_trigger).as_slice())?
+            .projection
+            .expect("test Compaction projection");
+    let missing_trigger_error = persist_compaction_projection(
+        &repositories,
+        &missing_trigger_projection,
+        None,
+        Some(&nats),
+    )
+    .await
+    .expect_err("missing originating-trigger scope must fail Compaction");
+    assert!(format!("{missing_trigger_error:#}").contains("originating-trigger tickr-ctx scope"));
+
+    let mut missing_gate = build_payload("Completed", 0);
+    missing_gate.gate_signal_id = Some(Uuid::new_v4());
+    seed_scope(&nats, &missing_gate).await?;
+    let missing_gate_projection =
+        CompactionEnvelope::decode(encode_proto_job(&missing_gate).as_slice())?
+            .projection
+            .expect("test Compaction projection");
+    let missing_gate_error =
+        persist_compaction_projection(&repositories, &missing_gate_projection, None, Some(&nats))
+            .await
+            .expect_err("missing satisfied-gate scope must fail Compaction");
+    assert!(format!("{missing_gate_error:#}").contains("satisfied-gate tickr-ctx scope"));
+
     let corrupt = build_payload("Completed", 0);
     seed_scope(&nats, &corrupt).await?;
     let bucket = tickr_ctx::scope::bucket_for_namespace("default");
@@ -480,10 +549,16 @@ async fn drain_archives_a_staged_job() -> Result<(), Box<dyn std::error::Error>>
         pool.as_ref().clone(),
     ));
 
-    let payload = build_payload("Completed", 2);
+    let mut payload = build_payload("Completed", 2);
+    let trigger_signal_id = Uuid::new_v4();
+    let gate_signal_id = Uuid::new_v4();
+    payload.trigger_signal_id = Some(trigger_signal_id);
+    payload.gate_signal_id = Some(gate_signal_id);
     let wfi_id = payload.instance_id;
     let staged_bytes = encode_proto_job(&payload);
     seed_scope(&nats, &payload).await?;
+    seed_context_scope(&nats, trigger_signal_id, "trigger-value", SCOPE_ENVELOPE).await?;
+    seed_context_scope(&nats, gate_signal_id, "gate-value", SCOPE_ENVELOPE).await?;
     for task in &payload.tasks {
         stage_log_batches(
             &nats,
@@ -532,10 +607,22 @@ async fn drain_archives_a_staged_job() -> Result<(), Box<dyn std::error::Error>>
     .bind(wfi_id)
     .fetch_one(pool.as_ref())
     .await?;
+    let DecodedContextArchive::Bundle(bundle) = decode_context_archive(&archived_scope)? else {
+        panic!("Compaction must write the complete versioned Context bundle");
+    };
+    assert_eq!(bundle.run.entries[0].envelope_bytes, SCOPE_ENVELOPE);
     assert_eq!(
-        archived_scope[0]["envelope_bytes"],
-        hex::encode(SCOPE_ENVELOPE),
-        "Compaction must archive the exact accepted scope bytes"
+        bundle
+            .trigger
+            .as_ref()
+            .expect("originating trigger group")
+            .entries[0]
+            .envelope_bytes,
+        SCOPE_ENVELOPE
+    );
+    assert_eq!(
+        bundle.gates[&gate_signal_id.to_string()].entries[0].envelope_bytes,
+        SCOPE_ENVELOPE
     );
 
     // The drained (acked) job must be gone from the work queue.
@@ -579,6 +666,18 @@ async fn drain_archives_a_staged_job() -> Result<(), Box<dyn std::error::Error>>
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    assert_eq!(
+        scope
+            .get(&format!("{trigger_signal_id}/trigger-value"))
+            .await?,
+        Some(SCOPE_ENVELOPE.to_vec()),
+        "Compaction must not clean the shared trigger scope"
+    );
+    assert_eq!(
+        scope.get(&format!("{gate_signal_id}/gate-value")).await?,
+        Some(SCOPE_ENVELOPE.to_vec()),
+        "Compaction must not clean the shared satisfied-gate scope"
+    );
 
     shutdown.cancel();
     let _ = drain_handle.await;

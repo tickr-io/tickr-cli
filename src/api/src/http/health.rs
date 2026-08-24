@@ -160,6 +160,7 @@ pub enum HealthCoordinationRole {
     LifecycleWork,
     LogStaging,
     ScopeStore,
+    ScopeReader,
     IngressIdempotencyStore,
     LivenessWatchdog,
     SignalAppliedNotifier,

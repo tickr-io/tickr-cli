@@ -113,6 +113,8 @@ fn assert_detail_corpus(blob: &str) {
         "version",
         "applied_patches",
         "version_snapshots",
+        "version_closures",
+        "lifetime_evidence_availability",
     ] {
         assert!(
             json.get(field).is_some(),
@@ -167,6 +169,11 @@ fn assert_detail_corpus(blob: &str) {
     assert_eq!(
         json["version_snapshots"].as_object().unwrap().len(),
         union.graph_snapshots.len()
+    );
+    assert!(json["version_closures"].as_object().unwrap().is_empty());
+    assert_eq!(
+        json["lifetime_evidence_availability"], "not_retained",
+        "legacy archive fixtures never substitute latest state"
     );
 
     // The embedded runnable section remains available for replay while also

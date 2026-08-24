@@ -11,8 +11,8 @@ use sqlx::{Row, Sqlite, Transaction};
 use uuid::Uuid;
 
 use crate::backend::{
-    repository_sqlx_error, BackendPool, RepositoryError, RepositoryErrorKind,
-    WriterRepositoryBundle,
+    repository_sqlx_error, BackendPool, ReadOnlyRepositoryBundle, RepositoryError,
+    RepositoryErrorKind, WriterRepositoryBundle,
 };
 use crate::encoding::{decode_timestamp, encode_timestamp, encode_uuid};
 
@@ -270,6 +270,58 @@ pub trait ScopeStore: Send + Sync {
             )) as ScopeStoreError)
         })
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScopeReaderErrorKind {
+    Unavailable,
+    CorruptStoredValue,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{kind}: {message}")]
+pub struct ScopeReaderError {
+    kind: ScopeReaderErrorKind,
+    message: String,
+}
+
+impl ScopeReaderError {
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        Self {
+            kind: ScopeReaderErrorKind::Unavailable,
+            message: message.into(),
+        }
+    }
+
+    pub fn corrupt_stored_value(message: impl Into<String>) -> Self {
+        Self {
+            kind: ScopeReaderErrorKind::CorruptStoredValue,
+            message: message.into(),
+        }
+    }
+
+    pub const fn kind(&self) -> ScopeReaderErrorKind {
+        self.kind
+    }
+}
+
+impl std::fmt::Display for ScopeReaderErrorKind {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Unavailable => "unavailable",
+            Self::CorruptStoredValue => "corrupt stored value",
+        })
+    }
+}
+
+pub type ScopeReaderFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<ScopeReadOutcome, ScopeReaderError>> + Send + 'a>>;
+
+/// Read-only tickr-ctx scope capability. API composition receives this narrow
+/// role rather than a ScopeStore and therefore cannot create, mutate, seal,
+/// archive, expire, or clean a scope.
+pub trait ScopeReader: Send + Sync {
+    fn read_tickr_ctx_scope(&self, scope_id: Uuid, now: DateTime<Utc>) -> ScopeReaderFuture<'_>;
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -815,6 +867,72 @@ impl WriterRepositoryBundle {
     }
 }
 
+impl ReadOnlyRepositoryBundle {
+    /// Query one SQLite-backed scope without exposing a writer connection or
+    /// mutating quarantine/lifecycle state. Distributed formations compose a
+    /// substrate-native reader instead.
+    pub async fn read_tickr_ctx_scope(
+        &self,
+        scope_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<ScopeReadOutcome, RepositoryError> {
+        let BackendPool::Sqlite(pool) = &self.pool else {
+            return Err(configuration_error(ScopeRepositoryError::RequiresSqlite));
+        };
+        let mut tx = pool.begin().await.map_err(repository_sqlx_error)?;
+        let encoded_scope_id = encode_uuid(scope_id);
+        let Some(scope) = load_scope(&mut tx, &encoded_scope_id).await? else {
+            tx.commit().await.map_err(repository_sqlx_error)?;
+            return Ok(ScopeReadOutcome::Missing);
+        };
+        if scope.state == TickrCtxScopeState::Quarantined {
+            return Err(corrupt_value(
+                scope
+                    .quarantine_reason
+                    .unwrap_or_else(|| "scope is quarantined".to_owned()),
+            ));
+        }
+        if matches!(
+            scope.state,
+            TickrCtxScopeState::Snapshotted | TickrCtxScopeState::Cleaned
+        ) {
+            let snapshot = snapshot_from_record(scope_id, &scope).map_err(corrupt_value)?;
+            tx.commit().await.map_err(repository_sqlx_error)?;
+            return Ok(ScopeReadOutcome::Archived(snapshot));
+        }
+        if let Some(bound) = age_bound(scope.created_at, now) {
+            tx.commit().await.map_err(repository_sqlx_error)?;
+            return Ok(ScopeReadOutcome::Bound(bound));
+        }
+        let values = load_scope_values(&mut tx, &encoded_scope_id).await?;
+        if let Some(bound) = stored_bounds(&values) {
+            tx.commit().await.map_err(repository_sqlx_error)?;
+            return Ok(ScopeReadOutcome::Bound(bound));
+        }
+        if let Some(diagnostic) = first_invalid_stored_envelope(&values) {
+            return Err(corrupt_value(diagnostic));
+        }
+        tx.commit().await.map_err(repository_sqlx_error)?;
+        Ok(ScopeReadOutcome::Present(values))
+    }
+}
+
+impl ScopeReader for ReadOnlyRepositoryBundle {
+    fn read_tickr_ctx_scope(&self, scope_id: Uuid, now: DateTime<Utc>) -> ScopeReaderFuture<'_> {
+        Box::pin(async move {
+            ReadOnlyRepositoryBundle::read_tickr_ctx_scope(self, scope_id, now)
+                .await
+                .map_err(|error| {
+                    if error.kind() == RepositoryErrorKind::CorruptStoredValue {
+                        ScopeReaderError::corrupt_stored_value(error.to_string())
+                    } else {
+                        ScopeReaderError::unavailable(error.to_string())
+                    }
+                })
+        })
+    }
+}
+
 impl ScopeStore for WriterRepositoryBundle {
     fn create_tickr_ctx_scope<'a>(
         &'a self,
@@ -1259,6 +1377,38 @@ fn encode_snapshot(values: &[StoredScopeValue]) -> Vec<u8> {
         append_len_prefixed(&mut bytes, &value.envelope);
     }
     bytes
+}
+/// Compute the canonical scope snapshot digest from opaque key/envelope pairs.
+/// Callers use this to verify archived evidence without decoding or re-encoding
+/// an accepted tickr-ctx envelope.
+pub fn tickr_ctx_scope_snapshot_digest<'a>(
+    entries: impl IntoIterator<Item = (&'a str, &'a [u8])>,
+) -> String {
+    let mut entries = entries.into_iter().collect::<Vec<_>>();
+    entries.sort_by(|left, right| left.0.cmp(right.0));
+    let capacity = SNAPSHOT_MAGIC.len()
+        + 4
+        + entries
+            .iter()
+            .map(|(key, envelope)| 8 + key.len() + envelope.len())
+            .sum::<usize>();
+    let mut bytes = Vec::with_capacity(capacity);
+    bytes.extend_from_slice(SNAPSHOT_MAGIC);
+    bytes.extend_from_slice(
+        &u32::try_from(entries.len())
+            .expect("scope row bound fits u32")
+            .to_be_bytes(),
+    );
+    for (key, envelope) in entries {
+        append_len_prefixed(&mut bytes, key.as_bytes());
+        append_len_prefixed(&mut bytes, envelope);
+    }
+    sha256_hex(&bytes)
+}
+
+/// Compute a lowercase SHA-256 digest for deterministic archive witnesses.
+pub fn tickr_ctx_archive_digest(bytes: &[u8]) -> String {
+    sha256_hex(bytes)
 }
 
 /// Decode a committed scope snapshot without reinterpreting its opaque value

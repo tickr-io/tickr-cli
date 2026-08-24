@@ -149,6 +149,10 @@ pub fn archived_instance_from_projection(
                 ))
             })
             .collect::<Result<_>>()?,
+        version_closures: union.version_closures.clone(),
+        lifetime_evidence_availability: normalized_lifetime_availability(
+            &union.lifetime_evidence_availability,
+        ),
         workflow_instance_code: typed_operator_code("WI", &union.id)?,
     })
 }
@@ -587,7 +591,19 @@ pub fn snapshot_from_archived(a: ip::ArchivedInstance, storage: &str) -> ip::Ins
         version: a.version,
         applied_patches: a.applied_patches,
         version_snapshots: a.version_snapshots,
+        version_closures: a.version_closures,
+        lifetime_evidence_availability: normalized_lifetime_availability(
+            &a.lifetime_evidence_availability,
+        ),
         workflow_instance_code: a.workflow_instance_code,
+    }
+}
+
+fn normalized_lifetime_availability(value: &str) -> String {
+    if value == "available" {
+        "available".to_owned()
+    } else {
+        "not_retained".to_owned()
     }
 }
 
@@ -653,5 +669,9 @@ pub fn assemble_union(
         // Carried-forward HyperNode IDs used to derive per-node replay state
         // and completed-run counts.
         pre_grounded,
+        version_closures: snap.version_closures.clone(),
+        lifetime_evidence_availability: normalized_lifetime_availability(
+            &snap.lifetime_evidence_availability,
+        ),
     }
 }

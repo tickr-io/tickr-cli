@@ -253,6 +253,67 @@ impl NatsScopeStore {
         Ok(true)
     }
 
+    /// Read one scope without changing its lifecycle state. This is the
+    /// read-only capability used for live API reads and for copying shared
+    /// signal-owned evidence during Compaction.
+    pub async fn read(&self, owner: &str) -> Result<Option<Vec<NatsScopeEntry>>, NatsScopeError> {
+        validate_owner(owner)?;
+        let Some(metadata) = self.load_metadata(owner).await? else {
+            return Ok(None);
+        };
+        self.require_identity(&metadata.value, owner)?;
+        match metadata.value.state {
+            ScopeState::Active => {
+                let entries = self.collect_owner(owner).await?;
+                let value_bytes = entries
+                    .iter()
+                    .map(|entry| entry.envelope.len())
+                    .sum::<usize>();
+                validate_bounds(entries.len(), value_bytes)?;
+                if metadata.value.row_count != entries.len()
+                    || metadata.value.value_bytes != value_bytes
+                {
+                    return Err(NatsScopeError::Corrupt(format!(
+                        "scope `{owner}` metadata disagrees with stored values"
+                    )));
+                }
+                Ok(Some(entries))
+            }
+            ScopeState::Snapshotted | ScopeState::ArchiveCommitted => {
+                let snapshot = snapshot_from_entries(owner, self.collect_owner(owner).await?)?;
+                if metadata.value.snapshot_digest.as_deref() != Some(snapshot.digest.as_str())
+                    || metadata.value.row_count != snapshot.entries.len()
+                    || metadata.value.value_bytes != snapshot.value_bytes
+                {
+                    return Err(NatsScopeError::Corrupt(format!(
+                        "scope `{owner}` changed after its snapshot was sealed"
+                    )));
+                }
+                Ok(Some(snapshot.entries))
+            }
+            ScopeState::Mutating => Err(NatsScopeError::Backend(format!(
+                "scope `{owner}` has an in-progress mutation"
+            ))),
+            ScopeState::Cleaning => Err(NatsScopeError::Corrupt(format!(
+                "scope `{owner}` cleanup is incomplete"
+            ))),
+            ScopeState::Cleaned => Err(NatsScopeError::Cleaned {
+                owner: owner.to_owned(),
+                digest: metadata.value.snapshot_digest.ok_or_else(|| {
+                    NatsScopeError::Corrupt(format!(
+                        "cleaned scope `{owner}` has no snapshot digest"
+                    ))
+                })?,
+            }),
+            ScopeState::Corrupt => Err(NatsScopeError::Corrupt(
+                metadata
+                    .value
+                    .diagnostic
+                    .unwrap_or_else(|| format!("scope `{owner}` is quarantined")),
+            )),
+        }
+    }
+
     pub async fn snapshot(&self, owner: &str) -> Result<NatsScopeSnapshot, NatsScopeError> {
         validate_owner(owner)?;
         let mut metadata = self
