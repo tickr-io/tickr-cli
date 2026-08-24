@@ -40,6 +40,8 @@ use tonic::transport::{Channel, ClientTlsConfig};
 use tonic::{Code, Request, Status, Streaming};
 use uuid::Uuid;
 
+const FORMATION_PROFILE_METADATA: &str = "x-tickr-formation-profile";
+
 // Global channel for sending relay messages
 static RELAY_TX: LazyLock<Arc<Mutex<Option<mpsc::Sender<ConductorRelayMessage>>>>> =
     LazyLock::new(|| Arc::new(Mutex::new(None)));
@@ -57,6 +59,8 @@ enum RelayEstablishmentError {
     Unauthenticated,
     #[error("Control-plane relay Tenant binding rejected")]
     Forbidden,
+    #[error("Control-plane relay Tenant identity rejected")]
+    InvalidTenant,
     #[error("Control-plane relay connection timed out")]
     Timeout,
     #[error("Control-plane relay TLS handshake failed")]
@@ -100,6 +104,7 @@ fn classify_relay_status(status: Status) -> RelayEstablishmentError {
     match status.code() {
         Code::Unauthenticated => RelayEstablishmentError::Unauthenticated,
         Code::PermissionDenied => RelayEstablishmentError::Forbidden,
+        Code::InvalidArgument => RelayEstablishmentError::InvalidTenant,
         Code::DeadlineExceeded => RelayEstablishmentError::Timeout,
         Code::Unavailable => RelayEstablishmentError::Unavailable,
         _ => RelayEstablishmentError::Protocol,
@@ -148,14 +153,46 @@ where
     S: Stream<Item = ConductorRelayMessage> + Send + 'static,
 {
     let mut request = Request::new(outbound);
-    request
-        .metadata_mut()
-        .insert("authorization", config.authorization());
+    if let Some(authorization) = config.authorization() {
+        request
+            .metadata_mut()
+            .insert("authorization", authorization);
+    }
+    request.metadata_mut().insert(
+        FORMATION_PROFILE_METADATA,
+        config
+            .formation_profile()
+            .parse()
+            .expect("validated Formation profile is gRPC metadata"),
+    );
     client
         .stream_conductor_relay(request)
         .await
         .map(tonic::Response::into_inner)
         .map_err(classify_relay_status)
+}
+fn relay_handshake(config: &ControlPlaneRelayConfig) -> ConductorRelayMessage {
+    ConductorRelayMessage {
+        entity_type: 0,
+        payload: Vec::new(),
+        tenant_id: Some(config.tenant_id().to_owned()),
+        tenant_slug: Some(config.tenant_slug().to_owned()),
+    }
+}
+
+/// Establishes and immediately closes one relay stream so credential replacement
+/// revalidates authoritative admission without starting a Conductor runtime.
+pub async fn probe_relay_admission(config: ControlPlaneRelayConfig) -> Result<()> {
+    let mut client = connect_relay_client(&config)
+        .await
+        .context("connecting to the Control-plane relay")?;
+    let handshake = relay_handshake(&config);
+    let outbound = futures::stream::once(async move { handshake });
+    let stream = establish_relay_stream(&mut client, outbound, &config)
+        .await
+        .context("revalidating Control-plane relay admission")?;
+    drop(stream);
+    Ok(())
 }
 
 /// Inject the relay-tx slot directly. Production sets it via `run_streaming`
@@ -1933,22 +1970,10 @@ async fn try_run_streaming(
         cancel_ack_token,
     ));
 
-    // Create outbound stream that takes messages from the mpsc channel
+    let initial_message = relay_handshake(relay_config);
+    // Create outbound stream that takes messages from the mpsc channel.
     let outbound = async_stream::stream! {
         let mut rx_stream = tokio_stream::wrappers::ReceiverStream::new(rx);
-
-        // Initial message to establish the connection. It self-asserts this
-        // conductor's tenant on the Control-plane relay channel at handshake — the Frontend
-        // captures it into connection state and stamps every forwarded envelope
-        // from that state, so the tenant rides addressing metadata, never a
-        // decoded payload id. Derived from the operator-set slug: every
-        // conductor of a tenant asserts the same id.
-        let initial_message = ConductorRelayMessage {
-            entity_type: 0, // Default value
-            payload: Vec::new(),
-            tenant_id: Some(TenantId::from_env().to_string()),
-            tenant_slug: None,
-        };
         yield initial_message;
 
         while let Some(msg) = rx_stream.next().await {
@@ -2327,7 +2352,6 @@ pub async fn run_streaming_lite(
         relay_config,
         definition_repository,
         roles,
-        TenantId::from_env().to_string(),
         readiness,
     )
     .await
@@ -2338,7 +2362,6 @@ async fn run_streaming_lite_at(
     relay_config: ControlPlaneRelayConfig,
     definition_repository: Arc<tickr_migrations::backend::WriterRepositoryBundle>,
     roles: Arc<dyn LiteRelayRoles>,
-    tenant_id: String,
     readiness: watch::Sender<bool>,
 ) -> Result<()> {
     use std::time::{Duration, Instant};
@@ -2358,7 +2381,6 @@ async fn run_streaming_lite_at(
             shutdown_token.clone(),
             &relay_config,
             Arc::clone(&definition_repository),
-            &tenant_id,
             Arc::clone(&roles),
             readiness.clone(),
         )
@@ -2385,19 +2407,13 @@ async fn try_run_streaming_lite(
     shutdown_token: CancellationToken,
     relay_config: &ControlPlaneRelayConfig,
     definition_repository: Arc<tickr_migrations::backend::WriterRepositoryBundle>,
-    tenant_id: &str,
     roles: Arc<dyn LiteRelayRoles>,
     readiness: watch::Sender<bool>,
 ) -> Result<()> {
     let mut client = connect_relay_client(relay_config).await?;
     let (tx, rx) = mpsc::channel::<ConductorRelayMessage>(32);
-    let outbound = tokio_stream::once(ConductorRelayMessage {
-        entity_type: 0,
-        payload: Vec::new(),
-        tenant_id: Some(tenant_id.to_owned()),
-        tenant_slug: None,
-    })
-    .chain(tokio_stream::wrappers::ReceiverStream::new(rx));
+    let outbound = tokio_stream::once(relay_handshake(relay_config))
+        .chain(tokio_stream::wrappers::ReceiverStream::new(rx));
     let mut inbound = establish_relay_stream(&mut client, outbound, relay_config).await?;
 
     init_relay_tx(tx.clone()).await;
@@ -2583,6 +2599,7 @@ mod relay_security_tests {
     struct RelayObservation {
         authorization_count: AtomicUsize,
         authorization_matches: AtomicBool,
+        formation_profile_matches: AtomicBool,
         message_count: AtomicUsize,
         message_contains_token: AtomicBool,
         certificate_metadata_seen: AtomicBool,
@@ -2612,6 +2629,16 @@ mod relay_security_tests {
             self.observation
                 .authorization_matches
                 .store(authorization_matches, Ordering::Release);
+            let formation_profiles: Vec<_> = request
+                .metadata()
+                .get_all(FORMATION_PROFILE_METADATA)
+                .iter()
+                .collect();
+            let formation_profile_matches = formation_profiles.len() == 1
+                && formation_profiles[0].as_encoded_bytes() == b"all-nats";
+            self.observation
+                .formation_profile_matches
+                .store(formation_profile_matches, Ordering::Release);
             self.observation.certificate_metadata_seen.store(
                 [
                     "x-forwarded-client-cert",
@@ -2622,7 +2649,7 @@ mod relay_security_tests {
                 .any(|name| request.metadata().contains_key(name)),
                 Ordering::Release,
             );
-            if !authorization_matches {
+            if !authorization_matches || !formation_profile_matches {
                 return Err(Status::unauthenticated("relay credential was not admitted"));
             }
 
@@ -3368,6 +3395,9 @@ mod relay_security_tests {
         .unwrap();
         assert_eq!(observation.authorization_count.load(Ordering::Acquire), 1);
         assert!(observation.authorization_matches.load(Ordering::Acquire));
+        assert!(observation
+            .formation_profile_matches
+            .load(Ordering::Acquire));
         assert!(!observation.message_contains_token.load(Ordering::Acquire));
         assert!(!observation
             .certificate_metadata_seen
@@ -3418,6 +3448,10 @@ mod relay_security_tests {
                 RelayEstablishmentError::Forbidden,
             ),
             (
+                Status::invalid_argument("sentinel credential"),
+                RelayEstablishmentError::InvalidTenant,
+            ),
+            (
                 Status::deadline_exceeded("sentinel credential"),
                 RelayEstablishmentError::Timeout,
             ),
@@ -3459,11 +3493,19 @@ mod lite_relay_tests {
     static ENVIRONMENT_LOCK: Mutex<()> = Mutex::new(());
 
     struct RelayEnvironment {
-        previous: [(&'static str, Option<OsString>); 4],
+        previous: [(&'static str, Option<OsString>); 5],
     }
 
     impl RelayEnvironment {
         fn set(relay_url: &str, tenant_slug: &str) -> Self {
+            Self::set_with_bearer(relay_url, tenant_slug, Some(TEST_BEARER_TOKEN))
+        }
+
+        fn set_disabled(relay_url: &str, tenant_slug: &str) -> Self {
+            Self::set_with_bearer(relay_url, tenant_slug, None)
+        }
+
+        fn set_with_bearer(relay_url: &str, tenant_slug: &str, bearer: Option<&str>) -> Self {
             let environment = Self {
                 previous: [
                     (
@@ -3471,6 +3513,7 @@ mod lite_relay_tests {
                         std::env::var_os("TICKR_CTRL_RELAY_URL"),
                     ),
                     ("TICKR_TENANT_SLUG", std::env::var_os("TICKR_TENANT_SLUG")),
+                    ("TICKR_TENANT_ID", std::env::var_os("TICKR_TENANT_ID")),
                     (
                         "TICKR_CONTROL_PLANE_BEARER_TOKEN",
                         std::env::var_os("TICKR_CONTROL_PLANE_BEARER_TOKEN"),
@@ -3483,7 +3526,16 @@ mod lite_relay_tests {
             };
             std::env::set_var("TICKR_CTRL_RELAY_URL", relay_url);
             std::env::set_var("TICKR_TENANT_SLUG", tenant_slug);
-            std::env::set_var("TICKR_CONTROL_PLANE_BEARER_TOKEN", TEST_BEARER_TOKEN);
+            std::env::set_var(
+                "TICKR_TENANT_ID",
+                TenantId::from_slug(tenant_slug).to_string(),
+            );
+            match bearer {
+                Some(bearer) => {
+                    std::env::set_var("TICKR_CONTROL_PLANE_BEARER_TOKEN", bearer);
+                }
+                None => std::env::remove_var("TICKR_CONTROL_PLANE_BEARER_TOKEN"),
+            }
             std::env::set_var("TICKR_ALLOW_INSECURE_CONTROL_PLANE_LOOPBACK", "true");
             environment
         }
@@ -3617,6 +3669,23 @@ mod lite_relay_tests {
         .unwrap();
     }
 
+    #[test]
+    fn resolved_disabled_installation_projects_identity_without_relay_proof() {
+        let _lock = ENVIRONMENT_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let slug = "Legacy.Name_7";
+        let _environment = RelayEnvironment::set_disabled("http://127.0.0.1:50052", slug);
+        let config = ControlPlaneRelayConfig::from_env().unwrap();
+
+        assert!(config.authorization().is_none());
+        assert_eq!(config.tenant_slug(), slug);
+        assert_eq!(config.tenant_id(), TenantId::from_slug(slug).to_string());
+        let handshake = relay_handshake(&config);
+        assert_eq!(handshake.tenant_slug.as_deref(), Some(slug));
+        assert_eq!(handshake.tenant_id.as_deref(), Some(config.tenant_id()));
+    }
+
     #[tokio::test]
     async fn lite_relay_uses_configured_control_plane_relay_url() {
         let _lock = ENVIRONMENT_LOCK
@@ -3636,6 +3705,16 @@ mod lite_relay_tests {
         let _environment =
             RelayEnvironment::set(&format!("http://{address}"), "configured-relay-tenant");
         let relay_config = ControlPlaneRelayConfig::from_env().unwrap();
+        assert!(relay_config.authorization_is_sensitive());
+        let handshake = relay_handshake(&relay_config);
+        assert_eq!(
+            handshake.tenant_slug.as_deref(),
+            Some("configured-relay-tenant")
+        );
+        assert_eq!(
+            handshake.tenant_id.as_deref(),
+            Some(relay_config.tenant_id())
+        );
         let (_directory, repository) = definition_repository().await;
         let shutdown = CancellationToken::new();
         let (readiness_tx, mut readiness) = watch::channel(false);
@@ -3682,7 +3761,6 @@ mod lite_relay_tests {
             relay_config,
             repository,
             Arc::new(NoopRoles),
-            "test-tenant".to_owned(),
             readiness_tx,
         ));
 
@@ -3768,7 +3846,6 @@ mod lite_relay_tests {
             relay_config,
             Arc::clone(&repository),
             Arc::new(NoopRoles),
-            "test-tenant".to_owned(),
             readiness_tx,
         ));
 
@@ -3790,6 +3867,26 @@ mod lite_relay_tests {
 
         shutdown.cancel();
         relay.await.unwrap().unwrap();
+        outage.cancel();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn credential_rotation_probe_establishes_a_fresh_relay_stream() {
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = socket.local_addr().unwrap();
+        drop(socket);
+        let connections = Arc::new(AtomicUsize::new(0));
+        let outage = CancellationToken::new();
+        let server = start_relay(address, Arc::clone(&connections), outage.clone(), None).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let config =
+            ControlPlaneRelayConfig::new(&format!("http://{address}"), TEST_BEARER_TOKEN, true)
+                .unwrap();
+
+        probe_relay_admission(config).await.unwrap();
+        await_connections(&connections, 1).await;
+
         outage.cancel();
         server.abort();
     }

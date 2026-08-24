@@ -6,6 +6,7 @@ use serde::{Deserialize, Deserializer, Serializer};
 use crate::tenant::TenantId;
 
 pub const INSTALLATION_BOOTSTRAP_SCHEMA_VERSION: u32 = 1;
+pub const FORMATION_PROFILE_ENV: &str = "TICKR_FORMATION_PROFILE";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BootstrapValidationError {
@@ -223,7 +224,7 @@ fn parse_timestamp(
         .map_err(|_| BootstrapValidationError::InvalidTimestamp(field))
 }
 
-fn is_safe_tenant_slug(value: &str) -> bool {
+pub fn is_safe_tenant_slug(value: &str) -> bool {
     let bytes = value.as_bytes();
     (1..=63).contains(&bytes.len())
         && bytes[0].is_ascii_alphanumeric()
