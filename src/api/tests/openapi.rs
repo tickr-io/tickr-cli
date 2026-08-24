@@ -4,6 +4,10 @@ const EXPECTED_OPERATIONS: &[(&str, &str)] = &[
     ("/", "get"),
     ("/health", "get"),
     ("/api/health", "get"),
+    ("/api/activity/events", "get"),
+    ("/api/activity/events/{event_id}", "get"),
+    ("/api/activity/signals", "get"),
+    ("/api/activity/signals/{signal_id}", "get"),
     ("/api/compaction/quarantine", "get"),
     ("/api/compaction/quarantine/{id}/redrive", "post"),
     ("/api/runs", "get"),
@@ -32,6 +36,7 @@ const EXPECTED_OPERATIONS: &[(&str, &str)] = &[
     ("/api/dashboard/clock", "get"),
     ("/api/dashboard/upcoming", "get"),
     ("/api/events", "get"),
+    ("/api/events/{server_event_id}", "get"),
     ("/api/workflows/{workflow_id}/instances/{workflow_instance_id}/tasks/{task_instance_id}/logs", "get"),
 ];
 

@@ -1,0 +1,32 @@
+# Canonical bounded profile. Four workers run ordinary tests while formation,
+# local-process, and shared-clock groups retain explicit smaller caps.
+[profile.bounded]
+test-threads = 4
+fail-fast = false
+retries = 0
+status-level = "pass"
+final-status-level = "fail"
+failure-output = "immediate-final"
+success-output = "never"
+
+[test-groups.formation]
+max-threads = 2
+
+[test-groups.local-process]
+max-threads = 2
+
+[test-groups.shared-clock]
+max-threads = 1
+
+[[profile.bounded.overrides]]
+filter = "binary_id(=tickr::mcp_stdio_test) & test(/^(tickr_lite|all_nats)_mcp_tracer/)"
+test-group = "formation"
+
+[[profile.bounded.overrides]]
+filter = "test(/relay::service::active_reconciliation_tests::/)"
+test-group = "shared-clock"
+
+
+[[profile.bounded.overrides]]
+filter = "package(tickr) & kind(test)"
+test-group = "local-process"

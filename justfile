@@ -252,6 +252,17 @@ verify:
     echo "verify: ok"
 
 test *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    docker info >/dev/null
+    if [[ -n "{{args}}" ]]; then
+        exec scripts/test_with_isolated_postgres.sh {{args}}
+    fi
+    source .envrc
+    exec python3 scripts/run_nextest_lanes.py
+
+# Release-confidence fallback and compatibility path for focused Cargo filters.
+test-serial *args:
     docker info >/dev/null
     scripts/test_with_isolated_postgres.sh {{args}}
 
@@ -267,6 +278,11 @@ disabled-lite-smoke ctrl_root:
     docker info >/dev/null
     CARGO_TARGET_DIR="{{ctrl_root}}/target" cargo build --locked --manifest-path "{{ctrl_root}}/Cargo.toml" -p tickr_frontend --features smoke-test-harness --example disabled_lite_smoke_harness
     TICKR_DISABLED_LITE_SMOKE_HARNESS="{{ctrl_root}}/target/debug/examples/disabled_lite_smoke_harness" cargo test --locked -p tickr --test disabled_lite_smoke_test disabled_lite_smoke -- --ignored --exact --test-threads=1
+
+# Expensive selection audit; the canonical gate checks lane ownership from the
+# same complete nextest inventory without rebuilding Cargo's serial inventory.
+test-inventory:
+    python3 scripts/verify_nextest_inventory.py
 
 # Run the complete supportability evidence against disposable external services.
 all-redis-release-gate:

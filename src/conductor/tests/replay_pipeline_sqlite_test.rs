@@ -758,12 +758,13 @@ async fn file_backed_crash_boundaries_recover_with_stable_effect_identities() {
     writer.close().await;
 
     let writer = factory.open_writer().await.unwrap();
+    let before_expiry = lease_now + chrono::Duration::milliseconds(25);
     assert!(writer
         .lease_replays(ReplayLeaseRequest {
             owner: "too-early",
-            now: Utc::now(),
-            expires_at: Utc::now() + chrono::Duration::seconds(1),
-            eligible_before: Utc::now(),
+            now: before_expiry,
+            expires_at: before_expiry + chrono::Duration::seconds(1),
+            eligible_before: before_expiry,
             limit: 1,
         })
         .await
