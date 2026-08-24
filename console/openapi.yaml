@@ -1,5 +1,325 @@
 components:
   schemas:
+    ActivityEffectKind:
+      enum:
+      - Trigger
+      - GateOutcome
+      - Cancel
+      - ReplayTrigger
+      - ReplayResume
+      type: string
+    ActivityEffectResponse:
+      properties:
+        authoritative_evidence_count:
+          format: int64
+          type:
+          - integer
+          - 'null'
+        edge_id:
+          format: uuid
+          type:
+          - string
+          - 'null'
+        kind:
+          $ref: '#/components/schemas/ActivityEffectKind'
+        observed_at:
+          type: string
+        server_event_code:
+          type:
+          - string
+          - 'null'
+        server_event_id:
+          format: uuid
+          type:
+          - string
+          - 'null'
+        server_event_occurred_at:
+          type:
+          - string
+          - 'null'
+        target:
+          type:
+          - string
+          - 'null'
+        target_id:
+          format: uuid
+          type:
+          - string
+          - 'null'
+        target_kind:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/ActivityEffectTargetKind'
+        workflow_id:
+          format: uuid
+          type:
+          - string
+          - 'null'
+        workflow_instance_code:
+          type:
+          - string
+          - 'null'
+        workflow_instance_id:
+          format: uuid
+          type:
+          - string
+          - 'null'
+      required:
+      - kind
+      - observed_at
+      type: object
+    ActivityEffectTargetKind:
+      enum:
+      - Workflow
+      - WorkflowInstance
+      - Edge
+      - ByTag
+      - ReplayRun
+      type: string
+    ActivityEventDetailResponse:
+      properties:
+        event:
+          $ref: '#/components/schemas/ActivityEventResponse'
+        payload: {}
+        signals:
+          items:
+            $ref: '#/components/schemas/ActivitySignalRefResponse'
+          type: array
+      required:
+      - event
+      - signals
+      type: object
+    ActivityEventResponse:
+      properties:
+        event_code:
+          type: string
+        event_id:
+          format: uuid
+          type: string
+        idempotency_key:
+          type:
+          - string
+          - 'null'
+        payload_availability:
+          $ref: '#/components/schemas/ActivityPayloadAvailability'
+        received_at:
+          type: string
+        rejection_reason:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/ActivityRejectionReason'
+        result:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/ActivityEventResult'
+        state:
+          $ref: '#/components/schemas/ActivityEventState'
+        transport:
+          $ref: '#/components/schemas/ActivityTransport'
+        trigger_name:
+          type:
+          - string
+          - 'null'
+        workflow_id:
+          format: uuid
+          type:
+          - string
+          - 'null'
+      required:
+      - event_id
+      - event_code
+      - received_at
+      - transport
+      - state
+      - payload_availability
+      type: object
+    ActivityEventResult:
+      enum:
+      - Translated
+      - Unmatched
+      - PartiallyTranslated
+      - Rejected
+      type: string
+    ActivityEventState:
+      enum:
+      - Received
+      - Translating
+      - Settled
+      type: string
+    ActivityEventsPageResponse:
+      properties:
+        history_started_at:
+          type: string
+        items:
+          items:
+            $ref: '#/components/schemas/ActivityEventResponse'
+          type: array
+        matching_count:
+          format: int64
+          type: integer
+        next_cursor:
+          type:
+          - string
+          - 'null'
+      required:
+      - items
+      - matching_count
+      - history_started_at
+      type: object
+    ActivityPayloadAvailability:
+      enum:
+      - Available
+      - Unavailable
+      type: string
+    ActivityRejectionReason:
+      enum:
+      - WorkflowNotFound
+      - InputValidation
+      - CaptureExtraction
+      - TranslationRejected
+      type: string
+    ActivitySignalDetailResponse:
+      properties:
+        effects:
+          items:
+            $ref: '#/components/schemas/ActivityEffectResponse'
+          type: array
+        signal:
+          $ref: '#/components/schemas/ActivitySignalResponse'
+      required:
+      - signal
+      - effects
+      type: object
+    ActivitySignalRefResponse:
+      properties:
+        applied_effect_count:
+          format: int64
+          type: integer
+        expected_effect_count:
+          format: int64
+          type:
+          - integer
+          - 'null'
+        result:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/ActivitySignalResult'
+        signal_code:
+          type: string
+        signal_id:
+          format: uuid
+          type: string
+        source_kind:
+          $ref: '#/components/schemas/ActivitySignalSourceKind'
+        state:
+          $ref: '#/components/schemas/ActivitySignalState'
+        variant:
+          $ref: '#/components/schemas/ActivitySignalVariant'
+      required:
+      - signal_id
+      - signal_code
+      - state
+      - variant
+      - source_kind
+      - applied_effect_count
+      type: object
+    ActivitySignalResponse:
+      properties:
+        applied_effect_count:
+          format: int64
+          type: integer
+        event_code:
+          type:
+          - string
+          - 'null'
+        event_id:
+          format: uuid
+          type:
+          - string
+          - 'null'
+        expected_effect_count:
+          format: int64
+          type:
+          - integer
+          - 'null'
+        minted_at:
+          type: string
+        result:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/ActivitySignalResult'
+        signal_code:
+          type: string
+        signal_id:
+          format: uuid
+          type: string
+        source_kind:
+          $ref: '#/components/schemas/ActivitySignalSourceKind'
+        state:
+          $ref: '#/components/schemas/ActivitySignalState'
+        variant:
+          $ref: '#/components/schemas/ActivitySignalVariant'
+      required:
+      - signal_id
+      - signal_code
+      - minted_at
+      - variant
+      - source_kind
+      - state
+      - applied_effect_count
+      type: object
+    ActivitySignalResult:
+      enum:
+      - Applied
+      - NoEffect
+      - PartiallyApplied
+      - Failed
+      type: string
+    ActivitySignalSourceKind:
+      enum:
+      - ExternalEvent
+      - OperatorCommand
+      - Internal
+      type: string
+    ActivitySignalState:
+      enum:
+      - Minted
+      - Dispatching
+      - Settled
+      type: string
+    ActivitySignalVariant:
+      enum:
+      - Trigger
+      - Wakeup
+      - Cancel
+      - Resume
+      type: string
+    ActivitySignalsPageResponse:
+      properties:
+        history_started_at:
+          type: string
+        items:
+          items:
+            $ref: '#/components/schemas/ActivitySignalResponse'
+          type: array
+        matching_count:
+          format: int64
+          type: integer
+        next_cursor:
+          type:
+          - string
+          - 'null'
+      required:
+      - items
+      - matching_count
+      - history_started_at
+      type: object
+    ActivityTransport:
+      enum:
+      - Http
+      - Nats
+      - Redis
+      type: string
     AppliedPatchView:
       properties:
         applied_at:
@@ -171,10 +491,13 @@ components:
           type: string
         workflow_id:
           type: string
+        workflow_instance_code:
+          type: string
         workflow_name:
           type: string
       required:
       - id
+      - workflow_instance_code
       - workflow_id
       - name
       - workflow_name
@@ -274,6 +597,10 @@ components:
           type: string
         tenant_id:
           type: string
+        workflow_instance_code:
+          type:
+          - string
+          - 'null'
         workflow_instance_id:
           type:
           - string
@@ -362,10 +689,13 @@ components:
           items:
             $ref: '#/components/schemas/CtxEntry'
           type: array
+        signal_code:
+          type: string
         signal_id:
           type: string
       required:
       - signal_id
+      - signal_code
       - entries
       type: object
     DataPlaneSqlHealth:
@@ -430,19 +760,720 @@ components:
           type: string
         id:
           type: string
+        normalized:
+          $ref: '#/components/schemas/NormalizedEvent'
         payload: {}
         seq:
           format: int64
           type: integer
+        server_event_code:
+          type: string
         ts:
           type: string
       required:
       - seq
       - id
+      - server_event_code
       - ts
       - event_type
       - payload
+      - normalized
       type: object
+    EventAttention:
+      description: Public API contract.
+      enum:
+      - Success
+      - Failure
+      - Cancellation
+      - Waiting
+      type: string
+    EventCancelReason:
+      enum:
+      - User
+      - Timeout
+      - External
+      - Dependency
+      - Executor
+      type: string
+    EventCategory:
+      description: Public API contract.
+      enum:
+      - Workflow
+      - Task
+      - Gate
+      type: string
+    EventEntityKind:
+      enum:
+      - Tenant
+      - Workflow
+      - WorkflowInstance
+      - Task
+      - TaskInstance
+      - Edge
+      - Signal
+      - Executor
+      - Patch
+      - ExternalEvent
+      type: string
+    EventFacts:
+      oneOf:
+      - properties:
+          kind:
+            enum:
+            - create_workflow_instance
+            type: string
+          replay_seed_present:
+            type: boolean
+          requested_workflow_instance_id:
+            format: uuid
+            type:
+            - string
+            - 'null'
+          scheduled_at:
+            format: date-time
+            type:
+            - string
+            - 'null'
+          trigger_provenance:
+            $ref: '#/components/schemas/EventTriggerProvenance'
+          workflow_id:
+            format: uuid
+            type: string
+        required:
+        - workflow_id
+        - trigger_provenance
+        - replay_seed_present
+        - kind
+        type: object
+      - properties:
+          kind:
+            enum:
+            - cancel_workflow_instance
+            type: string
+          node_id:
+            format: uuid
+            type:
+            - string
+            - 'null'
+          reason:
+            $ref: '#/components/schemas/EventCancelReason'
+          workflow_instance_id:
+            format: uuid
+            type: string
+        required:
+        - workflow_instance_id
+        - reason
+        - kind
+        type: object
+      - properties:
+          kind:
+            enum:
+            - workflow_submitted
+            type: string
+          workflow_id:
+            format: uuid
+            type: string
+          workflow_version:
+            format: int64
+            type: integer
+        required:
+        - workflow_id
+        - workflow_version
+        - kind
+        type: object
+      - properties:
+          kind:
+            enum:
+            - workflow_instance_created
+            type: string
+          originating_signal_id:
+            format: uuid
+            type:
+            - string
+            - 'null'
+          workflow_instance_id:
+            format: uuid
+            type: string
+        required:
+        - workflow_instance_id
+        - kind
+        type: object
+      - properties:
+          kind:
+            enum:
+            - workflow_triggered
+            type: string
+          workflow_instance_id:
+            format: uuid
+            type: string
+        required:
+        - workflow_instance_id
+        - kind
+        type: object
+      - properties:
+          kind:
+            enum:
+            - workflow_completed
+            type: string
+          workflow_instance_id:
+            format: uuid
+            type: string
+        required:
+        - workflow_instance_id
+        - kind
+        type: object
+      - properties:
+          kind:
+            enum:
+            - workflow_failed
+            type: string
+          workflow_instance_id:
+            format: uuid
+            type: string
+        required:
+        - workflow_instance_id
+        - kind
+        type: object
+      - properties:
+          kind:
+            enum:
+            - workflow_cancelled
+            type: string
+          workflow_instance_id:
+            format: uuid
+            type: string
+        required:
+        - workflow_instance_id
+        - kind
+        type: object
+      - properties:
+          kind:
+            enum:
+            - workflow_instance_patched
+            type: string
+          patch_id:
+            format: uuid
+            type: string
+          resulting_version:
+            format: int32
+            minimum: 0
+            type: integer
+          workflow_instance_id:
+            format: uuid
+            type: string
+        required:
+        - workflow_instance_id
+        - patch_id
+        - resulting_version
+        - kind
+        type: object
+      - properties:
+          kind:
+            enum:
+            - task_instance_created
+            type: string
+          task_instance_id:
+            format: uuid
+            type: string
+        required:
+        - task_instance_id
+        - kind
+        type: object
+      - properties:
+          kind:
+            enum:
+            - task_queued
+            type: string
+          task_instance_id:
+            format: uuid
+            type: string
+        required:
+        - task_instance_id
+        - kind
+        type: object
+      - properties:
+          kind:
+            enum:
+            - task_delivered
+            type: string
+          task_id:
+            format: uuid
+            type: string
+          task_instance_id:
+            format: uuid
+            type: string
+          workflow_instance_id:
+            format: uuid
+            type: string
+        required:
+        - task_instance_id
+        - workflow_instance_id
+        - task_id
+        - kind
+        type: object
+      - properties:
+          executor_id:
+            format: uuid
+            type: string
+          kind:
+            enum:
+            - task_assigned
+            type: string
+          task_id:
+            format: uuid
+            type: string
+          task_instance_id:
+            format: uuid
+            type: string
+          workflow_instance_id:
+            format: uuid
+            type: string
+        required:
+        - task_instance_id
+        - workflow_instance_id
+        - task_id
+        - executor_id
+        - kind
+        type: object
+      - properties:
+          executor_id:
+            format: uuid
+            type: string
+          kind:
+            enum:
+            - task_started
+            type: string
+          task_id:
+            format: uuid
+            type: string
+          task_instance_id:
+            format: uuid
+            type: string
+          workflow_instance_id:
+            format: uuid
+            type: string
+        required:
+        - task_instance_id
+        - workflow_instance_id
+        - task_id
+        - executor_id
+        - kind
+        type: object
+      - properties:
+          executor_id:
+            format: uuid
+            type: string
+          kind:
+            enum:
+            - task_completed
+            type: string
+          routing_variable_names:
+            items:
+              type: string
+            type: array
+          self_patch_id:
+            format: uuid
+            type:
+            - string
+            - 'null'
+          self_patch_stall_ttl_seconds:
+            format: int64
+            type:
+            - integer
+            - 'null'
+          task_id:
+            format: uuid
+            type: string
+          task_instance_id:
+            format: uuid
+            type: string
+          workflow_instance_id:
+            format: uuid
+            type: string
+        required:
+        - task_instance_id
+        - workflow_instance_id
+        - task_id
+        - executor_id
+        - routing_variable_names
+        - kind
+        type: object
+      - properties:
+          executor_id:
+            format: uuid
+            type: string
+          kind:
+            enum:
+            - task_failed
+            type: string
+          reason:
+            $ref: '#/components/schemas/EventTaskFailureReason'
+          task_id:
+            format: uuid
+            type: string
+          task_instance_id:
+            format: uuid
+            type: string
+          workflow_instance_id:
+            format: uuid
+            type: string
+        required:
+        - task_instance_id
+        - workflow_instance_id
+        - task_id
+        - executor_id
+        - reason
+        - kind
+        type: object
+      - properties:
+          executor_id:
+            format: uuid
+            type: string
+          kind:
+            enum:
+            - task_parked
+            type: string
+          routing_variable_names:
+            items:
+              type: string
+            type: array
+          task_id:
+            format: uuid
+            type: string
+          task_instance_id:
+            format: uuid
+            type: string
+          workflow_instance_id:
+            format: uuid
+            type: string
+        required:
+        - task_instance_id
+        - workflow_instance_id
+        - task_id
+        - executor_id
+        - routing_variable_names
+        - kind
+        type: object
+      - properties:
+          kind:
+            enum:
+            - task_cancelled
+            type: string
+          reason:
+            $ref: '#/components/schemas/EventCancelReason'
+          task_id:
+            format: uuid
+            type: string
+          task_instance_id:
+            format: uuid
+            type:
+            - string
+            - 'null'
+          workflow_instance_id:
+            format: uuid
+            type: string
+        required:
+        - workflow_instance_id
+        - task_id
+        - reason
+        - kind
+        type: object
+      - properties:
+          edge_id:
+            format: uuid
+            type: string
+          kind:
+            enum:
+            - gate_dispatched
+            type: string
+          workflow_instance_id:
+            format: uuid
+            type: string
+        required:
+        - workflow_instance_id
+        - edge_id
+        - kind
+        type: object
+      - properties:
+          edge_id:
+            format: uuid
+            type: string
+          kind:
+            enum:
+            - gate_outcome
+            type: string
+          signal_id:
+            format: uuid
+            type: string
+          workflow_instance_id:
+            format: uuid
+            type: string
+        required:
+        - workflow_instance_id
+        - edge_id
+        - signal_id
+        - kind
+        type: object
+      - properties:
+          edge_id:
+            format: uuid
+            type: string
+          kind:
+            enum:
+            - gate_timeout_fired
+            type: string
+          workflow_instance_id:
+            format: uuid
+            type: string
+        required:
+        - workflow_instance_id
+        - edge_id
+        - kind
+        type: object
+      - properties:
+          kind:
+            enum:
+            - unknown
+            type: string
+          raw_event_type:
+            type: string
+        required:
+        - raw_event_type
+        - kind
+        type: object
+    EventPage:
+      description: Public API contract.
+      properties:
+        at_live_head:
+          type: boolean
+        items:
+          items:
+            $ref: '#/components/schemas/Event'
+          type: array
+        matching_count:
+          format: int64
+          type: integer
+        newer_cursor:
+          type:
+          - string
+          - 'null'
+        older_cursor:
+          type:
+          - string
+          - 'null'
+        snapshot_high_water:
+          format: int64
+          type: integer
+      required:
+      - items
+      - matching_count
+      - snapshot_high_water
+      - at_live_head
+      type: object
+    EventPullFailureClass:
+      description: Public API contract.
+      enum:
+      - auth
+      - archive
+      - timeout
+      - projection
+      type: string
+    EventPullHealth:
+      description: Public API contract.
+      properties:
+        detail:
+          type: string
+        detection_window:
+          type: string
+        failure_class:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/EventPullFailureClass'
+        fetched:
+          format: int64
+          minimum: 0
+          type:
+          - integer
+          - 'null'
+        inserted:
+          format: int64
+          minimum: 0
+          type:
+          - integer
+          - 'null'
+        status:
+          $ref: '#/components/schemas/ComponentStatus'
+      required:
+      - status
+      - detail
+      - detection_window
+      type: object
+    EventReference:
+      properties:
+        code:
+          type:
+          - string
+          - 'null'
+        id:
+          format: uuid
+          type: string
+        kind:
+          $ref: '#/components/schemas/EventEntityKind'
+        name:
+          type:
+          - string
+          - 'null'
+        workflow_id:
+          format: uuid
+          type:
+          - string
+          - 'null'
+        workflow_instance_id:
+          format: uuid
+          type:
+          - string
+          - 'null'
+      required:
+      - kind
+      - id
+      type: object
+    EventSubject:
+      properties:
+        code:
+          type:
+          - string
+          - 'null'
+        id:
+          format: uuid
+          type: string
+        kind:
+          $ref: '#/components/schemas/EventEntityKind'
+        name:
+          type:
+          - string
+          - 'null'
+        workflow_id:
+          format: uuid
+          type:
+          - string
+          - 'null'
+        workflow_instance_id:
+          format: uuid
+          type:
+          - string
+          - 'null'
+      required:
+      - kind
+      - id
+      type: object
+    EventTaskFailureReason:
+      enum:
+      - ExecutorReported
+      - ExecutionTimeout
+      - LivenessTimeout
+      type: string
+    EventTriggerProvenance:
+      oneOf:
+      - properties:
+          kind:
+            enum:
+            - cron
+            type: string
+        required:
+        - kind
+        type: object
+      - properties:
+          kind:
+            enum:
+            - manual
+            type: string
+          signal_id:
+            format: uuid
+            type: string
+        required:
+        - signal_id
+        - kind
+        type: object
+      - properties:
+          kind:
+            enum:
+            - external
+            type: string
+          signal_id:
+            format: uuid
+            type: string
+        required:
+        - signal_id
+        - kind
+        type: object
+      - properties:
+          kind:
+            enum:
+            - wakeup
+            type: string
+          name:
+            type: string
+          signal_id:
+            format: uuid
+            type: string
+        required:
+        - signal_id
+        - name
+        - kind
+        type: object
+      - properties:
+          kind:
+            enum:
+            - replay
+            type: string
+          pre_grounded:
+            items:
+              format: uuid
+              type: string
+            type: array
+          resume_from:
+            items:
+              format: uuid
+              type: string
+            type: array
+          signal_id:
+            format: uuid
+            type: string
+          source_instance_id:
+            format: uuid
+            type: string
+        required:
+        - signal_id
+        - source_instance_id
+        - resume_from
+        - pre_grounded
+        - kind
+        type: object
+    EventType:
+      description: Public API contract.
+      enum:
+      - CreateWorkflowInstance
+      - CancelWorkflowInstance
+      - WorkflowSubmitted
+      - WorkflowInstanceCreated
+      - WorkflowTriggered
+      - WorkflowCompleted
+      - WorkflowFailed
+      - WorkflowCancelled
+      - WorkflowInstancePatched
+      - TaskInstanceCreated
+      - TaskQueued
+      - TaskDelivered
+      - TaskAssigned
+      - TaskStarted
+      - TaskCompleted
+      - TaskFailed
+      - TaskParked
+      - TaskCancelled
+      - GateDispatched
+      - GateOutcome
+      - GateTimeoutFired
+      type: string
     ExecutorCapacityInterpretation:
       description: Public API contract.
       enum:
@@ -566,6 +1597,10 @@ components:
           type:
           - string
           - 'null'
+        signal_code:
+          type:
+          - string
+          - 'null'
         signal_id:
           type:
           - string
@@ -685,6 +1720,10 @@ components:
           $ref: '#/components/schemas/ComponentHealth'
         data_plane_sql:
           $ref: '#/components/schemas/DataPlaneSqlHealth'
+        event_pull:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/EventPullHealth'
         executors:
           $ref: '#/components/schemas/ExecutorHealth'
         formation:
@@ -905,6 +1944,8 @@ components:
           - 'null'
         workflow_id:
           type: string
+        workflow_instance_code:
+          type: string
         workflow_name:
           type: string
         workflow_version:
@@ -912,6 +1953,7 @@ components:
           type: integer
       required:
       - id
+      - workflow_instance_code
       - workflow_id
       - name
       - workflow_name
@@ -926,6 +1968,22 @@ components:
       - task_instances
       - graph
       - routing_variables
+      type: object
+    NormalizedEvent:
+      properties:
+        facts:
+          $ref: '#/components/schemas/EventFacts'
+        references:
+          items:
+            $ref: '#/components/schemas/EventReference'
+          type: array
+        subject:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/EventSubject'
+      required:
+      - references
+      - facts
       type: object
     PatchAcceptedResponse:
       properties:
@@ -1015,11 +2073,14 @@ components:
           type: string
         source_format:
           type: string
+        workflow_instance_code:
+          type: string
         workflow_instance_id:
           type: string
       required:
       - patch_id
       - workflow_instance_id
+      - workflow_instance_code
       - source
       - source_format
       type: object
@@ -1045,6 +2106,8 @@ components:
           $ref: '#/components/schemas/PatchLifecycleStatus'
         updated_at:
           type: string
+        workflow_instance_code:
+          type: string
         workflow_instance_id:
           format: uuid
           type: string
@@ -1056,6 +2119,7 @@ components:
       - status
       - updated_at
       - workflow_instance_id
+      - workflow_instance_code
       type: object
     PathCancelBody:
       description: Public API contract.
@@ -1183,10 +2247,13 @@ components:
           items:
             type: string
           type: array
+        replay_instance_code:
+          type: string
         replay_instance_id:
           type: string
       required:
       - replay_instance_id
+      - replay_instance_code
       - doomed
       type: object
     ReplayRow:
@@ -1198,6 +2265,8 @@ components:
           type:
           - string
           - 'null'
+        replay_instance_code:
+          type: string
         replay_instance_id:
           type: string
         resume_from:
@@ -1208,13 +2277,17 @@ components:
           items:
             type: string
           type: array
+        source_instance_code:
+          type: string
         source_instance_id:
           type: string
         status:
           type: string
       required:
       - replay_instance_id
+      - replay_instance_code
       - source_instance_id
+      - source_instance_code
       - status
       - resume_from
       - shadowed_keys
@@ -1265,6 +2338,8 @@ components:
           type:
           - string
           - 'null'
+        signal_code:
+          type: string
         signal_id:
           format: uuid
           type: string
@@ -1275,6 +2350,10 @@ components:
           type:
           - string
           - 'null'
+        workflow_instance_code:
+          type:
+          - string
+          - 'null'
         workflow_instance_id:
           format: uuid
           type:
@@ -1282,6 +2361,7 @@ components:
           - 'null'
       required:
       - signal_id
+      - signal_code
       - status
       type: object
     SnapshotEdgeDoc:
@@ -1446,6 +2526,8 @@ components:
           type: string
         task_id:
           type: string
+        task_instance_code:
+          type: string
         task_type:
           type: string
         transitions:
@@ -1454,6 +2536,7 @@ components:
           type: array
       required:
       - id
+      - task_instance_code
       - task_id
       - name
       - task_type
@@ -1518,17 +2601,23 @@ components:
           type: string
         task_id:
           type: string
+        task_instance_code:
+          type: string
         task_type:
           description: Public API contract.
           type: string
         workflow_id:
           type: string
+        workflow_instance_code:
+          type: string
         workflow_instance_id:
           type: string
       required:
       - id
+      - task_instance_code
       - task_id
       - workflow_instance_id
+      - workflow_instance_code
       - workflow_id
       - name
       - task_type
@@ -1636,11 +2725,14 @@ components:
           type: integer
         workflow_id:
           type: string
+        workflow_instance_code:
+          type: string
         workflow_version:
           format: int64
           type: integer
       required:
       - id
+      - workflow_instance_code
       - workflow_id
       - workflow_version
       - name
@@ -1708,6 +2800,10 @@ components:
           type:
           - array
           - 'null'
+        signal_code:
+          type:
+          - string
+          - 'null'
         signal_id:
           type:
           - string
@@ -1715,7 +2811,7 @@ components:
         source_instance:
           oneOf:
           - type: 'null'
-          - $ref: '#/components/schemas/IdentityRefDoc'
+          - $ref: '#/components/schemas/WorkflowInstanceIdentityRef'
       required:
       - kind
       type: object
@@ -1724,6 +2820,15 @@ components:
       properties:
         deduplicated:
           type: boolean
+        event_code:
+          type:
+          - string
+          - 'null'
+        event_id:
+          format: uuid
+          type:
+          - string
+          - 'null'
         scheduled_at:
           format: date-time
           type:
@@ -1747,12 +2852,15 @@ components:
           - 'null'
         workflow_id:
           type: string
+        workflow_instance_code:
+          type: string
         workflow_instance_id:
           type: string
         workflow_name:
           type: string
       required:
       - workflow_instance_id
+      - workflow_instance_code
       - workflow_id
       - workflow_name
       type: object
@@ -1920,16 +3028,29 @@ components:
           type: integer
         workflow_id:
           type: string
+        workflow_instance_code:
+          type: string
         workflow_version:
           description: Public API contract.
           format: int64
           type: integer
       required:
       - id
+      - workflow_instance_code
       - workflow_id
       - state
       - task_count
       - completed_tasks
+      type: object
+    WorkflowInstanceIdentityRef:
+      properties:
+        code:
+          type: string
+        id:
+          type: string
+      required:
+      - id
+      - code
       type: object
 info:
   description: Public API contract.
@@ -1949,6 +3070,171 @@ paths:
                 $ref: '#/components/schemas/HelloResponse'
           description: Public API contract.
       summary: API operation
+  /api/activity/events:
+    get:
+      description: Public API contract.
+      operationId: list_activity_events_handler
+      parameters:
+      - in: query
+        name: cursor
+        required: false
+        schema:
+          type: string
+      - in: query
+        name: occurred_after
+        required: false
+        schema:
+          format: date-time
+          type: string
+      - in: query
+        name: occurred_before
+        required: false
+        schema:
+          format: date-time
+          type: string
+      - in: query
+        name: state
+        required: false
+        schema:
+          items:
+            $ref: '#/components/schemas/ActivityEventState'
+          type: array
+      - in: query
+        name: result
+        required: false
+        schema:
+          items:
+            $ref: '#/components/schemas/ActivityEventResult'
+          type: array
+      - in: query
+        name: transport
+        required: false
+        schema:
+          items:
+            $ref: '#/components/schemas/ActivityTransport'
+          type: array
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ActivityEventsPageResponse'
+          description: Public API contract.
+        '400':
+          description: Public API contract.
+        '500':
+          description: Public API contract.
+      summary: List Activity Events
+  /api/activity/events/{event_id}:
+    get:
+      description: Public API contract.
+      operationId: get_activity_event_handler
+      parameters:
+      - in: path
+        name: event_id
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ActivityEventDetailResponse'
+          description: Public API contract.
+        '400':
+          description: Public API contract.
+        '404':
+          description: Public API contract.
+        '500':
+          description: Public API contract.
+      summary: Get Activity Event
+  /api/activity/signals:
+    get:
+      description: Public API contract.
+      operationId: list_activity_signals_handler
+      parameters:
+      - in: query
+        name: cursor
+        required: false
+        schema:
+          type: string
+      - in: query
+        name: occurred_after
+        required: false
+        schema:
+          format: date-time
+          type: string
+      - in: query
+        name: occurred_before
+        required: false
+        schema:
+          format: date-time
+          type: string
+      - in: query
+        name: state
+        required: false
+        schema:
+          items:
+            $ref: '#/components/schemas/ActivitySignalState'
+          type: array
+      - in: query
+        name: result
+        required: false
+        schema:
+          items:
+            $ref: '#/components/schemas/ActivitySignalResult'
+          type: array
+      - in: query
+        name: variant
+        required: false
+        schema:
+          items:
+            $ref: '#/components/schemas/ActivitySignalVariant'
+          type: array
+      - in: query
+        name: source_kind
+        required: false
+        schema:
+          items:
+            $ref: '#/components/schemas/ActivitySignalSourceKind'
+          type: array
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ActivitySignalsPageResponse'
+          description: Public API contract.
+        '400':
+          description: Public API contract.
+        '500':
+          description: Public API contract.
+      summary: List Activity Signals
+  /api/activity/signals/{signal_id}:
+    get:
+      description: Public API contract.
+      operationId: get_activity_signal_handler
+      parameters:
+      - in: path
+        name: signal_id
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ActivitySignalDetailResponse'
+          description: Public API contract.
+        '400':
+          description: Public API contract.
+        '404':
+          description: Public API contract.
+        '500':
+          description: Public API contract.
+      summary: Get Activity Signal
   /api/compaction/quarantine:
     get:
       operationId: list_compaction_quarantine_handler
@@ -2080,25 +3366,109 @@ paths:
       operationId: list_events_handler
       parameters:
       - in: query
-        name: after
+        name: occurred_after
         required: false
         schema:
-          format: int64
-          type:
-          - integer
-          - 'null'
+          type: string
+      - in: query
+        name: occurred_before
+        required: false
+        schema:
+          type: string
+      - in: query
+        name: category
+        required: false
+        schema:
+          items:
+            $ref: '#/components/schemas/EventCategory'
+          type: array
+      - in: query
+        name: event_type
+        required: false
+        schema:
+          items:
+            $ref: '#/components/schemas/EventType'
+          type: array
+      - in: query
+        name: attention
+        required: false
+        schema:
+          items:
+            $ref: '#/components/schemas/EventAttention'
+          type: array
+      - in: query
+        name: workflow_id
+        required: false
+        schema:
+          type: string
+      - in: query
+        name: workflow_instance_id
+        required: false
+        schema:
+          type: string
+      - in: query
+        name: task_instance_id
+        required: false
+        schema:
+          type: string
+      - in: query
+        name: edge_id
+        required: false
+        schema:
+          type: string
+      - in: query
+        name: signal_id
+        required: false
+        schema:
+          type: string
+      - in: query
+        name: patch_id
+        required: false
+        schema:
+          type: string
+      - in: query
+        name: cursor
+        required: false
+        schema:
+          type: string
       responses:
         '200':
           content:
             application/json:
               schema:
-                items:
-                  $ref: '#/components/schemas/Event'
-                type: array
+                $ref: '#/components/schemas/EventPage'
+          description: Public API contract.
+        '400':
           description: Public API contract.
         '500':
           description: Public API contract.
-      summary: API operation
+        '503':
+          description: Public API contract.
+      summary: List Event history
+  /api/events/{server_event_id}:
+    get:
+      description: Public API contract.
+      operationId: get_event_handler
+      parameters:
+      - in: path
+        name: server_event_id
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Event'
+          description: Public API contract.
+        '400':
+          description: Public API contract.
+        '404':
+          description: Public API contract.
+        '500':
+          description: Public API contract.
+      summary: Get Server Event
   /api/health:
     get:
       description: Public API contract.
@@ -2413,17 +3783,74 @@ paths:
       summary: API operation
   /api/workflows/instances/{id}/events:
     get:
-      description: Public API contract.
       operationId: list_workflow_instance_events_handler
       parameters:
       - in: query
-        name: after
+        name: occurred_after
         required: false
         schema:
-          format: int64
-          type:
-          - integer
-          - 'null'
+          type: string
+      - in: query
+        name: occurred_before
+        required: false
+        schema:
+          type: string
+      - in: query
+        name: category
+        required: false
+        schema:
+          items:
+            $ref: '#/components/schemas/EventCategory'
+          type: array
+      - in: query
+        name: event_type
+        required: false
+        schema:
+          items:
+            $ref: '#/components/schemas/EventType'
+          type: array
+      - in: query
+        name: attention
+        required: false
+        schema:
+          items:
+            $ref: '#/components/schemas/EventAttention'
+          type: array
+      - in: query
+        name: workflow_id
+        required: false
+        schema:
+          type: string
+      - in: query
+        name: workflow_instance_id
+        required: false
+        schema:
+          type: string
+      - in: query
+        name: task_instance_id
+        required: false
+        schema:
+          type: string
+      - in: query
+        name: edge_id
+        required: false
+        schema:
+          type: string
+      - in: query
+        name: signal_id
+        required: false
+        schema:
+          type: string
+      - in: query
+        name: patch_id
+        required: false
+        schema:
+          type: string
+      - in: query
+        name: cursor
+        required: false
+        schema:
+          type: string
       - in: path
         name: id
         required: true
@@ -2434,15 +3861,15 @@ paths:
           content:
             application/json:
               schema:
-                items:
-                  $ref: '#/components/schemas/Event'
-                type: array
+                $ref: '#/components/schemas/EventPage'
           description: Public API contract.
         '400':
           description: Public API contract.
         '500':
           description: Public API contract.
-      summary: API operation
+        '503':
+          description: Public API contract.
+      summary: List Workflow-instance Event history
   /api/workflows/instances/{id}/patch:
     post:
       description: Public API contract.
@@ -2601,17 +4028,74 @@ paths:
       summary: API operation
   /api/workflows/instances/{id}/tasks/{task_id}/events:
     get:
-      description: Public API contract.
       operationId: list_task_instance_events_handler
       parameters:
       - in: query
-        name: after
+        name: occurred_after
         required: false
         schema:
-          format: int64
-          type:
-          - integer
-          - 'null'
+          type: string
+      - in: query
+        name: occurred_before
+        required: false
+        schema:
+          type: string
+      - in: query
+        name: category
+        required: false
+        schema:
+          items:
+            $ref: '#/components/schemas/EventCategory'
+          type: array
+      - in: query
+        name: event_type
+        required: false
+        schema:
+          items:
+            $ref: '#/components/schemas/EventType'
+          type: array
+      - in: query
+        name: attention
+        required: false
+        schema:
+          items:
+            $ref: '#/components/schemas/EventAttention'
+          type: array
+      - in: query
+        name: workflow_id
+        required: false
+        schema:
+          type: string
+      - in: query
+        name: workflow_instance_id
+        required: false
+        schema:
+          type: string
+      - in: query
+        name: task_instance_id
+        required: false
+        schema:
+          type: string
+      - in: query
+        name: edge_id
+        required: false
+        schema:
+          type: string
+      - in: query
+        name: signal_id
+        required: false
+        schema:
+          type: string
+      - in: query
+        name: patch_id
+        required: false
+        schema:
+          type: string
+      - in: query
+        name: cursor
+        required: false
+        schema:
+          type: string
       - in: path
         name: id
         required: true
@@ -2627,15 +4111,15 @@ paths:
           content:
             application/json:
               schema:
-                items:
-                  $ref: '#/components/schemas/Event'
-                type: array
+                $ref: '#/components/schemas/EventPage'
           description: Public API contract.
         '400':
           description: Public API contract.
         '500':
           description: Public API contract.
-      summary: API operation
+        '503':
+          description: Public API contract.
+      summary: List Task-instance Event history
   /api/workflows/register:
     post:
       description: Public API contract.
@@ -2857,7 +4341,7 @@ paths:
             schema:
               $ref: '#/components/schemas/TriggerBody'
       responses:
-        '202':
+        '200':
           content:
             application/json:
               schema:
@@ -2867,11 +4351,17 @@ paths:
           description: Public API contract.
         '404':
           description: Public API contract.
-        '408':
-          description: Public API contract.
         '409':
           description: Public API contract.
+        '413':
+          description: Public API contract.
         '500':
+          description: Public API contract.
+        '502':
+          description: Public API contract.
+        '503':
+          description: Public API contract.
+        '504':
           description: Public API contract.
       summary: API operation
   /health:

@@ -7,6 +7,7 @@ const T0 = '2026-06-12T10:00:00Z';
 function snapshotWith(gates: GateView[], routingVariables: Record<string, { kind: string; value: unknown }> = {}): InstanceSnapshot {
   return {
     id: 'wi1',
+    workflow_instance_code: 'WI-CX8BJJ',
     workflow_id: 'wf1',
     name: 'fixture',
     workflow_name: 'fixture',

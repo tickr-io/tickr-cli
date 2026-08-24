@@ -11,8 +11,33 @@ use uuid::Uuid;
 use crate::archive as ap;
 use crate::identity_code;
 use crate::instance as ip;
+use crate::operator_code;
 use crate::runnable as rp;
 use crate::workflow as wf;
+
+fn typed_operator_code(prefix: &str, id: &str) -> Result<String> {
+    let id = Uuid::parse_str(id).with_context(|| format!("invalid {prefix} identity UUID"))?;
+    Ok(format!("{prefix}-{}", operator_code(&id)))
+}
+
+fn snapshot_task_with_code(mut task: ip::SnapshotTaskInstance) -> Result<ip::SnapshotTaskInstance> {
+    task.task_instance_code = typed_operator_code("TI", &task.id)?;
+    Ok(task)
+}
+
+fn provenance_with_codes(
+    mut provenance: ip::TriggerProvenanceView,
+) -> Result<ip::TriggerProvenanceView> {
+    provenance.signal_code = provenance
+        .signal_id
+        .as_deref()
+        .map(|id| typed_operator_code("SG", id))
+        .transpose()?;
+    if let Some(source) = provenance.source_instance.as_mut() {
+        source.code = typed_operator_code("WI", &source.id)?;
+    }
+    Ok(provenance)
+}
 
 /// Deserialize the union archive projection from a terminal instance's stored
 /// JSONB.
@@ -93,12 +118,21 @@ pub fn archived_instance_from_projection(
             matches!(state, "Completed" | "Failed" | "Cancelled")
         }),
         transitions: union.transitions.clone(),
-        triggered_by: union.triggered_by.clone(),
+        triggered_by: union
+            .triggered_by
+            .clone()
+            .map(provenance_with_codes)
+            .transpose()?,
         tags: union.tags.clone(),
         task_count,
         completed_tasks,
         tasks,
-        task_instances: union.task_instances.clone(),
+        task_instances: union
+            .task_instances
+            .iter()
+            .cloned()
+            .map(snapshot_task_with_code)
+            .collect::<Result<_>>()?,
         graph: Some(snapshot_graph(graph, &minted, &pre_grounded, true)?),
         routing_variables: union.routing_variables.clone(),
         version: union.version,
@@ -113,6 +147,7 @@ pub fn archived_instance_from_projection(
                 ))
             })
             .collect::<Result<_>>()?,
+        workflow_instance_code: typed_operator_code("WI", &union.id)?,
     })
 }
 
@@ -332,6 +367,10 @@ fn snapshot_gate(gate: &rp::RunnableGate) -> Result<ip::GateView> {
             })
         })
         .collect::<Result<_>>()?;
+    let signal_code = signal_id
+        .as_deref()
+        .map(|id| typed_operator_code("SG", id))
+        .transpose()?;
     match gate
         .declaration
         .as_ref()
@@ -357,6 +396,7 @@ fn snapshot_gate(gate: &rp::RunnableGate) -> Result<ip::GateView> {
             timeout_secs: signal.timeout.as_ref().map(|duration| duration.secs),
             duration_secs: None,
             transitions,
+            signal_code,
         }),
         wf::gate::Kind::PredicateHolds(predicate) => Ok(ip::GateView {
             kind: "predicate".to_string(),
@@ -375,6 +415,7 @@ fn snapshot_gate(gate: &rp::RunnableGate) -> Result<ip::GateView> {
             timeout_secs: predicate.timeout.as_ref().map(|duration| duration.secs),
             duration_secs: None,
             transitions,
+            signal_code,
         }),
         wf::gate::Kind::TimerElapsed(timer) => Ok(ip::GateView {
             kind: "timer".to_string(),
@@ -389,6 +430,7 @@ fn snapshot_gate(gate: &rp::RunnableGate) -> Result<ip::GateView> {
             timeout_secs: None,
             duration_secs: timer.duration.as_ref().map(|duration| duration.secs),
             transitions,
+            signal_code,
         }),
     }
 }
@@ -458,6 +500,7 @@ pub fn archive_list_row_from_json(
 ) -> Result<ip::ArchivedInstanceRow> {
     let union: ap::ArchiveProjection =
         serde_json::from_value(instance_json).context("decode the archived union projection")?;
+    let workflow_instance_code = typed_operator_code("WI", &union.id)?;
     Ok(ip::ArchivedInstanceRow {
         id: union.id,
         workflow_id: union.workflow_id,
@@ -466,6 +509,7 @@ pub fn archive_list_row_from_json(
         state: union.state,
         scheduled_at: union.scheduled_at,
         task_count,
+        workflow_instance_code,
     })
 }
 
@@ -490,21 +534,26 @@ pub fn archived_task_instances_from_json(
     let union = archive_projection_from_json(instance_json)?;
     let workflow_instance_id = union.id;
     let workflow_id = union.workflow_id;
-    Ok(union
+    union
         .task_instances
         .into_iter()
-        .map(|ti| ip::ArchivedTaskInstance {
-            id: ti.id,
-            task_id: ti.task_id,
-            workflow_instance_id: workflow_instance_id.clone(),
-            workflow_id: workflow_id.clone(),
-            name: ti.name,
-            task_type: ti.task_type,
-            state: ti.state,
-            executor_id: ti.executor_id,
-            attempt: ti.attempt,
+        .map(|ti| {
+            let task_instance_code = typed_operator_code("TI", &ti.id)?;
+            Ok(ip::ArchivedTaskInstance {
+                id: ti.id,
+                task_id: ti.task_id,
+                workflow_instance_id: workflow_instance_id.clone(),
+                workflow_id: workflow_id.clone(),
+                name: ti.name,
+                task_type: ti.task_type,
+                state: ti.state,
+                executor_id: ti.executor_id,
+                attempt: ti.attempt,
+                task_instance_code,
+                workflow_instance_code: typed_operator_code("WI", &workflow_instance_id)?,
+            })
         })
-        .collect())
+        .collect()
 }
 
 /// Stamp an archive-grade projection with the read-time `storage` indicator to
@@ -536,6 +585,7 @@ pub fn snapshot_from_archived(a: ip::ArchivedInstance, storage: &str) -> ip::Ins
         version: a.version,
         applied_patches: a.applied_patches,
         version_snapshots: a.version_snapshots,
+        workflow_instance_code: a.workflow_instance_code,
     }
 }
 
@@ -556,6 +606,17 @@ pub fn assemble_union(
     graph_snapshots: HashMap<u32, rp::RunnableGraph>,
     pre_grounded: Vec<String>,
 ) -> ap::ArchiveProjection {
+    let mut triggered_by = snap.triggered_by.clone();
+    if let Some(provenance) = triggered_by.as_mut() {
+        provenance.signal_code = None;
+        if let Some(source) = provenance.source_instance.as_mut() {
+            source.code.clear();
+        }
+    }
+    let mut task_instances = snap.task_instances.clone();
+    for task in &mut task_instances {
+        task.task_instance_code.clear();
+    }
     ap::ArchiveProjection {
         // The runnable graph/tasks section — task specs at run fidelity plus the
         // runnable graph with per-node/per-gate runtime overlays.
@@ -570,7 +631,7 @@ pub fn assemble_union(
         state: snap.state.clone(),
         scheduled_at: snap.scheduled_at.clone(),
         transitions: snap.transitions.clone(),
-        triggered_by: snap.triggered_by.clone(),
+        triggered_by,
         tags: snap.tags.clone(),
         routing_variables: snap.routing_variables.clone(),
         version: snap.version,
@@ -585,7 +646,7 @@ pub fn assemble_union(
         // The archived task-instance records at the fidelity the instance-detail
         // task list renders — the full record, not the lossy list row (the union
         // is the full field set, not a merge of two lossy views).
-        task_instances: snap.task_instances.clone(),
+        task_instances,
 
         // Carried-forward HyperNode IDs used to derive per-node replay state
         // and completed-run counts.

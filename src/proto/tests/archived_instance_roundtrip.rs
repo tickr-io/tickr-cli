@@ -41,6 +41,7 @@ fn sample_graph() -> ip::SnapshotGraph {
                 kind: "signal".to_string(),
                 state: "Satisfied".to_string(),
                 signal_id: Some(uuid()),
+                signal_code: Some("SG-CX8BJJ".to_string()),
                 signal_name: Some("nightly-done".to_string()),
                 predicate: None,
                 captures: vec!["amount".to_string()],
@@ -62,6 +63,7 @@ fn sample_graph() -> ip::SnapshotGraph {
 fn sample_archived_instance() -> ip::ArchivedInstance {
     ip::ArchivedInstance {
         id: uuid(),
+        workflow_instance_code: "WI-CX8BJJ".to_string(),
         workflow_id: uuid(),
         name: "nightly-etl".to_string(),
         workflow_name: "etl".to_string(),
@@ -79,6 +81,7 @@ fn sample_archived_instance() -> ip::ArchivedInstance {
         triggered_by: Some(ip::TriggerProvenanceView {
             kind: "Manual".to_string(),
             signal_id: Some(uuid()),
+            signal_code: Some("SG-CX8BJJ".to_string()),
             name: None,
             source_instance: None,
             resume_from: vec![],
@@ -101,6 +104,7 @@ fn sample_archived_instance() -> ip::ArchivedInstance {
         }],
         task_instances: vec![ip::SnapshotTaskInstance {
             id: uuid(),
+            task_instance_code: "TI-CX8BJJ".to_string(),
             task_id: uuid(),
             name: "extract".to_string(),
             task_type: "RegularTask".to_string(),
@@ -155,6 +159,7 @@ fn archived_instance_round_trips_whole() {
 fn archived_instance_row_round_trips() {
     let original = ip::ArchivedInstanceRow {
         id: uuid(),
+        workflow_instance_code: "WI-CX8BJJ".to_string(),
         workflow_id: uuid(),
         workflow_version: 7,
         name: "run-1".to_string(),
@@ -169,8 +174,10 @@ fn archived_instance_row_round_trips() {
 fn archived_task_instance_round_trips() {
     let original = ip::ArchivedTaskInstance {
         id: uuid(),
+        task_instance_code: "TI-CX8BJJ".to_string(),
         task_id: uuid(),
         workflow_instance_id: uuid(),
+        workflow_instance_code: "WI-CX8BJJ".to_string(),
         workflow_id: uuid(),
         name: "extract".to_string(),
         task_type: "RegularTask".to_string(),
@@ -179,4 +186,36 @@ fn archived_task_instance_round_trips() {
         attempt: 1,
     };
     assert_eq!(original, round_trip(&original));
+}
+
+#[test]
+fn replay_provenance_keeps_workflow_and_graph_identity_families_distinct() {
+    let provenance = ip::TriggerProvenanceView {
+        kind: "Replay".to_string(),
+        source_instance: Some(ip::WorkflowInstanceIdentityRef {
+            id: "00000000-0000-0000-0000-000000001d0c".to_string(),
+            code: "WI-CX8BJJ".to_string(),
+        }),
+        resume_from: vec![ip::IdentityRef {
+            id: "123e4567-e89b-12d3-a456-426614174000".to_string(),
+            code: "28Z4".to_string(),
+        }],
+        ..Default::default()
+    };
+
+    let json = serde_json::to_value(provenance).expect("serialize replay provenance");
+    assert_eq!(
+        json["source_instance"],
+        serde_json::json!({
+            "id": "00000000-0000-0000-0000-000000001d0c",
+            "code": "WI-CX8BJJ"
+        })
+    );
+    assert_eq!(
+        json["resume_from"][0],
+        serde_json::json!({
+            "id": "123e4567-e89b-12d3-a456-426614174000",
+            "code": "28Z4"
+        })
+    );
 }

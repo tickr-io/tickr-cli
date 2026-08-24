@@ -153,6 +153,7 @@ fn register_and_patch_success_schemas_are_closed_and_status_specific() {
             "status",
             "updated_at",
             "workflow_instance_id",
+            "workflow_instance_code",
         ]),
         "nullable Patch status fields are present, not optional"
     );

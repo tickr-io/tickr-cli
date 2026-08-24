@@ -77,6 +77,7 @@ pub fn task_blob_new(
 pub fn embedded_task(id: Uuid, task_id: Uuid, name: &str, state: &str) -> Value {
     serde_json::to_value(ip::SnapshotTaskInstance {
         id: id.to_string(),
+        task_instance_code: String::new(),
         task_id: task_id.to_string(),
         name: name.to_string(),
         task_type: "RegularTask".to_string(),

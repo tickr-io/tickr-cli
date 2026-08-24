@@ -143,6 +143,7 @@ async fn spawn_subscriber(nats: NatsClient, pool: Arc<sqlx::PgPool>) -> Cancella
     let state = ApiCommandsState {
         definition_repository,
         nats: nats.clone(),
+        trigger_scope_store: None,
         signal_applied_notifications:
             tickr_conductor::signal_applied_notifier::all_nats_signal_applied_notifications(
                 nats.clone(),

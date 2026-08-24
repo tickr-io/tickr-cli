@@ -25,6 +25,7 @@
 //! by hand — the whole point of surfacing a handle shorter than the 36-char
 //! UUID.
 
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 /// Crockford base32 encode alphabet: `0-9` then `A-Z` with `I`, `L`, `O`, `U`
@@ -33,6 +34,9 @@ const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 /// The number of Crockford symbols in an identity code.
 const CODE_LEN: u32 = 4;
+
+/// The number of Crockford symbols in an operator correlation code.
+const OPERATOR_CODE_LEN: u32 = 6;
 
 /// Project a UUID to its four-character identity code.
 ///
@@ -46,6 +50,22 @@ pub fn identity_code(uuid: &Uuid) -> String {
         let shift = 128 - 5 * (i + 1);
         let index = ((bits >> shift) & 0x1f) as usize;
         code.push(CROCKFORD[index] as char);
+    }
+    code
+}
+
+/// Project a UUID to its six-character operator correlation code.
+///
+/// This is deliberately separate from [`identity_code`]: graph structures use
+/// their four-character UUID-bit projection, while operator-visible entity
+/// codes hash all UUID bytes before taking the digest's first 30 bits.
+pub fn operator_code(uuid: &Uuid) -> String {
+    let digest = Sha256::digest(uuid.as_bytes());
+    let bits = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) >> 2;
+    let mut code = String::with_capacity(OPERATOR_CODE_LEN as usize);
+    for i in 0..OPERATOR_CODE_LEN {
+        let shift = 5 * (OPERATOR_CODE_LEN - i - 1);
+        code.push(CROCKFORD[((bits >> shift) & 0x1f) as usize] as char);
     }
     code
 }
@@ -108,5 +128,39 @@ mod tests {
                 bad as char
             );
         }
+    }
+
+    #[test]
+    fn operator_code_is_six_crockford_symbols() {
+        let code = operator_code(&Uuid::new_v4());
+        assert_eq!(code.len(), 6);
+        assert!(code.bytes().all(|byte| CROCKFORD.contains(&byte)));
+        assert!(!code.bytes().any(|byte| b"ILOU".contains(&byte)));
+    }
+
+    #[test]
+    fn operator_code_golden_vectors_are_stable() {
+        for (uuid, expected) in [
+            ("00000000-0000-0000-0000-000000000000", "6X3GHZ"),
+            ("ffffffff-ffff-ffff-ffff-ffffffffffff", "BB3AB5"),
+            ("123e4567-e89b-12d3-a456-426614174000", "41JVPA"),
+        ] {
+            assert_eq!(operator_code(&Uuid::parse_str(uuid).unwrap()), expected);
+        }
+    }
+
+    #[test]
+    fn operator_code_collision_fixture_remains_stable() {
+        let first = Uuid::parse_str("00000000-0000-0000-0000-000000001d0c").unwrap();
+        let second = Uuid::parse_str("00000000-0000-0000-0000-0000000024be").unwrap();
+        assert_eq!(operator_code(&first), "CX8BJJ");
+        assert_eq!(operator_code(&second), "CX8BJJ");
+    }
+
+    #[test]
+    fn operator_code_hashes_bytes_outside_the_uuid_prefix() {
+        let first = Uuid::parse_str("00000000-0000-0000-0000-000000000000").unwrap();
+        let second = Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
+        assert_ne!(operator_code(&first), operator_code(&second));
     }
 }

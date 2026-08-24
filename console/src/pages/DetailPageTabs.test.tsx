@@ -26,6 +26,7 @@ vi.mock('@/api/hooks', async (importOriginal) => {
 
 const snapshot: InstanceSnapshot = {
   id: 'instance-1',
+  workflow_instance_code: 'WI-CX8BJJ',
   workflow_id: 'workflow-1',
   name: 'Deploy the settlement service',
   workflow_name: 'settlement_deploy',
@@ -59,6 +60,7 @@ const snapshot: InstanceSnapshot = {
   task_instances: [
     {
       id: 'task-instance-1',
+      task_instance_code: 'TI-CX8BJJ',
       task_id: 'task-definition-1',
       name: 'Wait for approval',
       task_type: 'RegularTask',

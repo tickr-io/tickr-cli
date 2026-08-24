@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { ChevronRight } from 'lucide-react';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { StateBadge } from '@/components/StateBadge';
+import { OperatorCode } from '@/components/OperatorCode';
 import type { WorkflowInstance } from '@/api/client';
 
 /** Terminal run states — everything else is "live" (non-terminal). */
@@ -67,8 +68,13 @@ export function InstancesTable({
             >
               <TableCell>
                 <div className="font-medium">{inst.name}</div>
-                <div className="font-mono text-xs text-muted-foreground">
-                  {inst.id.slice(0, 8)} {live && <span className="live-tag">live</span>}
+                <div className="mt-1 flex flex-wrap items-center gap-1 text-xs text-muted-foreground">
+                  <OperatorCode
+                    code={inst.workflow_instance_code}
+                    uuid={inst.id}
+                    label={`Workflow instance ${inst.name}`}
+                  />
+                  {live && <span className="live-tag">live</span>}
                 </div>
               </TableCell>
               <TableCell>

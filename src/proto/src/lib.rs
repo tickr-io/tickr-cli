@@ -95,6 +95,6 @@ pub mod identity;
 pub mod tenant;
 
 // Re-export commonly used types at the crate root
-pub use identity::identity_code;
+pub use identity::{identity_code, operator_code};
 pub use tenant::{derive_scheduled_workflow_instance_id, derive_workflow_id, TenantId};
 pub use tickr::*;

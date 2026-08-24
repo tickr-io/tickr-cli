@@ -15,6 +15,7 @@ function inst(over: Partial<WorkflowInstance>): WorkflowInstance {
     task_count: 3,
     completed_tasks: 3,
     ...over,
+    workflow_instance_code: over.workflow_instance_code ?? 'WI-CX8BJJ',
   };
 }
 
@@ -39,10 +40,10 @@ describe('InstancesTable', () => {
 
   it('liveOnly scopes the table to non-terminal runs', () => {
     const data = [
-      inst({ id: 'done', state: 'Completed' }),
-      inst({ id: 'failed', state: 'Failed' }),
-      inst({ id: 'cancelled', state: 'Cancelled' }),
-      inst({ id: 'running', state: 'InProgress' }),
+      inst({ id: 'done', name: 'done', state: 'Completed' }),
+      inst({ id: 'failed', name: 'failed', state: 'Failed' }),
+      inst({ id: 'cancelled', name: 'cancelled', state: 'Cancelled' }),
+      inst({ id: 'running', name: 'running', state: 'InProgress' }),
     ];
     const { unmount } = renderTable(data, false);
     expect(dataRows()).toHaveLength(4);
@@ -59,8 +60,8 @@ describe('InstancesTable', () => {
 
   it('sorts newest-first by scheduled_at', () => {
     renderTable([
-      inst({ id: 'older', scheduled_at: '2026-01-01T00:00:00Z' }),
-      inst({ id: 'newer', scheduled_at: '2026-02-01T00:00:00Z' }),
+      inst({ id: 'older', name: 'older', scheduled_at: '2026-01-01T00:00:00Z' }),
+      inst({ id: 'newer', name: 'newer', scheduled_at: '2026-02-01T00:00:00Z' }),
     ]);
     const rows = dataRows();
     expect(within(rows[0]).getByText(/newer/)).toBeInTheDocument();

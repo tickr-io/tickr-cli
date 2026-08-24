@@ -30,6 +30,42 @@ fn compile() -> Result<(), Box<dyn std::error::Error>> {
             "tickr.instance.TriggerProvenanceView.resume_from",
             "#[serde(default, skip_serializing_if = \"Vec::is_empty\")]",
         )
+        .field_attribute(
+            "tickr.instance.TriggerProvenanceView.signal_code",
+            "#[serde(default, skip_serializing_if = \"Option::is_none\")]",
+        )
+        .field_attribute(
+            "tickr.instance.GateView.signal_code",
+            "#[serde(default, skip_serializing_if = \"Option::is_none\")]",
+        )
+        .field_attribute(
+            "tickr.instance.InstanceSnapshot.workflow_instance_code",
+            "#[serde(default, skip_serializing_if = \"String::is_empty\")]",
+        )
+        .field_attribute(
+            "tickr.instance.ArchivedInstance.workflow_instance_code",
+            "#[serde(default, skip_serializing_if = \"String::is_empty\")]",
+        )
+        .field_attribute(
+            "tickr.instance.ArchivedInstanceRow.workflow_instance_code",
+            "#[serde(default, skip_serializing_if = \"String::is_empty\")]",
+        )
+        .field_attribute(
+            "tickr.instance.SnapshotTaskInstance.task_instance_code",
+            "#[serde(default, skip_serializing_if = \"String::is_empty\")]",
+        )
+        .field_attribute(
+            "tickr.instance.ArchivedTaskInstance.task_instance_code",
+            "#[serde(default, skip_serializing_if = \"String::is_empty\")]",
+        )
+        .field_attribute(
+            "tickr.instance.ArchivedTaskInstance.workflow_instance_code",
+            "#[serde(default, skip_serializing_if = \"String::is_empty\")]",
+        )
+        .field_attribute(
+            "tickr.instance.WorkflowInstanceIdentityRef.code",
+            "#[serde(default, skip_serializing_if = \"String::is_empty\")]",
+        )
         // The composite-patch minted map is empty for a primitive-op patch, so
         // it is omitted from the wire in that (dominant) case — a primitive
         // patch's applied-patch JSON stays byte-identical to the pre-field shape.

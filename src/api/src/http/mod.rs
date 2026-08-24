@@ -6,6 +6,8 @@ pub mod calendar;
 pub mod control_plane_client;
 pub mod ctx_reader;
 pub mod dto;
+pub(crate) mod event_enrichment;
+pub mod event_normalization;
 pub mod health;
 pub mod latest_run_resolver;
 pub mod live_archive_merge;

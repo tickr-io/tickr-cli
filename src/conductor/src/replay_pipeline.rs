@@ -45,8 +45,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_nats::Client as NatsClient;
+use chrono::Utc;
 use tickr_migrations::backend::{RepositoryError, WriterRepositoryBundle};
 use tickr_migrations::replay_repository::{
     ReplayDriveLoadOutcome, ReplayLifecycleInput, ReplayLifecycleInsertOutcome,
@@ -228,7 +229,7 @@ impl ReplayRelaySender for DefaultReplayRelaySender {
 
 /// Everything the drive needs, rebuilt deterministically from the archive so
 /// both the ingress and a re-drive produce identical work.
-struct DriveInputs {
+pub(super) struct DriveInputs {
     trigger: sp::Signal,
     plan: RehydrationPlan,
     replay_instance_id: Uuid,
@@ -257,6 +258,9 @@ pub async fn process_replay(
             .await
             .map_err(ReplayError::Persist)?
         {
+            repair_existing_replay_activity(repositories, &row)
+                .await
+                .map_err(ReplayError::Persist)?;
             return Ok(ingress_for_existing(row));
         }
     }
@@ -356,8 +360,15 @@ pub async fn process_replay(
         .await
         .map_err(ReplayError::Persist)?
     {
+        repair_existing_replay_activity(repositories, &row)
+            .await
+            .map_err(ReplayError::Persist)?;
         return Ok(ingress_for_existing(row));
     }
+
+    record_replay_trigger_activity(repositories, signal_id, replay_id)
+        .await
+        .map_err(ReplayError::Persist)?;
 
     if let Err(error) = drive_replay(repositories, sender, replay_id, shadow_writes).await {
         eprintln!("replay drive failed for {replay_id} (will re-drive): {error}");
@@ -374,28 +385,119 @@ pub async fn process_replay(
 /// release the born-Stall, and settle the row `Released`. Every step is
 /// idempotent under redelivery, so a re-drive of a partially-driven row
 /// converges.
-async fn perform_drive_effects(sender: &dyn ReplayRelaySender, inputs: &DriveInputs) -> Result<()> {
-    // Relay the Trigger first: the release Resume must arrive after the
-    // instance exists, and the relay is an ordered stream.
+pub(super) async fn perform_drive_effects(
+    repositories: &WriterRepositoryBundle,
+    sender: &dyn ReplayRelaySender,
+    inputs: &DriveInputs,
+) -> Result<()> {
+    let trigger_signal_id = Uuid::parse_str(&inputs.trigger.signal_id)
+        .context("replay Trigger carries an invalid persisted signal_id")?;
+    record_replay_trigger_activity(repositories, trigger_signal_id, inputs.replay_instance_id)
+        .await?;
+    let _ = repositories
+        .mark_activity_signal_dispatching(trigger_signal_id)
+        .await?;
     sender.send(&inputs.trigger).await?;
 
-    // A born-Stalled instance (non-empty pre-grounded set) must have its ctx
-    // scope re-hydrated and the born-Stall released; the same re-hydration step
-    // also writes the inputs-shadow keys. So run it whenever the instance is
-    // born-Stalled OR there are shadow writes to land. For a born-Stalled
-    // instance the writes land before any execution (the Stall holds until
-    // release); a replay with a shadow but nothing carried forward is not
-    // born-Stalled, so its shadow writes land right after materialisation.
     let has_shadow = !inputs.plan.shadowed.is_empty();
     if inputs.born_stalled || has_shadow {
         sender
             .rehydrate(inputs.replay_instance_id, &inputs.plan)
             .await?;
     }
-    // Only a born-Stall needs releasing; a never-Stalled instance already runs.
     if inputs.born_stalled {
-        sender
-            .send(&release_signal(inputs.replay_instance_id))
+        let release = release_signal(inputs.replay_instance_id);
+        let release_signal_id = Uuid::parse_str(&release.signal_id)
+            .context("replay Resume carries an invalid deterministic signal_id")?;
+        record_replay_resume_activity(repositories, release_signal_id, inputs.replay_instance_id)
+            .await?;
+        let _ = repositories
+            .mark_activity_signal_dispatching(release_signal_id)
+            .await?;
+        sender.send(&release).await?;
+    }
+    Ok(())
+}
+
+async fn record_replay_trigger_activity(
+    repositories: &WriterRepositoryBundle,
+    signal_id: Uuid,
+    replay_instance_id: Uuid,
+) -> Result<(), RepositoryError> {
+    use tickr_migrations::activity_repository::{
+        ActivityEffectKind, ActivityEffectTargetKind, PlannedActivityEffectInput,
+        StandaloneActivitySignalInput,
+    };
+
+    repositories
+        .record_standalone_activity_signal(
+            &StandaloneActivitySignalInput {
+                signal_id,
+                minted_at: Utc::now(),
+                variant: "Trigger",
+                source_kind: "OperatorCommand",
+            },
+            &[PlannedActivityEffectInput {
+                signal_id,
+                kind: ActivityEffectKind::ReplayTrigger,
+                target_kind: Some(ActivityEffectTargetKind::ReplayRun),
+                target_id: Some(replay_instance_id),
+                workflow_id: None,
+                workflow_instance_id: Some(replay_instance_id),
+                edge_id: None,
+            }],
+        )
+        .await
+}
+
+async fn record_replay_resume_activity(
+    repositories: &WriterRepositoryBundle,
+    signal_id: Uuid,
+    replay_instance_id: Uuid,
+) -> Result<(), RepositoryError> {
+    use tickr_migrations::activity_repository::{
+        ActivityEffectKind, ActivityEffectTargetKind, PlannedActivityEffectInput,
+        StandaloneActivitySignalInput,
+    };
+
+    repositories
+        .record_standalone_activity_signal(
+            &StandaloneActivitySignalInput {
+                signal_id,
+                minted_at: Utc::now(),
+                variant: "Resume",
+                source_kind: "Internal",
+            },
+            &[PlannedActivityEffectInput {
+                signal_id,
+                kind: ActivityEffectKind::ReplayResume,
+                target_kind: Some(ActivityEffectTargetKind::WorkflowInstance),
+                target_id: Some(replay_instance_id),
+                workflow_id: None,
+                workflow_instance_id: Some(replay_instance_id),
+                edge_id: None,
+            }],
+        )
+        .await
+}
+
+async fn repair_existing_replay_activity(
+    repositories: &WriterRepositoryBundle,
+    row: &ReplayRow,
+) -> Result<(), RepositoryError> {
+    if row.status == STATUS_VERSION_UNRESOLVABLE {
+        return Ok(());
+    }
+    record_replay_trigger_activity(repositories, row.signal_id, row.replay_instance_id).await?;
+    let _ = repositories
+        .mark_activity_signal_dispatching(row.signal_id)
+        .await?;
+    if row.status == STATUS_RELEASED && !row.pre_grounded.is_empty() {
+        let release_signal_id = Uuid::new_v5(&row.replay_instance_id, b"release");
+        record_replay_resume_activity(repositories, release_signal_id, row.replay_instance_id)
+            .await?;
+        let _ = repositories
+            .mark_activity_signal_dispatching(release_signal_id)
             .await?;
     }
     Ok(())
@@ -406,7 +508,7 @@ async fn drive(
     sender: &dyn ReplayRelaySender,
     inputs: &DriveInputs,
 ) -> Result<()> {
-    perform_drive_effects(sender, inputs).await?;
+    perform_drive_effects(repositories, sender, inputs).await?;
 
     match repositories
         .settle_replay_released(inputs.replay_instance_id)

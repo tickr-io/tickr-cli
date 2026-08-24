@@ -32,6 +32,7 @@ function mkDef(id: string, name: string) {
 function mkTi(id: string, taskId: string, state: string, cancelReason?: string) {
   return {
     id,
+    task_instance_code: `TI-${id}`,
     task_id: taskId,
     name: taskId,
     task_type: 'regular',

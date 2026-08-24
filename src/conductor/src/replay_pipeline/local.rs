@@ -226,7 +226,7 @@ async fn drive_leased_replay(
     let inputs =
         super::build_drive_inputs(repositories, &replay.lifecycle, &replay.source, Vec::new())
             .await?;
-    super::perform_drive_effects(sender, &inputs).await?;
+    super::perform_drive_effects(repositories, sender, &inputs).await?;
 
     Ok(
         match repositories

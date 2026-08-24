@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
-import { Calendar, Check, Copy, Play, Radio, RotateCcw, Zap, type LucideIcon } from 'lucide-react';
+import { Calendar, Play, Radio, RotateCcw, Zap, type LucideIcon } from 'lucide-react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -12,6 +12,7 @@ import { replaySummary } from '@/lib/replay';
 import { QueryError, TableLoading, EmptyState } from '@/components/QueryStates';
 import { InstanceEventsTab } from '@/components/InstanceEventsTab';
 import { StateBadge } from '@/components/StateBadge';
+import { OperatorCode } from '@/components/OperatorCode';
 import { InstanceTaskCards } from '@/components/InstanceTaskCards';
 import { InstanceGraphTab } from '@/components/InstanceGraphTab';
 import { InstanceTimelineTab } from '@/components/InstanceTimelineTab';
@@ -59,24 +60,6 @@ function useNow(intervalMs: number, enabled: boolean): number {
   return now;
 }
 
-function CopyButton({ value, label }: { value: string; label: string }) {
-  const [copied, setCopied] = useState(false);
-  return (
-    <Button
-      variant="ghost"
-      size="sm"
-      className="h-6 w-6 p-0 text-muted-foreground"
-      aria-label={label}
-      onClick={() => {
-        void navigator.clipboard.writeText(value);
-        setCopied(true);
-        setTimeout(() => setCopied(false), 1500);
-      }}
-    >
-      {copied ? <Check size={12} aria-hidden /> : <Copy size={12} aria-hidden />}
-    </Button>
-  );
-}
 
 const TRIGGER_ICON: Record<string, LucideIcon> = {
   Cron: Calendar,
@@ -108,11 +91,15 @@ function ReplaySubtitle({
       <span>replay of</span>
       <Link
         to={`/workflows/${wf}/instances/${summary.sourceId}`}
-        className="font-mono underline-offset-2 hover:underline"
-        title={`Open the source run ${summary.sourceId}`}
+        className="underline-offset-2 hover:underline"
       >
-        {summary.sourceCode}
+        source run
       </Link>
+      <OperatorCode
+        code={summary.sourceCode}
+        uuid={summary.sourceId}
+        label="Replay source Workflow instance"
+      />
       <span>· {summary.suffix}</span>
     </span>
   );
@@ -146,12 +133,27 @@ function ReplaysCard({
         {rows.map((r) => (
           <div key={r.replay_instance_id} className="flex flex-wrap items-center gap-2 text-sm">
             <RotateCcw size={12} aria-hidden className="text-muted-foreground" />
-            <Link
-              to={`/workflows/${wf}/instances/${r.replay_instance_id}`}
-              className="font-mono text-xs underline-offset-2 hover:underline"
-            >
-              {r.name ?? r.replay_instance_id.slice(0, 8)}
-            </Link>
+            {r.name && (
+              <Link
+                to={`/workflows/${wf}/instances/${r.replay_instance_id}`}
+                className="text-xs underline-offset-2 hover:underline"
+              >
+                {r.name}
+              </Link>
+            )}
+            <OperatorCode
+              code={r.replay_instance_code}
+              uuid={r.replay_instance_id}
+              label={`Replay Workflow instance ${r.name ?? r.replay_instance_code}`}
+            />
+            {!r.name && (
+              <Link
+                to={`/workflows/${wf}/instances/${r.replay_instance_id}`}
+                className="text-xs underline-offset-2 hover:underline"
+              >
+                Open replay
+              </Link>
+            )}
             <Badge variant="outline" className="text-xs">
               {r.status}
             </Badge>
@@ -200,17 +202,21 @@ function TriggerCellValue({
         <Icon size={14} aria-hidden className="text-muted-foreground" />
         {p.kind === 'Wakeup' && p.name ? `Wakeup · ${p.name}` : p.kind}
       </span>
-      {p.signal_id && (
-        <span className="inline-flex items-center gap-0.5">
+      {p.signal_id && p.signal_code && (
+        <span className="inline-flex items-center gap-1">
           <button
             type="button"
-            className="font-mono text-xs text-muted-foreground underline-offset-2 hover:underline"
+            className="text-xs text-muted-foreground underline-offset-2 hover:underline"
             title="Open the Context tab at the trigger scope"
             onClick={onOpenContext}
           >
-            {p.signal_id.slice(0, 8)}
+            Context
           </button>
-          <CopyButton value={p.signal_id} label="Copy originating signal id" />
+          <OperatorCode
+            code={p.signal_code}
+            uuid={p.signal_id}
+            label="Originating Signal"
+          />
         </span>
       )}
     </span>
@@ -480,10 +486,13 @@ export function InstanceDetailPage() {
             </Button>
           )}
         </div>
-        {instanceId && (
+        {instanceId && inst.data && (
           <span className="inline-flex max-w-full flex-wrap items-center gap-1.5">
-            <span className="break-all font-mono text-xs text-muted-foreground">{instanceId}</span>
-            <CopyButton value={instanceId} label="Copy instance id" />
+            <OperatorCode
+              code={inst.data.workflow_instance_code}
+              uuid={instanceId}
+              label={`Workflow instance ${inst.data.name}`}
+            />
             {handle && (
               <span className="text-xs text-muted-foreground tabular-nums">· {handle}</span>
             )}

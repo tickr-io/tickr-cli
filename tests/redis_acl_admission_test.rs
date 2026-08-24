@@ -2814,6 +2814,7 @@ async fn all_redis_workflow_recovery_release_smoke() {
             source: tickr_ctx::envelope::SignalSource::Manual,
             hash_payload: serde_json::json!({}),
             name: Some("all-Redis recovery instance".to_owned()),
+            activity: None,
         },
         workflow_instance_id,
     )

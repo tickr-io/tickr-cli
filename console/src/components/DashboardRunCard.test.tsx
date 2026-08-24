@@ -12,6 +12,7 @@ vi.mock('@/api/hooks', () => ({
 const mockSnapshot = vi.mocked(useInstanceSnapshot);
 const instance: ClockInstance = {
   id: 'instance-1',
+  workflow_instance_code: 'WI-CX8BJJ',
   workflow_id: 'workflow-1',
   name: 'Deploy the settlement service',
   workflow_name: 'settlement_deploy',
@@ -20,6 +21,7 @@ const instance: ClockInstance = {
 };
 const snapshot: InstanceSnapshot = {
   id: instance.id,
+  workflow_instance_code: instance.workflow_instance_code,
   workflow_id: instance.workflow_id,
   name: instance.name,
   workflow_name: instance.workflow_name,
@@ -53,6 +55,7 @@ const snapshot: InstanceSnapshot = {
   task_instances: [
     {
       id: 'task-instance-1',
+      task_instance_code: 'TI-CX8BJJ',
       task_id: 'task-definition-1',
       name: 'Wait for approval',
       task_type: 'RegularTask',

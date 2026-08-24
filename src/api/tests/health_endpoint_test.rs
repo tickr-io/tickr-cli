@@ -37,10 +37,11 @@ use tickr_api::http::control_plane_client::{ControlPlaneClient, ControlPlaneClie
 use tickr_api::http::health::{
     api_self, build_health_report, build_health_report_with_fleet_status, check_conductor,
     check_control_plane, check_data_plane_sql, check_executor_fleet_observations, check_executors,
-    check_nats_kv, ComponentStatus, DataPlaneSqlImplementation, ExecutorCapacityInterpretation,
-    HealthCoordinationRole, HealthFinalLogStore, HealthFormationProfile, HealthFormationTopology,
-    HealthProtocolIdentity, HealthResolvedRole, HealthRoleImplementation, HealthSubstrateSelection,
-    HealthWriterTopology, ResolvedFormationHealth,
+    check_nats_kv, ComponentStatus, DataPlaneSqlImplementation, EventPullFailureClass,
+    EventPullHealth, ExecutorCapacityInterpretation, HealthCoordinationRole, HealthFinalLogStore,
+    HealthFormationProfile, HealthFormationTopology, HealthProtocolIdentity, HealthResolvedRole,
+    HealthRoleImplementation, HealthSubstrateSelection, HealthWriterTopology,
+    ResolvedFormationHealth,
 };
 use tickr_api::http::logs_resolver::{
     LocalTaskLogStore, LogBatchPage, LogsError, LogsResolver, TaskLogs,
@@ -980,6 +981,7 @@ async fn spawn_command_consumer(nats: &async_nats::Client) -> CancellationToken 
     let state = tickr_conductor::api_commands_consumer::ApiCommandsState {
         definition_repository,
         nats: nats.clone(),
+        trigger_scope_store: None,
         signal_applied_notifications:
             tickr_conductor::signal_applied_notifier::all_nats_signal_applied_notifications(
                 nats.clone(),
@@ -1263,6 +1265,10 @@ async fn live_lite_health_reports_ready_degraded_unready_failure_and_reconnect_s
         },
     ));
     let ready = Arc::new(AtomicBool::new(false));
+    let (event_pull_health, event_pull_observation) =
+        tokio::sync::watch::channel(EventPullHealth::healthy(0, 0));
+    let event_pull_diagnostics: tickr_api::http::routes::EventPullDiagnostics =
+        Arc::new(move || event_pull_observation.borrow().clone());
     let fleet = LocalExecutorCapacity::new(
         Uuid::new_v4(),
         NonZeroUsize::new(4).expect("non-zero test capacity"),
@@ -1277,6 +1283,7 @@ async fn live_lite_health_reports_ready_degraded_unready_failure_and_reconnect_s
         test_console_asset,
         fleet,
         lite_formation_health(),
+        event_pull_diagnostics,
     );
     let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
@@ -1362,6 +1369,44 @@ async fn live_lite_health_reports_ready_degraded_unready_failure_and_reconnect_s
     assert_eq!(healthy["executors"]["configured_process_slots"], 4);
     assert_eq!(healthy["executors"]["in_flight_count"], 0);
     assert_eq!(healthy["formation"]["roles"].as_array().unwrap().len(), 13);
+    assert_eq!(healthy["event_pull"]["status"], "healthy");
+    assert_eq!(healthy["event_pull"]["fetched"], 0);
+    assert_eq!(healthy["event_pull"]["inserted"], 0);
+
+    for (failure_class, wire_class) in [
+        (EventPullFailureClass::Auth, "auth"),
+        (EventPullFailureClass::Archive, "archive"),
+        (EventPullFailureClass::Timeout, "timeout"),
+        (EventPullFailureClass::Projection, "projection"),
+    ] {
+        event_pull_health.send_replace(EventPullHealth::failed(failure_class));
+        let pull_failed: serde_json::Value = client
+            .get(format!("{base}/api/health"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(pull_failed["event_pull"]["status"], "unhealthy");
+        assert_eq!(pull_failed["event_pull"]["failure_class"], wire_class);
+        assert_eq!(pull_failed["readiness"]["ready"], false);
+        assert_eq!(pull_failed["formation"]["status"], "unhealthy");
+    }
+
+    event_pull_health.send_replace(EventPullHealth::healthy(0, 0));
+    let pull_recovered: serde_json::Value = client
+        .get(format!("{base}/api/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pull_recovered["event_pull"]["status"], "healthy");
+    assert_eq!(pull_recovered["event_pull"]["fetched"], 0);
+    assert!(pull_recovered["event_pull"].get("failure_class").is_none());
+    assert_eq!(pull_recovered["readiness"]["ready"], true);
 
     control_plane_state.store(1, Ordering::Release);
     let degraded: serde_json::Value = client

@@ -44,7 +44,13 @@ struct EnumSpec {
 }
 
 const TABLES: &[&str] = &[
+    "activity_events",
+    "activity_history_boundary",
+    "activity_signal_effects",
+    "activity_signals",
     "events",
+    "event_context",
+    "event_context_backfill_state",
     "compaction_drain_failures",
     "compaction_quarantine",
     "compaction_quarantine_history",
@@ -85,12 +91,80 @@ macro_rules! column {
 }
 
 const COLUMNS: &[ColumnSpec] = &[
+    column!("activity_events", "seq", Integer, false),
+    column!("activity_events", "event_id", Uuid, false),
+    column!("activity_events", "received_at", Timestamp, false),
+    column!("activity_events", "transport", Enum, false),
+    column!("activity_events", "workflow_id", Uuid, true),
+    column!("activity_events", "trigger_name", Text, true),
+    column!("activity_events", "idempotency_key", Text, true),
+    column!("activity_events", "state", Enum, false),
+    column!("activity_events", "result", Enum, true),
+    column!("activity_events", "rejection_reason", Enum, true),
+    column!("activity_events", "payload_availability", Enum, false),
+    column!("activity_history_boundary", "singleton", Integer, false),
+    column!("activity_history_boundary", "started_at", Timestamp, false),
+    column!("activity_signal_effects", "signal_id", Uuid, false),
+    column!("activity_signal_effects", "effect_key", Text, false),
+    column!("activity_signal_effects", "kind", Enum, false),
+    column!("activity_signal_effects", "target_kind", Enum, true),
+    column!("activity_signal_effects", "target_id", Uuid, true),
+    column!("activity_signal_effects", "workflow_id", Uuid, true),
+    column!(
+        "activity_signal_effects",
+        "workflow_instance_id",
+        Uuid,
+        true
+    ),
+    column!("activity_signal_effects", "edge_id", Uuid, true),
+    column!("activity_signal_effects", "server_event_id", Uuid, true),
+    column!(
+        "activity_signal_effects",
+        "server_event_occurred_at",
+        Timestamp,
+        true
+    ),
+    column!(
+        "activity_signal_effects",
+        "authoritative_evidence_count",
+        Integer,
+        true
+    ),
+    column!("activity_signal_effects", "observed_at", Timestamp, false),
+    column!("activity_signals", "seq", Integer, false),
+    column!("activity_signals", "signal_id", Uuid, false),
+    column!("activity_signals", "event_id", Uuid, true),
+    column!("activity_signals", "minted_at", Timestamp, false),
+    column!("activity_signals", "variant", Enum, false),
+    column!("activity_signals", "source_kind", Enum, false),
+    column!("activity_signals", "state", Enum, false),
+    column!("activity_signals", "result", Enum, true),
+    column!("activity_signals", "expected_effect_count", Integer, true),
+    column!("activity_signals", "applied_effect_count", Integer, false),
     column!("events", "seq", Integer, false),
     column!("events", "id", Uuid, false),
     column!("events", "ts", Timestamp, false),
     column!("events", "event_type", Text, false),
     column!("events", "payload", Json, false),
     column!("events", "archived_at", Timestamp, false),
+    column!("event_context", "event_id", Uuid, false),
+    column!("event_context", "category", Enum, true),
+    column!("event_context", "workflow_id", Uuid, true),
+    column!("event_context", "workflow_instance_id", Uuid, true),
+    column!("event_context", "task_instance_id", Uuid, true),
+    column!("event_context", "edge_id", Uuid, true),
+    column!("event_context", "signal_id", Uuid, true),
+    column!("event_context", "patch_id", Uuid, true),
+    column!("event_context_backfill_state", "singleton", Integer, false),
+    column!("event_context_backfill_state", "version", Integer, false),
+    column!("event_context_backfill_state", "status", Enum, false),
+    column!(
+        "event_context_backfill_state",
+        "archived_at",
+        Timestamp,
+        true
+    ),
+    column!("event_context_backfill_state", "event_id", Uuid, true),
     column!("compaction_drain_failures", "tenant_id", Uuid, false),
     column!(
         "compaction_drain_failures",
@@ -521,8 +595,32 @@ const COLUMNS: &[ColumnSpec] = &[
 
 const PRIMARY_KEYS: &[KeySpec] = &[
     KeySpec {
+        table: "activity_events",
+        columns: &["seq"],
+    },
+    KeySpec {
+        table: "activity_history_boundary",
+        columns: &["singleton"],
+    },
+    KeySpec {
+        table: "activity_signal_effects",
+        columns: &["signal_id", "effect_key"],
+    },
+    KeySpec {
+        table: "activity_signals",
+        columns: &["seq"],
+    },
+    KeySpec {
         table: "events",
         columns: &["seq"],
+    },
+    KeySpec {
+        table: "event_context",
+        columns: &["event_id"],
+    },
+    KeySpec {
+        table: "event_context_backfill_state",
+        columns: &["singleton"],
     },
     KeySpec {
         table: "compaction_drain_failures",
@@ -632,6 +730,14 @@ const PRIMARY_KEYS: &[KeySpec] = &[
 
 const UNIQUE_KEYS: &[KeySpec] = &[
     KeySpec {
+        table: "activity_events",
+        columns: &["event_id"],
+    },
+    KeySpec {
+        table: "activity_signals",
+        columns: &["signal_id"],
+    },
+    KeySpec {
         table: "events",
         columns: &["id"],
     },
@@ -670,6 +776,27 @@ const UNIQUE_KEYS: &[KeySpec] = &[
 ];
 
 const FOREIGN_KEYS: &[ForeignKeySpec] = &[
+    ForeignKeySpec {
+        table: "activity_signal_effects",
+        columns: &["signal_id"],
+        referenced_table: "activity_signals",
+        referenced_columns: &["signal_id"],
+        on_delete: "CASCADE",
+    },
+    ForeignKeySpec {
+        table: "activity_signals",
+        columns: &["event_id"],
+        referenced_table: "activity_events",
+        referenced_columns: &["event_id"],
+        on_delete: "RESTRICT",
+    },
+    ForeignKeySpec {
+        table: "event_context",
+        columns: &["event_id"],
+        referenced_table: "events",
+        referenced_columns: &["id"],
+        on_delete: "CASCADE",
+    },
     ForeignKeySpec {
         table: "task_instances",
         columns: &["workflow_instance_id"],
@@ -757,6 +884,82 @@ const FOREIGN_KEYS: &[ForeignKeySpec] = &[
 ];
 
 const ENUMS: &[EnumSpec] = &[
+    EnumSpec {
+        table: "activity_events",
+        column: "transport",
+        values: &["Http", "Nats", "Redis"],
+    },
+    EnumSpec {
+        table: "activity_events",
+        column: "state",
+        values: &["Received", "Translating", "Settled"],
+    },
+    EnumSpec {
+        table: "activity_events",
+        column: "result",
+        values: &["Translated", "Unmatched", "PartiallyTranslated", "Rejected"],
+    },
+    EnumSpec {
+        table: "activity_events",
+        column: "rejection_reason",
+        values: &[
+            "WorkflowNotFound",
+            "InputValidation",
+            "CaptureExtraction",
+            "TranslationRejected",
+        ],
+    },
+    EnumSpec {
+        table: "activity_events",
+        column: "payload_availability",
+        values: &["Available", "Unavailable"],
+    },
+    EnumSpec {
+        table: "activity_signal_effects",
+        column: "kind",
+        values: &[
+            "Trigger",
+            "GateOutcome",
+            "Cancel",
+            "ReplayTrigger",
+            "ReplayResume",
+        ],
+    },
+    EnumSpec {
+        table: "activity_signal_effects",
+        column: "target_kind",
+        values: &["Workflow", "WorkflowInstance", "Edge", "ByTag", "ReplayRun"],
+    },
+    EnumSpec {
+        table: "activity_signals",
+        column: "variant",
+        values: &["Trigger", "Wakeup", "Cancel", "Resume"],
+    },
+    EnumSpec {
+        table: "activity_signals",
+        column: "source_kind",
+        values: &["ExternalEvent", "OperatorCommand", "Internal"],
+    },
+    EnumSpec {
+        table: "activity_signals",
+        column: "state",
+        values: &["Minted", "Dispatching", "Settled"],
+    },
+    EnumSpec {
+        table: "activity_signals",
+        column: "result",
+        values: &["Applied", "NoEffect", "PartiallyApplied", "Failed"],
+    },
+    EnumSpec {
+        table: "event_context",
+        column: "category",
+        values: &["Workflow", "Task", "Gate"],
+    },
+    EnumSpec {
+        table: "event_context_backfill_state",
+        column: "status",
+        values: &["Pending", "Complete"],
+    },
     EnumSpec {
         table: "compaction_quarantine",
         column: "state",

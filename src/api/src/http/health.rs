@@ -43,6 +43,9 @@ const KV_PROBE_BUCKET: &str = COMPONENT_LIVENESS_BUCKET;
 /// liveness slack to wait out (unlike the banded rows later slices add).
 const INSTANT_WINDOW: &str = "instant";
 
+/// A failed cycle is retried by the existing Event Pull cadence.
+const PULL_INTERVAL_WINDOW: &str = "next pull cycle";
+
 /// Raw, instantaneous status for one component. Smoothing/debounce is a UI
 /// concern; the endpoint reports what it observed this request.
 #[derive(Serialize, ToSchema, Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,6 +261,74 @@ pub struct ReadinessHealth {
     pub detection_window: String,
 }
 
+/// Machine-readable Event Pull failure reported by Tickr Lite.
+#[derive(Serialize, ToSchema, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EventPullFailureClass {
+    Auth,
+    Archive,
+    Timeout,
+    Projection,
+}
+
+/// Latest Event Pull cycle observation. A successful zero-row cycle is healthy,
+/// while an upstream or projection failure is always explicit.
+#[derive(Serialize, ToSchema, Debug, Clone)]
+pub struct EventPullHealth {
+    pub status: ComponentStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_class: Option<EventPullFailureClass>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fetched: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inserted: Option<u64>,
+    pub detail: String,
+    pub detection_window: String,
+}
+
+impl EventPullHealth {
+    pub fn pending() -> Self {
+        Self {
+            status: ComponentStatus::Degraded,
+            failure_class: None,
+            fetched: None,
+            inserted: None,
+            detail: "Event Pull has not completed its first cycle".to_string(),
+            detection_window: PULL_INTERVAL_WINDOW.to_string(),
+        }
+    }
+
+    pub fn healthy(fetched: usize, inserted: u64) -> Self {
+        Self {
+            status: ComponentStatus::Healthy,
+            failure_class: None,
+            fetched: Some(fetched as u64),
+            inserted: Some(inserted),
+            detail: format!(
+                "Event Pull cycle succeeded; fetched {fetched} row(s), inserted {inserted}"
+            ),
+            detection_window: PULL_INTERVAL_WINDOW.to_string(),
+        }
+    }
+
+    pub fn failed(failure_class: EventPullFailureClass) -> Self {
+        let detail = match failure_class {
+            EventPullFailureClass::Auth => "Event Pull authentication or Tenant binding failed",
+            EventPullFailureClass::Archive => "Event archive pull failed",
+            EventPullFailureClass::Timeout => "Event Pull timed out",
+            EventPullFailureClass::Projection => "Event projection failed",
+        };
+        Self {
+            status: ComponentStatus::Unhealthy,
+            failure_class: Some(failure_class),
+            fetched: None,
+            inserted: None,
+            detail: detail.to_string(),
+            detection_window: PULL_INTERVAL_WINDOW.to_string(),
+        }
+    }
+}
+
 /// Command-path observation with its resolved implementation and protocol.
 #[derive(Serialize, ToSchema, Debug, Clone)]
 pub struct CommandPathHealth {
@@ -382,6 +453,8 @@ pub struct HealthResponse {
     pub executors: ExecutorHealth,
     pub conductor: ComponentHealth,
     pub control_plane: ComponentHealth,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_pull: Option<EventPullHealth>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub formation: Option<FormationHealth>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -672,6 +745,7 @@ pub async fn build_health_report_with_fleet_status(
         executors: check_executor_fleet(executor_fleet).await,
         conductor: check_command_bus(command_bus, ping_deadline).await,
         control_plane: check_control_plane(control_plane).await,
+        event_pull: None,
         formation: None,
         readiness: None,
         local_coordination: None,
@@ -689,6 +763,7 @@ pub async fn build_lite_health_report(
     control_plane: &ControlPlaneClient,
     executor_fleet: &dyn ExecutorFleetStatus,
     formation: &ResolvedFormationHealth,
+    event_pull: EventPullHealth,
     ready: bool,
     ping_deadline: Duration,
 ) -> HealthResponse {
@@ -702,12 +777,13 @@ pub async fn build_lite_health_report(
             observations: Vec::new(),
         }
     });
-    let readiness_status = if ready {
+    let effective_ready = ready && event_pull.status == ComponentStatus::Healthy;
+    let readiness_status = if effective_ready {
         ComponentStatus::Healthy
     } else {
         ComponentStatus::Unhealthy
     };
-    let local_status = if ready
+    let local_status = if effective_ready
         && data_plane_sql.status == ComponentStatus::Healthy
         && conductor.status == ComponentStatus::Healthy
     {
@@ -745,18 +821,19 @@ pub async fn build_lite_health_report(
         ),
         conductor: conductor.clone(),
         control_plane,
+        event_pull: Some(event_pull),
         formation: Some(formation.observed(
             readiness_status,
-            if ready {
+            if effective_ready {
                 "Tickr Lite admitted; all critical children registered"
             } else {
-                "Tickr Lite readiness withdrawn before formation cancellation"
+                "Tickr Lite readiness withdrawn or awaiting a healthy Event Pull cycle"
             },
         )),
         readiness: Some(ReadinessHealth {
-            ready,
+            ready: effective_ready,
             status: readiness_status,
-            detail: if ready {
+            detail: if effective_ready {
                 "LiteSupervisor ready"
             } else {
                 "LiteSupervisor not ready"
@@ -766,7 +843,7 @@ pub async fn build_lite_health_report(
         }),
         local_coordination: Some(ComponentHealth::instant(
             local_status,
-            if ready {
+            if effective_ready {
                 "local SQLite, journal, notification, and observation roles registered"
             } else {
                 "local coordination unavailable while LiteSupervisor is not ready"

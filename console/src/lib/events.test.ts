@@ -2,125 +2,146 @@ import { describe, it, expect } from 'vitest';
 import {
   describeEvent,
   displayOrdered,
+  mergeEventPage,
+  entityDisplay,
   matchesFilter,
   EVENT_CAT,
+  FILTERS,
   EVENT_STATE_PARITY,
   eventToken,
   relTime,
-  shortId,
 } from './events';
 import { STATE_TOKEN } from '@/api/normalize';
+import type { Event } from '@/api/client';
 
-describe('describeEvent', () => {
-  it('derives summary and id-chips from the archived payload shape', () => {
-    const { summary, chips } = describeEvent({
-      event_type: 'TaskCompleted',
-      payload: {
-        TaskCompleted: {
-          task_instance_id: 'aaaaaaaa-1111-2222-3333-444444444444',
-          workflow_instance_id: 'bbbbbbbb-1111-2222-3333-444444444444',
-          task_id: 'cccccccc-1111-2222-3333-444444444444',
-          executor_id: 'dddddddd-1111-2222-3333-444444444444',
-          routing_variables: {},
+describe('normalized Event view model', () => {
+  const a = 'aaaaaaaa-1111-2222-3333-444444444444';
+  const b = 'bbbbbbbb-1111-2222-3333-444444444444';
+  const c = 'cccccccc-1111-2222-3333-444444444444';
+  const d = 'dddddddd-1111-2222-3333-444444444444';
+  const actions: Array<[Event['normalized']['facts'], string]> = [
+    [{ kind: 'create_workflow_instance', workflow_id: a, scheduled_at: null, trigger_provenance: { kind: 'cron' }, requested_workflow_instance_id: null, replay_seed_present: false }, 'workflow instance requested'],
+    [{ kind: 'cancel_workflow_instance', workflow_instance_id: a, node_id: null, reason: 'User' }, 'cancel requested'],
+    [{ kind: 'workflow_submitted', workflow_id: a, workflow_version: 3 }, 'workflow definition submitted'],
+    [{ kind: 'workflow_instance_created', workflow_instance_id: a, originating_signal_id: null }, 'workflow instance created'],
+    [{ kind: 'workflow_triggered', workflow_instance_id: a }, 'workflow triggered'],
+    [{ kind: 'workflow_completed', workflow_instance_id: a }, 'workflow completed'],
+    [{ kind: 'workflow_failed', workflow_instance_id: a }, 'workflow failed'],
+    [{ kind: 'workflow_cancelled', workflow_instance_id: a }, 'workflow cancelled'],
+    [{ kind: 'workflow_instance_patched', workflow_instance_id: a, patch_id: b, resulting_version: 4 }, 'workflow instance patched'],
+    [{ kind: 'task_instance_created', task_instance_id: a }, 'task instance minted'],
+    [{ kind: 'task_queued', task_instance_id: a }, 'task queued for execution'],
+    [{ kind: 'task_delivered', task_instance_id: a, workflow_instance_id: b, task_id: c }, 'task delivered'],
+    [{ kind: 'task_assigned', task_instance_id: a, workflow_instance_id: b, task_id: c, executor_id: d }, 'task assigned to executor'],
+    [{ kind: 'task_started', task_instance_id: a, workflow_instance_id: b, task_id: c, executor_id: d }, 'task execution started'],
+    [{ kind: 'task_completed', task_instance_id: a, workflow_instance_id: b, task_id: c, executor_id: d, routing_variable_names: ['alpha'], self_patch_id: null, self_patch_stall_ttl_seconds: null }, 'task completed'],
+    [{ kind: 'task_failed', task_instance_id: a, workflow_instance_id: b, task_id: c, executor_id: d, reason: 'ExecutionTimeout' }, 'task failed'],
+    [{ kind: 'task_parked', task_instance_id: a, workflow_instance_id: b, task_id: c, executor_id: d, routing_variable_names: ['loop_control'] }, 'task parked — loop turn'],
+    [{ kind: 'task_cancelled', task_instance_id: null, workflow_instance_id: b, task_id: c, reason: 'Dependency' }, 'task cancelled'],
+    [{ kind: 'gate_dispatched', workflow_instance_id: a, edge_id: b }, 'edge gates dispatched'],
+    [{ kind: 'gate_outcome', workflow_instance_id: a, edge_id: b, signal_id: c }, 'gate outcome received'],
+    [{ kind: 'gate_timeout_fired', workflow_instance_id: a, edge_id: b }, 'edge gates expired — no wakeup in time'],
+    [{ kind: 'unknown', raw_event_type: 'SomeFutureEvent' }, 'event recorded'],
+  ];
+
+  it.each(actions)('renders exact generated fact action %#', (facts, action) => {
+    const described = describeEvent({
+      normalized: { subject: null, references: [], facts },
+    });
+    expect(described.action).toBe(action);
+    expect(described.action).not.toMatch(/→| from .* to /);
+  });
+
+  it('derives reason, routing names, and provenance context without reading payload values', () => {
+    const failed = describeEvent({
+      normalized: {
+        subject: null,
+        references: [],
+        facts: {
+          kind: 'task_failed',
+          task_instance_id: a,
+          workflow_instance_id: b,
+          task_id: c,
+          executor_id: d,
+          reason: 'LivenessTimeout',
         },
       },
     });
-    expect(summary).toBe('task completed');
-    const byLabel = Object.fromEntries(chips.map((c) => [c.label, c.value]));
-    expect(byLabel.task).toBe('aaaaaaaa');
-    expect(byLabel.instance).toBe('bbbbbbbb');
-    expect(byLabel.executor).toBe('dddddddd');
-    // routing_variables is a nested map, not an id — never a chip.
-    expect(chips.find((c) => c.label === 'routing_variables')).toBeUndefined();
-  });
+    expect(failed.context).toContain('reason LivenessTimeout');
 
-  it('surfaces a parked loop turn with the amber waiting category, Task filter, summary, and chips', () => {
-    // A parked turn is an unresolved, in-progress loop turn — amber `waiting`
-    // styling (the one event to spot), not happy-path neutral and not a
-    // terminal success/failure/cancel — and must be reachable under the Task
-    // filter rather than rendering as the raw-type fallback.
-    expect(EVENT_CAT.TaskParked).toBe('waiting');
-    expect(eventToken('TaskParked')).toBe('warning');
-    expect(matchesFilter('TaskParked', 'Task')).toBe(true);
-    const { summary, chips } = describeEvent({
-      event_type: 'TaskParked',
-      payload: {
-        TaskParked: {
-          task_instance_id: 'aaaaaaaa-1111-2222-3333-444444444444',
-          workflow_instance_id: 'bbbbbbbb-1111-2222-3333-444444444444',
-          task_id: 'cccccccc-1111-2222-3333-444444444444',
-          executor_id: 'dddddddd-1111-2222-3333-444444444444',
-          routing_variables: {},
+    const completed = describeEvent({
+      normalized: {
+        subject: null,
+        references: [],
+        facts: {
+          kind: 'task_completed',
+          task_instance_id: a,
+          workflow_instance_id: b,
+          task_id: c,
+          executor_id: d,
+          routing_variable_names: ['alpha', 'omega'],
+          self_patch_id: null,
+          self_patch_stall_ttl_seconds: null,
         },
       },
     });
-    expect(summary).not.toBe('TaskParked');
-    expect(summary).toBe('task parked — loop turn');
-    const byLabel = Object.fromEntries(chips.map((c) => [c.label, c.value]));
-    expect(byLabel.task).toBe('aaaaaaaa');
-    expect(byLabel.instance).toBe('bbbbbbbb');
-    expect(byLabel.taskdef).toBe('cccccccc');
-    expect(byLabel.executor).toBe('dddddddd');
+    expect(completed.context).toContain('routing alpha, omega');
   });
 
-  it('renders enum-with-data fields as their variant name', () => {
-    const { chips } = describeEvent({
-      event_type: 'CreateWorkflowInstance',
-      payload: {
-        CreateWorkflowInstance: {
-          workflow_id: 'aaaaaaaa-1111-2222-3333-444444444444',
-          scheduled_at: null,
-          triggered_by: { Manual: { signal_id: 'x' } },
-        },
-      },
-    });
-    const byLabel = Object.fromEntries(chips.map((c) => [c.label, c.value]));
-    expect(byLabel.triggered_by).toBe('Manual');
-  });
-
-  it('falls back to the event_type for unknown types instead of breaking', () => {
-    const { summary, chips } = describeEvent({
-      event_type: 'SomeFutureEvent',
-      payload: { SomeFutureEvent: {} },
-    });
-    expect(summary).toBe('SomeFutureEvent');
-    expect(chips).toEqual([]);
-  });
-
-  it('names workflow cancellation and patch milestones', () => {
-    expect(
-      describeEvent({
-        event_type: 'WorkflowCancelled',
-        payload: { WorkflowCancelled: {} },
-      }).summary,
-    ).toBe('workflow cancelled');
-    expect(
-      describeEvent({
-        event_type: 'WorkflowInstancePatched',
-        payload: { WorkflowInstancePatched: {} },
-      }).summary,
-    ).toBe('workflow instance patched');
+  it('uses name then typed code then authoritative UUID without fabricated placeholders', () => {
+    const base = {
+      kind: 'TaskInstance' as const,
+      id: a,
+      workflow_id: b,
+      workflow_instance_id: b,
+    };
+    expect(entityDisplay({ ...base, name: 'Extract orders', code: 'TI-ABC123' })).toBe('Extract orders');
+    expect(entityDisplay({ ...base, name: null, code: 'TI-ABC123' })).toBe('TI-ABC123');
+    expect(entityDisplay({ ...base, name: null, code: null })).toBe(a);
+    expect(entityDisplay({ ...base, name: null, code: null })).not.toMatch(/unknown/i);
   });
 });
 
 describe('filters', () => {
-  it('groups the real vocabulary into Workflow / Task / Gate', () => {
+  it('exposes entity-family and every lifecycle/outcome category', () => {
+    expect(FILTERS).toEqual([
+      'All',
+      'Workflow',
+      'Task',
+      'Gate',
+      'Success',
+      'Failure',
+      'Cancelled',
+      'Waiting',
+    ]);
     expect(matchesFilter('WorkflowCompleted', 'Workflow')).toBe(true);
-    expect(matchesFilter('WorkflowCancelled', 'Workflow')).toBe(true);
-    expect(matchesFilter('WorkflowInstancePatched', 'Workflow')).toBe(true);
-    expect(matchesFilter('TaskQueued', 'Task')).toBe(true);
-    expect(matchesFilter('GateTimeoutFired', 'Gate')).toBe(true);
+    expect(matchesFilter('WorkflowCompleted', 'Success')).toBe(true);
+    expect(matchesFilter('TaskCompleted', 'Success')).toBe(true);
+    expect(matchesFilter('WorkflowFailed', 'Failure')).toBe(true);
+    expect(matchesFilter('TaskFailed', 'Failure')).toBe(true);
+    expect(matchesFilter('GateTimeoutFired', 'Failure')).toBe(true);
+    expect(matchesFilter('WorkflowCancelled', 'Cancelled')).toBe(true);
+    expect(matchesFilter('TaskCancelled', 'Cancelled')).toBe(true);
+    expect(matchesFilter('TaskParked', 'Waiting')).toBe(true);
+    expect(matchesFilter('GateDispatched', 'Waiting')).toBe(true);
+    expect(matchesFilter('GateOutcome', 'Gate')).toBe(true);
     expect(matchesFilter('TaskQueued', 'Workflow')).toBe(false);
-    expect(matchesFilter('GateOutcome', 'Task')).toBe(false);
     expect(matchesFilter('anything', 'All')).toBe(true);
+    expect(matchesFilter('SomeFutureEvent', 'Success')).toBe(false);
   });
 
-  it('covers every categorized event type with some filter beyond All', () => {
-    for (const eventType of Object.keys(EVENT_CAT)) {
-      const matched = (['Workflow', 'Task', 'Gate'] as const).some((f) =>
-        matchesFilter(eventType, f),
-      );
-      expect(matched, `${eventType} must belong to a filter group`).toBe(true);
+  it('covers every categorized Event through its exact category filter', () => {
+    const filterForCategory = {
+      workflow: 'Workflow',
+      task: 'Task',
+      gate: 'Gate',
+      success: 'Success',
+      failure: 'Failure',
+      cancel: 'Cancelled',
+      waiting: 'Waiting',
+    } as const;
+    for (const [eventType, category] of Object.entries(EVENT_CAT)) {
+      expect(matchesFilter(eventType, filterForCategory[category]), eventType).toBe(true);
     }
   });
 
@@ -190,7 +211,13 @@ describe('cross-map palette parity', () => {
     expect(eventToken('WorkflowCancelled')).toBe('neutral');
     expect(eventToken('TaskCancelled')).toBe(STATE_TOKEN.cancelled);
     expect(
-      eventToken('TaskCancelled', { TaskCancelled: { reason: 'Timeout' } }),
+      eventToken('TaskCancelled', {
+        kind: 'task_cancelled',
+        task_instance_id: null,
+        workflow_instance_id: 'aaaaaaaa-1111-2222-3333-444444444444',
+        task_id: 'bbbbbbbb-1111-2222-3333-444444444444',
+        reason: 'Timeout',
+      }),
     ).toBe('destructive');
   });
 
@@ -246,6 +273,26 @@ describe('lifecycle colour buckets', () => {
   });
 });
 
+describe('arrival buffer merge', () => {
+  const ev = (seq: number) => ({ seq });
+
+  it('deduplicates concurrent initial pages and preserves fresh-first arrival order', () => {
+    expect(
+      mergeEventPage([ev(4), ev(3), ev(3)], [ev(3), ev(2), ev(1)], 200).map(
+        (event) => event.seq,
+      ),
+    ).toEqual([4, 3, 2, 1]);
+  });
+
+  it('applies the buffer cap after deduplication', () => {
+    expect(mergeEventPage([ev(4), ev(3)], [ev(3), ev(2), ev(1)], 3).map((event) => event.seq)).toEqual([
+      4,
+      3,
+      2,
+    ]);
+  });
+});
+
 describe('display order (occurrence time, arrival tiebreak)', () => {
   const ev = (seq: number, ts: string) => ({ seq, ts });
 
@@ -292,8 +339,4 @@ describe('time rendering', () => {
     expect(relTime('2026-06-10T09:00:00Z', now)).toBe('2d ago');
   });
 
-  it('shortId truncates uuids and passes other values through', () => {
-    expect(shortId('aaaaaaaa-1111-2222-3333-444444444444')).toBe('aaaaaaaa');
-    expect(shortId('Cron')).toBe('Cron');
-  });
 });

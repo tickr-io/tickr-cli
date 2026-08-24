@@ -99,6 +99,7 @@ async fn control_plane_client_decodes_list_of_instances() -> Result<(), Box<dyn 
         Json(vec![
             WorkflowInstanceResponse {
                 id: Uuid::new_v4().to_string(),
+                workflow_instance_code: String::new(),
                 workflow_id: wf.to_string(),
                 workflow_version: 0,
                 name: String::new(),
@@ -109,6 +110,7 @@ async fn control_plane_client_decodes_list_of_instances() -> Result<(), Box<dyn 
             },
             WorkflowInstanceResponse {
                 id: Uuid::new_v4().to_string(),
+                workflow_instance_code: String::new(),
                 workflow_id: wf.to_string(),
                 workflow_version: 0,
                 name: String::new(),
@@ -166,6 +168,7 @@ async fn control_plane_timeout_surfaces_as_typed_error() -> Result<(), Box<dyn s
 async fn merge_includes_live_and_archive_disjointly() {
     let live = vec![WorkflowInstanceResponse {
         id: "a".to_string(),
+        workflow_instance_code: String::new(),
         workflow_id: "w".to_string(),
         workflow_version: 0,
         name: String::new(),
@@ -176,6 +179,7 @@ async fn merge_includes_live_and_archive_disjointly() {
     }];
     let archive = vec![WorkflowInstanceResponse {
         id: "b".to_string(),
+        workflow_instance_code: String::new(),
         workflow_id: "w".to_string(),
         workflow_version: 0,
         name: String::new(),
@@ -195,6 +199,7 @@ async fn merge_includes_live_and_archive_disjointly() {
 async fn merge_resolves_collision_to_archive() {
     let live = vec![WorkflowInstanceResponse {
         id: "z".to_string(),
+        workflow_instance_code: String::new(),
         workflow_id: "w".to_string(),
         workflow_version: 0,
         name: String::new(),
@@ -205,6 +210,7 @@ async fn merge_resolves_collision_to_archive() {
     }];
     let archive = vec![WorkflowInstanceResponse {
         id: "z".to_string(),
+        workflow_instance_code: String::new(),
         workflow_id: "w".to_string(),
         workflow_version: 0,
         name: String::new(),

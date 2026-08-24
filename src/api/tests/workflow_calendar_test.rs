@@ -244,6 +244,7 @@ fn live_instance(
 ) -> WorkflowInstanceResponse {
     WorkflowInstanceResponse {
         id: instance_id.to_string(),
+        workflow_instance_code: format!("WI-{}", tickr_proto::operator_code(&instance_id)),
         workflow_id: workflow_id.to_string(),
         workflow_version: 0,
         name: format!("live-{instance_id}"),

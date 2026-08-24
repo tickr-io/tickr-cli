@@ -23,6 +23,7 @@ fn assert_detail_corpus(blob: &str) {
     // task definitions and attempts, graph/gates, routing, and patch history.
     for field in [
         "id",
+        "workflow_instance_code",
         "workflow_id",
         "name",
         "workflow_name",
@@ -53,6 +54,13 @@ fn assert_detail_corpus(blob: &str) {
     }
     assert_eq!(json["storage"], "archived");
     assert_eq!(json["id"], union.id);
+    assert_eq!(
+        json["workflow_instance_code"],
+        format!(
+            "WI-{}",
+            tickr_proto::operator_code(&uuid::Uuid::parse_str(&union.id).unwrap())
+        )
+    );
     assert_eq!(json["workflow_id"], union.workflow_id);
     assert_eq!(json["workflow_name"], union.workflow_name);
     assert_eq!(json["workflow_version"], union.workflow_version);
@@ -70,8 +78,23 @@ fn assert_detail_corpus(blob: &str) {
         json["applied_patches"],
         serde_json::to_value(&union.applied_patches).unwrap()
     );
+    let mut task_instances_without_codes = json["task_instances"].clone();
+    for task in task_instances_without_codes
+        .as_array_mut()
+        .expect("task instances array")
+    {
+        let task = task.as_object_mut().expect("task instance object");
+        let id = uuid::Uuid::parse_str(task["id"].as_str().expect("task instance id")).unwrap();
+        assert_eq!(
+            task.remove("task_instance_code"),
+            Some(serde_json::json!(format!(
+                "TI-{}",
+                tickr_proto::operator_code(&id)
+            )))
+        );
+    }
     assert_eq!(
-        json["task_instances"],
+        task_instances_without_codes,
         serde_json::to_value(&union.task_instances).unwrap()
     );
     assert_eq!(

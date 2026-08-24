@@ -8,6 +8,7 @@ use sqlx::migrate::Migrator;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode};
 use sqlx::{PgPool, SqlitePool};
 
+pub mod activity_repository;
 pub mod archive_repository;
 pub mod backend;
 pub mod compaction_quarantine_repository;
@@ -83,6 +84,18 @@ pub const LOGICAL_MIGRATIONS: &[LogicalMigrationIdentity] = &[
     LogicalMigrationIdentity {
         version: 12,
         name: "compaction_quarantine",
+    },
+    LogicalMigrationIdentity {
+        version: 13,
+        name: "http_trigger_activity",
+    },
+    LogicalMigrationIdentity {
+        version: 14,
+        name: "event_history_context",
+    },
+    LogicalMigrationIdentity {
+        version: 15,
+        name: "complete_activity_coverage",
     },
 ];
 

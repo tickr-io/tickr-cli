@@ -17,7 +17,8 @@ use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use tickr_conductor::system_tasks::{pull_once, EventsPullClient, EventsPullError, PullOutcome};
 use tickr_migrations::backend::{ReadOnlyRepositoryBundle, WriterRepositoryBundle};
-use tickr_migrations::event_repository::EventFilter;
+use tickr_migrations::event_repository::{EventFilter, EventHistoryFilter};
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 mod common;
@@ -44,6 +45,25 @@ fn stub_event(event_type: &str, archived_at: DateTime<Utc>) -> StubEvent {
     }
 }
 
+#[derive(Debug, Clone, serde::Deserialize, PartialEq, Eq)]
+struct StubAncestryRequest {
+    workflow_instance_ids: Vec<Uuid>,
+    task_instance_ids: Vec<Uuid>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct StubWorkflowAncestry {
+    workflow_instance_id: Uuid,
+    workflow_id: Uuid,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct StubTaskAncestry {
+    task_instance_id: Uuid,
+    workflow_instance_id: Uuid,
+    workflow_id: Uuid,
+}
+
 struct StubState {
     rows: Vec<StubEvent>,
     respect_cursor: bool,
@@ -53,59 +73,126 @@ struct StubState {
     saw_cursor: AtomicBool,
     status: StatusCode,
     saw_authorization: AtomicBool,
+    ancestry_status: StatusCode,
+    ancestry_requests: AtomicUsize,
+    ancestry_workflows: Vec<StubWorkflowAncestry>,
+    ancestry_tasks: Vec<StubTaskAncestry>,
+    ancestry_bodies: Mutex<Vec<StubAncestryRequest>>,
+    event_tenants: Mutex<Vec<Uuid>>,
+    ancestry_tenants: Mutex<Vec<Uuid>>,
 }
 
 #[derive(serde::Deserialize)]
 struct StubQuery {
+    tenant: Uuid,
     after_archived_at: Option<DateTime<Utc>>,
     after_id: Option<Uuid>,
     #[allow(dead_code)]
     limit: Option<u32>,
 }
 
+#[derive(serde::Deserialize)]
+struct StubAncestryQuery {
+    tenant: Uuid,
+}
+
 async fn spawn_stub_coordinator(state: Arc<StubState>) -> String {
-    let app = axum::Router::new().route(
-        "/api/internal/events",
-        axum::routing::get(
-            move |headers: HeaderMap,
-                  axum::extract::Query(query): axum::extract::Query<StubQuery>| {
-                let state = Arc::clone(&state);
-                async move {
-                    state.requests.fetch_add(1, Ordering::SeqCst);
-                    if headers
-                        .get(AUTHORIZATION)
-                        .and_then(|value| value.to_str().ok())
-                        != Some(TEST_AUTHORIZATION)
-                    {
-                        return StatusCode::UNAUTHORIZED.into_response();
+    let events_state = Arc::clone(&state);
+    let ancestry_state = Arc::clone(&state);
+    let app = axum::Router::new()
+        .route(
+            "/api/internal/events",
+            axum::routing::get(
+                move |headers: HeaderMap,
+                      axum::extract::Query(query): axum::extract::Query<StubQuery>| {
+                    let state = Arc::clone(&events_state);
+                    async move {
+                        state.requests.fetch_add(1, Ordering::SeqCst);
+                        if headers
+                            .get(AUTHORIZATION)
+                            .and_then(|value| value.to_str().ok())
+                            != Some(TEST_AUTHORIZATION)
+                        {
+                            return StatusCode::UNAUTHORIZED.into_response();
+                        }
+                        state.saw_authorization.store(true, Ordering::SeqCst);
+                        state.event_tenants.lock().await.push(query.tenant);
+                        if state.status != StatusCode::OK {
+                            return state.status.into_response();
+                        }
+                        if state.stall.load(Ordering::SeqCst) {
+                            tokio::time::sleep(Duration::from_secs(60)).await;
+                        }
+                        tokio::time::sleep(state.response_delay).await;
+                        let cursor = query.after_archived_at.zip(query.after_id);
+                        if cursor.is_some() {
+                            state.saw_cursor.store(true, Ordering::SeqCst);
+                        }
+                        let mut rows = state
+                            .rows
+                            .iter()
+                            .filter(|row| {
+                                !state.respect_cursor
+                                    || cursor.is_none_or(|cursor| {
+                                        (row.archived_at, row.id) > cursor
+                                    })
+                            })
+                            .cloned()
+                            .collect::<Vec<_>>();
+                        rows.sort_by_key(|row| (row.archived_at, row.id));
+                        axum::Json(rows).into_response()
                     }
-                    state.saw_authorization.store(true, Ordering::SeqCst);
-                    if state.status != StatusCode::OK {
-                        return state.status.into_response();
+                },
+            ),
+        )
+        .route(
+            "/api/internal/event-entity-contexts",
+            axum::routing::post(
+                move |headers: HeaderMap,
+                      axum::extract::Query(query): axum::extract::Query<
+                    StubAncestryQuery,
+                >,
+                      axum::Json(request): axum::Json<StubAncestryRequest>| {
+                    let state = Arc::clone(&ancestry_state);
+                    async move {
+                        state.ancestry_requests.fetch_add(1, Ordering::SeqCst);
+                        if headers
+                            .get(AUTHORIZATION)
+                            .and_then(|value| value.to_str().ok())
+                            != Some(TEST_AUTHORIZATION)
+                        {
+                            return StatusCode::UNAUTHORIZED.into_response();
+                        }
+                        state.ancestry_tenants.lock().await.push(query.tenant);
+                        state.ancestry_bodies.lock().await.push(request.clone());
+                        if state.ancestry_status != StatusCode::OK {
+                            return state.ancestry_status.into_response();
+                        }
+                        let workflow_instances = state
+                            .ancestry_workflows
+                            .iter()
+                            .filter(|row| {
+                                request
+                                    .workflow_instance_ids
+                                    .contains(&row.workflow_instance_id)
+                            })
+                            .cloned()
+                            .collect::<Vec<_>>();
+                        let task_instances = state
+                            .ancestry_tasks
+                            .iter()
+                            .filter(|row| request.task_instance_ids.contains(&row.task_instance_id))
+                            .cloned()
+                            .collect::<Vec<_>>();
+                        axum::Json(serde_json::json!({
+                            "workflow_instances": workflow_instances,
+                            "task_instances": task_instances,
+                        }))
+                        .into_response()
                     }
-                    if state.stall.load(Ordering::SeqCst) {
-                        tokio::time::sleep(Duration::from_secs(60)).await;
-                    }
-                    tokio::time::sleep(state.response_delay).await;
-                    let cursor = query.after_archived_at.zip(query.after_id);
-                    if cursor.is_some() {
-                        state.saw_cursor.store(true, Ordering::SeqCst);
-                    }
-                    let mut rows = state
-                        .rows
-                        .iter()
-                        .filter(|row| {
-                            !state.respect_cursor
-                                || cursor.is_none_or(|cursor| (row.archived_at, row.id) > cursor)
-                        })
-                        .cloned()
-                        .collect::<Vec<_>>();
-                    rows.sort_by_key(|row| (row.archived_at, row.id));
-                    axum::Json(rows).into_response()
-                }
-            },
-        ),
-    );
+                },
+            ),
+        );
     let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
         .expect("bind stub");
@@ -145,7 +232,13 @@ fn repositories(pool: &PgPool) -> (WriterRepositoryBundle, ReadOnlyRepositoryBun
     )
 }
 
-fn state(rows: Vec<StubEvent>, respect_cursor: bool) -> Arc<StubState> {
+fn ancestry_state(
+    rows: Vec<StubEvent>,
+    respect_cursor: bool,
+    ancestry_status: StatusCode,
+    ancestry_workflows: Vec<StubWorkflowAncestry>,
+    ancestry_tasks: Vec<StubTaskAncestry>,
+) -> Arc<StubState> {
     Arc::new(StubState {
         rows,
         respect_cursor,
@@ -155,7 +248,64 @@ fn state(rows: Vec<StubEvent>, respect_cursor: bool) -> Arc<StubState> {
         saw_cursor: AtomicBool::new(false),
         status: StatusCode::OK,
         saw_authorization: AtomicBool::new(false),
+        ancestry_status,
+        ancestry_requests: AtomicUsize::new(0),
+        ancestry_workflows,
+        ancestry_tasks,
+        ancestry_bodies: Mutex::new(Vec::new()),
+        event_tenants: Mutex::new(Vec::new()),
+        ancestry_tenants: Mutex::new(Vec::new()),
     })
+}
+
+fn state(rows: Vec<StubEvent>, respect_cursor: bool) -> Arc<StubState> {
+    ancestry_state(rows, respect_cursor, StatusCode::OK, Vec::new(), Vec::new())
+}
+
+fn child_event(
+    id: u128,
+    event_type: &str,
+    payload: serde_json::Value,
+    archived_at: DateTime<Utc>,
+) -> StubEvent {
+    StubEvent {
+        id: Uuid::from_u128(id),
+        ts: archived_at - chrono::Duration::seconds(1),
+        event_type: event_type.to_owned(),
+        payload,
+        archived_at,
+    }
+}
+
+async fn insert_archive_ancestry(
+    pool: &PgPool,
+    workflow_id: Uuid,
+    workflow_instance_id: Uuid,
+    task_instance_id: Uuid,
+) {
+    sqlx::query(
+        "INSERT INTO workflow_instances (id, workflow_id, name, state, instance) \
+         VALUES ($1, $2, 'archived run', 'Completed', $3)",
+    )
+    .bind(workflow_instance_id)
+    .bind(workflow_id)
+    .bind(serde_json::json!({}))
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO task_instances \
+         (id, workflow_instance_id, workflow_id, task_id, name, state, task_instance) \
+         VALUES ($1, $2, $3, $4, 'archived task', 'Completed', $5)",
+    )
+    .bind(task_instance_id)
+    .bind(workflow_instance_id)
+    .bind(workflow_id)
+    .bind(Uuid::new_v4())
+    .bind(serde_json::json!({}))
+    .execute(pool)
+    .await
+    .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -209,6 +359,13 @@ async fn concurrent_cycles_duplicate_fetch_but_commit_one_dense_projection() {
         saw_cursor: AtomicBool::new(false),
         status: StatusCode::OK,
         saw_authorization: AtomicBool::new(false),
+        ancestry_status: StatusCode::OK,
+        ancestry_requests: AtomicUsize::new(0),
+        ancestry_workflows: Vec::new(),
+        ancestry_tasks: Vec::new(),
+        ancestry_bodies: Mutex::new(Vec::new()),
+        event_tenants: Mutex::new(Vec::new()),
+        ancestry_tenants: Mutex::new(Vec::new()),
     });
     let url = spawn_stub_coordinator(Arc::clone(&state)).await;
     let client = events_client(&url);
@@ -359,6 +516,13 @@ async fn authentication_failures_are_typed_and_leave_the_projection_unchanged() 
             saw_cursor: AtomicBool::new(false),
             status,
             saw_authorization: AtomicBool::new(false),
+            ancestry_status: StatusCode::OK,
+            ancestry_requests: AtomicUsize::new(0),
+            ancestry_workflows: Vec::new(),
+            ancestry_tasks: Vec::new(),
+            ancestry_bodies: Mutex::new(Vec::new()),
+            event_tenants: Mutex::new(Vec::new()),
+            ancestry_tenants: Mutex::new(Vec::new()),
         });
         let url = spawn_stub_coordinator(Arc::clone(&state)).await;
         let client = events_client(&url);
@@ -368,6 +532,281 @@ async fn authentication_failures_are_typed_and_leave_the_projection_unchanged() 
             std::mem::discriminant(&expected)
         );
         assert!(state.saw_authorization.load(Ordering::SeqCst));
+        assert_eq!(reader.event_count(EventFilter::All).await.unwrap(), 0);
+        assert!(writer.event_archive_cursor().await.unwrap().is_none());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archive_only_child_resolution_skips_ancestry_http_and_keeps_tenant_binding() {
+    let Some((_guard, pool)) = conductor_pg().await else {
+        return;
+    };
+    let tenant = tickr_proto::TenantId::from_slug("archive-only").as_uuid();
+    let workflow_id = Uuid::from_u128(110_000);
+    let workflow_instance_id = Uuid::from_u128(110_001);
+    let task_instance_id = Uuid::from_u128(110_002);
+    insert_archive_ancestry(&pool, workflow_id, workflow_instance_id, task_instance_id).await;
+    let archived_at = Utc::now() - chrono::Duration::seconds(10);
+    let rows = vec![child_event(
+        110_100,
+        "TaskCompleted",
+        serde_json::json!({"TaskCompleted": {
+            "task_instance_id": task_instance_id
+        }}),
+        archived_at,
+    )];
+    let state = state(rows, true);
+    let url = spawn_stub_coordinator(Arc::clone(&state)).await;
+    let client = events_client(&url);
+    let (writer, reader) = repositories(&pool);
+
+    assert_eq!(
+        pull_once(&writer, &client, tenant).await.unwrap(),
+        PullOutcome {
+            fetched: 1,
+            inserted: 1,
+        }
+    );
+    assert_eq!(state.ancestry_requests.load(Ordering::SeqCst), 0);
+    assert_eq!(*state.event_tenants.lock().await, vec![tenant]);
+    for filter in [
+        EventHistoryFilter {
+            workflow_id: Some(workflow_id),
+            ..Default::default()
+        },
+        EventHistoryFilter {
+            workflow_instance_id: Some(workflow_instance_id),
+            ..Default::default()
+        },
+        EventHistoryFilter {
+            task_instance_id: Some(task_instance_id),
+            ..Default::default()
+        },
+    ] {
+        let page = reader.event_history_page(&filter, None).await.unwrap();
+        assert_eq!(page.matching_count, 1);
+        assert_eq!(page.rows[0].id, Uuid::from_u128(110_100));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unresolved_sets_use_one_ancestry_batch_and_commit_complete_contexts() {
+    let Some((_guard, pool)) = conductor_pg().await else {
+        return;
+    };
+    let tenant = tickr_proto::TenantId::from_slug("one-batch").as_uuid();
+    let workflow_id = Uuid::from_u128(120_000);
+    let workflow_instance_id = Uuid::from_u128(120_001);
+    let first_task_id = Uuid::from_u128(120_002);
+    let second_task_id = Uuid::from_u128(120_003);
+    let archived_at = Utc::now() - chrono::Duration::seconds(10);
+    let rows = vec![
+        child_event(
+            120_100,
+            "TaskCompleted",
+            serde_json::json!({"TaskCompleted": {"task_instance_id": first_task_id}}),
+            archived_at,
+        ),
+        child_event(
+            120_101,
+            "TaskFailed",
+            serde_json::json!({"TaskFailed": {"task_instance_id": second_task_id}}),
+            archived_at + chrono::Duration::seconds(1),
+        ),
+        child_event(
+            120_102,
+            "WorkflowCompleted",
+            serde_json::json!({"WorkflowCompleted": {
+                "workflow_instance_id": workflow_instance_id
+            }}),
+            archived_at + chrono::Duration::seconds(2),
+        ),
+    ];
+    let state = ancestry_state(
+        rows,
+        true,
+        StatusCode::OK,
+        vec![StubWorkflowAncestry {
+            workflow_instance_id,
+            workflow_id,
+        }],
+        vec![
+            StubTaskAncestry {
+                task_instance_id: first_task_id,
+                workflow_instance_id,
+                workflow_id,
+            },
+            StubTaskAncestry {
+                task_instance_id: second_task_id,
+                workflow_instance_id,
+                workflow_id,
+            },
+        ],
+    );
+    let url = spawn_stub_coordinator(Arc::clone(&state)).await;
+    let client = events_client(&url);
+    let (writer, reader) = repositories(&pool);
+
+    assert_eq!(
+        pull_once(&writer, &client, tenant).await.unwrap().inserted,
+        3
+    );
+    assert_eq!(state.ancestry_requests.load(Ordering::SeqCst), 1);
+    assert_eq!(*state.event_tenants.lock().await, vec![tenant]);
+    assert_eq!(*state.ancestry_tenants.lock().await, vec![tenant]);
+    assert_eq!(
+        *state.ancestry_bodies.lock().await,
+        vec![StubAncestryRequest {
+            workflow_instance_ids: vec![workflow_instance_id],
+            task_instance_ids: vec![first_task_id, second_task_id],
+        }]
+    );
+    assert_eq!(
+        reader
+            .event_history_page(
+                &EventHistoryFilter {
+                    workflow_id: Some(workflow_id),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap()
+            .matching_count,
+        3
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unresolved_child_exposes_no_partial_batch_and_retry_commits_all_rows() {
+    let Some((_guard, pool)) = conductor_pg().await else {
+        return;
+    };
+    let tenant = tickr_proto::TenantId::from_slug("transactional").as_uuid();
+    let workflow_id = Uuid::from_u128(130_000);
+    let workflow_instance_id = Uuid::from_u128(130_001);
+    let first_task_id = Uuid::from_u128(130_002);
+    let second_task_id = Uuid::from_u128(130_003);
+    let archived_at = Utc::now() - chrono::Duration::seconds(10);
+    let rows = vec![
+        child_event(
+            130_100,
+            "TaskCompleted",
+            serde_json::json!({"TaskCompleted": {"task_instance_id": first_task_id}}),
+            archived_at,
+        ),
+        child_event(
+            130_101,
+            "TaskFailed",
+            serde_json::json!({"TaskFailed": {"task_instance_id": second_task_id}}),
+            archived_at + chrono::Duration::seconds(1),
+        ),
+    ];
+    let incomplete_state = ancestry_state(
+        rows.clone(),
+        true,
+        StatusCode::OK,
+        Vec::new(),
+        vec![StubTaskAncestry {
+            task_instance_id: first_task_id,
+            workflow_instance_id,
+            workflow_id,
+        }],
+    );
+    let incomplete_url = spawn_stub_coordinator(Arc::clone(&incomplete_state)).await;
+    let (writer, reader) = repositories(&pool);
+
+    assert!(matches!(
+        pull_once(&writer, &events_client(&incomplete_url), tenant).await,
+        Err(EventsPullError::InvalidContext)
+    ));
+    assert_eq!(incomplete_state.ancestry_requests.load(Ordering::SeqCst), 1);
+    assert_eq!(reader.event_count(EventFilter::All).await.unwrap(), 0);
+    assert!(writer.event_archive_cursor().await.unwrap().is_none());
+
+    let complete_state = ancestry_state(
+        rows,
+        true,
+        StatusCode::OK,
+        Vec::new(),
+        vec![
+            StubTaskAncestry {
+                task_instance_id: first_task_id,
+                workflow_instance_id,
+                workflow_id,
+            },
+            StubTaskAncestry {
+                task_instance_id: second_task_id,
+                workflow_instance_id,
+                workflow_id,
+            },
+        ],
+    );
+    let complete_url = spawn_stub_coordinator(Arc::clone(&complete_state)).await;
+    assert_eq!(
+        pull_once(&writer, &events_client(&complete_url), tenant)
+            .await
+            .unwrap()
+            .inserted,
+        2
+    );
+    assert_eq!(complete_state.ancestry_requests.load(Ordering::SeqCst), 1);
+    assert_eq!(reader.event_count(EventFilter::All).await.unwrap(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ancestry_http_statuses_are_typed_and_never_expose_event_rows() {
+    let Some((_guard, pool)) = conductor_pg().await else {
+        return;
+    };
+    let tenant = tickr_proto::TenantId::from_slug("ancestry-status").as_uuid();
+    let task_instance_id = Uuid::from_u128(140_001);
+    let archived_at = Utc::now() - chrono::Duration::seconds(10);
+    let rows = vec![child_event(
+        140_100,
+        "TaskCompleted",
+        serde_json::json!({"TaskCompleted": {"task_instance_id": task_instance_id}}),
+        archived_at,
+    )];
+    let (writer, reader) = repositories(&pool);
+
+    for status in [
+        StatusCode::BAD_REQUEST,
+        StatusCode::UNAUTHORIZED,
+        StatusCode::FORBIDDEN,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::GATEWAY_TIMEOUT,
+    ] {
+        let state = ancestry_state(rows.clone(), true, status, Vec::new(), Vec::new());
+        let url = spawn_stub_coordinator(Arc::clone(&state)).await;
+        let error = pull_once(&writer, &events_client(&url), tenant)
+            .await
+            .unwrap_err();
+        match status {
+            StatusCode::BAD_REQUEST | StatusCode::INTERNAL_SERVER_ERROR => {
+                assert!(matches!(
+                    error,
+                    EventsPullError::UnexpectedStatus(actual) if actual == status
+                ));
+            }
+            StatusCode::UNAUTHORIZED => {
+                assert!(matches!(error, EventsPullError::Unauthenticated));
+            }
+            StatusCode::FORBIDDEN => {
+                assert!(matches!(error, EventsPullError::Forbidden));
+            }
+            StatusCode::SERVICE_UNAVAILABLE => {
+                assert!(matches!(error, EventsPullError::Unavailable));
+            }
+            StatusCode::GATEWAY_TIMEOUT => {
+                assert!(matches!(error, EventsPullError::Timeout));
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(state.ancestry_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(*state.ancestry_tenants.lock().await, vec![tenant]);
         assert_eq!(reader.event_count(EventFilter::All).await.unwrap(), 0);
         assert!(writer.event_archive_cursor().await.unwrap().is_none());
     }

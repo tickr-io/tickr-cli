@@ -108,12 +108,15 @@ async fn spawn_raw_responder(nats: NatsClient, delay: Duration, reply_bytes: Vec
     });
 }
 
-fn register_request() -> api::ApiCommandRequest {
+fn trigger_request() -> api::ApiCommandRequest {
     api::ApiCommandRequest {
-        body: Some(api::api_command_request::Body::Register(
-            api::RegisterRequest {
-                nickel_source: "irrelevant".to_string(),
-                namespace: String::new(),
+        body: Some(api::api_command_request::Body::Trigger(
+            api::TriggerRequest {
+                workflow_id: uuid::Uuid::new_v4().to_string(),
+                scheduled_at: None,
+                inputs: None,
+                idempotency_key: None,
+                name: None,
             },
         )),
     }
@@ -125,7 +128,7 @@ async fn no_responder_maps_to_503() {
         return;
     };
     // No subscriber on the subject: NATS reports no responders.
-    let err = send_command(&nats, register_request(), Duration::from_secs(2))
+    let err = send_command(&nats, trigger_request(), Duration::from_secs(2))
         .await
         .expect_err("expected a transport failure");
     assert!(matches!(err, BusError::Unavailable), "got {:?}", err);
@@ -144,7 +147,7 @@ async fn deadline_expiry_maps_to_504() {
     };
     // Responder replies only after 3s; the client deadline is 200ms.
     spawn_raw_responder(nats.clone(), Duration::from_secs(3), vec![0x08]).await;
-    let err = send_command(&nats, register_request(), Duration::from_millis(200))
+    let err = send_command(&nats, trigger_request(), Duration::from_millis(200))
         .await
         .expect_err("expected a timeout");
     assert!(matches!(err, BusError::Timeout), "got {:?}", err);
@@ -163,7 +166,7 @@ async fn undecodable_reply_maps_to_502() {
     };
     // Reply is a single field-key byte with no value — invalid protobuf.
     spawn_raw_responder(nats.clone(), Duration::ZERO, vec![0x08]).await;
-    let err = send_command(&nats, register_request(), Duration::from_secs(2))
+    let err = send_command(&nats, trigger_request(), Duration::from_secs(2))
         .await
         .expect_err("expected a decode failure");
     assert!(matches!(err, BusError::Malformed), "got {:?}", err);
@@ -195,6 +198,7 @@ async fn unsupported_command_is_forwarded_as_501() {
     let state = tickr_conductor::api_commands_consumer::ApiCommandsState {
         definition_repository,
         nats: nats.clone(),
+        trigger_scope_store: None,
         signal_applied_notifications:
             tickr_conductor::signal_applied_notifier::all_nats_signal_applied_notifications(
                 nats.clone(),

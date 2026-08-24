@@ -58,6 +58,7 @@ pub struct CtxEntryView {
 #[derive(Serialize, Deserialize, ToSchema, Debug, Clone, PartialEq)]
 pub struct CtxGateScopeView {
     pub signal_id: String,
+    pub signal_code: String,
     pub entries: Vec<CtxEntryView>,
 }
 
@@ -81,7 +82,12 @@ fn producer_summary(p: &Producer) -> String {
                 format!("task {}", task_name)
             }
         }
-        Producer::Signal { signal_id, source } => format!("signal {} ({:?})", signal_id, source),
+        Producer::Signal { signal_id, source } => format!(
+            "signal {} ({}) ({:?})",
+            format!("SG-{}", tickr_proto::operator_code(signal_id)),
+            signal_id,
+            source
+        ),
         Producer::System { component } => format!("system {}", component),
     }
 }
@@ -126,6 +132,7 @@ pub fn classify_entries(
         .iter()
         .map(|sid| CtxGateScopeView {
             signal_id: sid.clone(),
+            signal_code: super::dto::operator_code_for("SG", sid),
             entries: Vec::new(),
         })
         .collect();

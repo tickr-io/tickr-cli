@@ -5,7 +5,8 @@ use redis::aio::MultiplexedConnection;
 use sha2::{Digest, Sha256};
 use tickr_conductor::ingress_idempotency::{
     IngressEffects, IngressIdempotencyStore, IngressOperation, IngressOutcomeProof,
-    IngressReservation, IngressTerminalOutcome, RelayIntent, ReservationOutcome,
+    IngressRejectionReason, IngressReservation, IngressTerminalOutcome, RelayIntent,
+    ReservationOutcome,
 };
 use uuid::Uuid;
 
@@ -30,7 +31,7 @@ use crate::{
 };
 
 pub const REDIS_INGRESS_IDEMPOTENCY_PROTOCOL: ProtocolIdentity =
-    ProtocolIdentity::new("tickr.ingress-idempotency.redis-lease", 1);
+    ProtocolIdentity::new("tickr.ingress-idempotency.redis-lease", 2);
 
 const DEFAULT_LEASE: Duration = Duration::from_secs(30);
 const DEFAULT_TERMINAL_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
@@ -49,9 +50,9 @@ const REJECTION_ACCOUNTED_BYTES: u64 = 192;
 const REDIS_INGRESS_IDEMPOTENCY_COMMANDS: &[&str] = &[
     "DEL", "EVAL", "HGET", "HINCRBY", "HMGET", "HSET", "TIME", "WAITAOF",
 ];
-const INGRESS_IDEMPOTENCY_SCRIPT_NAME: &str = "ingress-idempotency-v1";
+const INGRESS_IDEMPOTENCY_SCRIPT_NAME: &str = "ingress-idempotency-v2";
 const INGRESS_IDEMPOTENCY_SCRIPT_SHA256: &str =
-    "949a4fa9f48e80e2896123dc41a90ecb9cfb7c47c3a8ec586b0512124f90d031";
+    "abc731cac497ea64883cb0b70fd412849b8925e53a4c4d6ec1738124767ce18b";
 
 const INGRESS_IDEMPOTENCY_SCRIPT: &str = r#"local action = ARGV[1]
 local operation_field = ARGV[2]
@@ -60,17 +61,19 @@ local producer_digest = ARGV[4]
 local payload_digest = ARGV[5]
 local owner = ARGV[6]
 local signal_id = ARGV[7]
-local lease_ms = tonumber(ARGV[8])
-local retention_ms = tonumber(ARGV[9])
-local max_records = tonumber(ARGV[10])
-local soft_bytes = tonumber(ARGV[11])
-local hard_bytes = tonumber(ARGV[12])
-local effect = ARGV[13]
-local results = ARGV[14]
-local intents = ARGV[15]
-local intent_count = tonumber(ARGV[16])
-local reason = ARGV[17]
-local requested_units = tonumber(ARGV[18])
+local event_id = ARGV[8]
+local lease_ms = tonumber(ARGV[9])
+local retention_ms = tonumber(ARGV[10])
+local max_records = tonumber(ARGV[11])
+local soft_bytes = tonumber(ARGV[12])
+local hard_bytes = tonumber(ARGV[13])
+local effect = ARGV[14]
+local results = ARGV[15]
+local intents = ARGV[16]
+local intent_count = tonumber(ARGV[17])
+local reason = ARGV[18]
+local rejection_reason = ARGV[19]
+local requested_units = tonumber(ARGV[20])
 
 local function number_field(field)
     return tonumber(redis.call('HGET', KEYS[3], field) or '0')
@@ -85,6 +88,7 @@ local function state(status)
     return {
         status,
         redis.call('HGET', KEYS[1], 'signal_id') or '',
+        redis.call('HGET', KEYS[1], 'event_id') or '',
         redis.call('HGET', KEYS[1], 'owner') or '',
         redis.call('HGET', KEYS[1], 'lease_until') or '0',
         redis.call('HGET', KEYS[1], 'phase') or '',
@@ -92,6 +96,7 @@ local function state(status)
         redis.call('HGET', KEYS[1], 'results') or '',
         redis.call('HGET', KEYS[1], 'intents') or '',
         redis.call('HGET', KEYS[1], 'reason') or '',
+        redis.call('HGET', KEYS[1], 'rejection_reason') or '',
         tostring(number_field('used_bytes')),
         tostring(number_field('producer_records')),
         tostring(number_field('effect_records')),
@@ -117,10 +122,11 @@ if action == 'reserve' then
         end
         local now = now_ms()
         redis.call('HSET', KEYS[1],
-            'version', '1',
+            'version', '2',
             'producer_digest', producer_digest,
             'payload_digest', payload_digest,
             'signal_id', signal_id,
+            'event_id', event_id,
             'owner', owner,
             'lease_until', tostring(now + lease_ms),
             'phase', 'reserved',
@@ -214,6 +220,7 @@ if action == 'reject' then
     redis.call('HSET', KEYS[1],
         'phase', 'rejected',
         'reason', reason,
+        'rejection_reason', rejection_reason,
         'retention_until', tostring(now + retention_ms),
         'units', tostring(tonumber(redis.call('HGET', KEYS[1], 'units')) + requested_units))
     redis.call('HINCRBY', KEYS[3], 'used_bytes', requested_units)
@@ -393,6 +400,9 @@ pub struct RedisIngressOutcomeProof {
     producer_digest: String,
     payload_digest: String,
     outcome: RedisIngressTerminalOutcome,
+    signal_id: Uuid,
+    event_id: Option<Uuid>,
+    rejection_reason: Option<IngressRejectionReason>,
 }
 
 impl RedisIngressOutcomeProof {
@@ -400,8 +410,19 @@ impl RedisIngressOutcomeProof {
         self.outcome
     }
 
+    pub fn signal_id(&self) -> Uuid {
+        self.signal_id
+    }
+
+    pub fn event_id(&self) -> Option<Uuid> {
+        self.event_id
+    }
     pub(crate) fn producer_digest(&self) -> &str {
         &self.producer_digest
+    }
+
+    pub fn rejection_reason(&self) -> Option<IngressRejectionReason> {
+        self.rejection_reason
     }
 
     pub(crate) fn payload_digest(&self) -> &str {
@@ -466,6 +487,8 @@ pub struct RedisIngressOperation {
     store: RedisIngressIdempotencyStore,
     producer_digest: String,
     payload_digest: String,
+    signal_id: Uuid,
+    event_id: Option<Uuid>,
 }
 
 #[derive(Clone)]
@@ -473,6 +496,7 @@ pub struct RedisIngressReservation {
     operation: RedisIngressOperation,
     owner: Uuid,
     signal_id: Uuid,
+    event_id: Option<Uuid>,
 }
 
 pub(crate) struct RedisIngressIdempotencyRoleRegistration {
@@ -652,6 +676,7 @@ impl RedisIngressIdempotencyStore {
         let producer_digest = digest_hex(producer_key.as_bytes());
         let payload_digest = bytes_hex(payload_sha256);
         let owner = Uuid::new_v4();
+        let event_id = Uuid::new_v4();
         let signal_id = stable_signal_id(&producer_digest, &payload_digest);
         let units = RESERVATION_ACCOUNTED_BYTES
             .checked_add(producer_digest.len() as u64)
@@ -665,11 +690,13 @@ impl RedisIngressIdempotencyStore {
             payload_digest.clone(),
             owner.to_string(),
             signal_id.to_string(),
+            event_id.to_string(),
             units,
             Vec::new(),
             Vec::new(),
             Vec::new(),
             0,
+            String::new(),
             String::new(),
             &self.config,
         )?;
@@ -677,22 +704,42 @@ impl RedisIngressIdempotencyStore {
         let state = self.decode_state(&output)?;
         self.capability.report_quota(state.quota);
         self.capability.guard_acknowledgement(generation)?;
+        match state.status.as_str() {
+            "fenced" => return Err(RedisIngressIdempotencyError::CapacityFenced),
+            "accounting" | "missing" => return Err(self.accounting_failure()),
+            _ => {}
+        }
+        let activity_signal_id = parse_uuid(&state.signal_id)?;
+        let activity_event_id = parse_optional_uuid(&state.event_id)?;
+        let activity_rejection_reason = parse_optional_rejection_reason(&state.rejection_reason)?;
+        if state.status == "rejected"
+            && activity_event_id.is_some()
+            && activity_rejection_reason.is_none()
+        {
+            return Err(RedisIngressIdempotencyError::InvalidState);
+        }
         let operation = RedisIngressOperation {
             store: self.clone(),
             producer_digest: producer_digest.clone(),
             payload_digest: payload_digest.clone(),
+            signal_id: activity_signal_id,
+            event_id: activity_event_id,
         };
         let proof = |outcome| RedisIngressOutcomeProof {
             producer_digest: producer_digest.clone(),
             payload_digest: payload_digest.clone(),
             outcome,
+            signal_id: activity_signal_id,
+            event_id: activity_event_id,
+            rejection_reason: activity_rejection_reason,
         };
         match state.status.as_str() {
             "acquired" => Ok(RedisIngressReservationOutcome::Acquired(
                 RedisIngressReservation {
                     operation,
                     owner,
-                    signal_id: parse_uuid(&state.signal_id)?,
+                    signal_id: activity_signal_id,
+                    event_id: activity_event_id,
                 },
             )),
             "pending" => Ok(RedisIngressReservationOutcome::Pending),
@@ -765,11 +812,13 @@ impl RedisIngressIdempotencyStore {
             payload_digest,
             String::new(),
             String::new(),
+            String::new(),
             0,
             Vec::new(),
             Vec::new(),
             Vec::new(),
             0,
+            String::new(),
             String::new(),
             &self.config,
         )?;
@@ -796,12 +845,11 @@ impl RedisIngressIdempotencyStore {
             .map(|committed| committed.into_output())
             .map_err(|error| self.durability_error(error))
     }
-
     fn decode_state(
         &self,
         output: &[Vec<u8>],
     ) -> Result<DecodedState, RedisIngressIdempotencyError> {
-        if output.len() != 16 {
+        if output.len() != 18 {
             return Err(self.accounting_failure());
         }
         let text = |index: usize| {
@@ -817,17 +865,19 @@ impl RedisIngressIdempotencyStore {
         Ok(DecodedState {
             status: text(0)?,
             signal_id: text(1)?,
-            payload_digest: text(15)?,
-            effect: output[5].clone(),
-            results: output[6].clone(),
-            intents: output[7].clone(),
+            event_id: text(2)?,
+            rejection_reason: text(10)?,
+            payload_digest: text(17)?,
+            effect: output[6].clone(),
+            results: output[7].clone(),
+            intents: output[8].clone(),
             quota: self.quota_from(
-                number(9)?,
-                number(10)?,
                 number(11)?,
                 number(12)?,
                 number(13)?,
                 number(14)?,
+                number(15)?,
+                number(16)?,
             ),
         })
     }
@@ -911,6 +961,9 @@ impl RedisIngressReservation {
     pub fn signal_id(&self) -> Uuid {
         self.signal_id
     }
+    pub fn event_id(&self) -> Option<Uuid> {
+        self.event_id
+    }
 
     pub fn operation(&self) -> RedisIngressOperation {
         self.operation.clone()
@@ -954,11 +1007,13 @@ impl RedisIngressReservation {
             self.operation.payload_digest.clone(),
             self.owner.to_string(),
             self.signal_id.to_string(),
+            self.event_id.map(|id| id.to_string()).unwrap_or_default(),
             units,
             signal_effect,
             event_results,
             intents,
             relay_intents.len() as u64,
+            String::new(),
             String::new(),
             &self.operation.store.config,
             fingerprint,
@@ -986,6 +1041,7 @@ impl RedisIngressReservation {
     pub async fn reject(
         &self,
         reason: impl Into<String>,
+        rejection_reason: IngressRejectionReason,
     ) -> Result<RedisIngressOutcomeProof, RedisIngressIdempotencyError> {
         let reason = reason.into();
         if reason.is_empty() || reason.len() > 4096 {
@@ -1003,12 +1059,14 @@ impl RedisIngressReservation {
             self.operation.payload_digest.clone(),
             self.owner.to_string(),
             self.signal_id.to_string(),
+            self.event_id.map(|id| id.to_string()).unwrap_or_default(),
             units,
             Vec::new(),
             Vec::new(),
             Vec::new(),
             0,
             reason,
+            rejection_reason.as_str().to_owned(),
             &self.operation.store.config,
         )?;
         let output = self.operation.store.commit(&mutation).await?;
@@ -1019,7 +1077,14 @@ impl RedisIngressReservation {
             .capability
             .guard_acknowledgement(generation)?;
         match state.status.as_str() {
-            "rejected" => Ok(self.operation.proof(RedisIngressTerminalOutcome::Rejected)),
+            "rejected" => {
+                let persisted_reason = parse_optional_rejection_reason(&state.rejection_reason)?
+                    .ok_or(RedisIngressIdempotencyError::InvalidState)?;
+                Ok(self.operation.proof(
+                    RedisIngressTerminalOutcome::Rejected,
+                    Some(persisted_reason),
+                ))
+            }
             "fenced" => Err(RedisIngressIdempotencyError::CapacityFenced),
             "lease_lost" => Err(RedisIngressIdempotencyError::LeaseLost),
             "accounting" | "missing" => Err(self.operation.store.accounting_failure()),
@@ -1037,11 +1102,13 @@ impl RedisIngressReservation {
             self.operation.payload_digest.clone(),
             self.owner.to_string(),
             self.signal_id.to_string(),
+            self.event_id.map(|id| id.to_string()).unwrap_or_default(),
             0,
             Vec::new(),
             Vec::new(),
             Vec::new(),
             0,
+            String::new(),
             String::new(),
             &self.operation.store.config,
         )?;
@@ -1061,6 +1128,14 @@ impl RedisIngressReservation {
 }
 
 impl RedisIngressOperation {
+    pub fn signal_id(&self) -> Uuid {
+        self.signal_id
+    }
+
+    pub fn event_id(&self) -> Option<Uuid> {
+        self.event_id
+    }
+
     pub async fn mark_relayed(
         &self,
     ) -> Result<RedisIngressOutcomeProof, RedisIngressIdempotencyError> {
@@ -1073,11 +1148,13 @@ impl RedisIngressOperation {
             self.payload_digest.clone(),
             String::new(),
             String::new(),
+            self.event_id.map(|id| id.to_string()).unwrap_or_default(),
             0,
             Vec::new(),
             Vec::new(),
             Vec::new(),
             0,
+            String::new(),
             String::new(),
             &self.store.config,
         )?;
@@ -1086,17 +1163,24 @@ impl RedisIngressOperation {
         self.store.capability.report_quota(state.quota);
         self.store.capability.guard_acknowledgement(generation)?;
         match state.status.as_str() {
-            "complete" => Ok(self.proof(RedisIngressTerminalOutcome::Accepted)),
+            "complete" => Ok(self.proof(RedisIngressTerminalOutcome::Accepted, None)),
             "accounting" | "missing" => Err(self.store.accounting_failure()),
             _ => Err(RedisIngressIdempotencyError::InvalidState),
         }
     }
 
-    fn proof(&self, outcome: RedisIngressTerminalOutcome) -> RedisIngressOutcomeProof {
+    fn proof(
+        &self,
+        outcome: RedisIngressTerminalOutcome,
+        rejection_reason: Option<IngressRejectionReason>,
+    ) -> RedisIngressOutcomeProof {
         RedisIngressOutcomeProof {
             producer_digest: self.producer_digest.clone(),
             payload_digest: self.payload_digest.clone(),
             outcome,
+            signal_id: self.signal_id,
+            event_id: self.event_id,
+            rejection_reason,
         }
     }
 }
@@ -1139,6 +1223,9 @@ impl IngressReservation for RedisIngressReservation {
     fn signal_id(&self) -> Uuid {
         RedisIngressReservation::signal_id(self)
     }
+    fn event_id(&self) -> Option<Uuid> {
+        RedisIngressReservation::event_id(self)
+    }
 
     fn operation(&self) -> Arc<dyn IngressOperation> {
         Arc::new(RedisIngressReservation::operation(self))
@@ -1161,8 +1248,12 @@ impl IngressReservation for RedisIngressReservation {
         decode_common_effects(persisted)
     }
 
-    async fn reject(&self, reason: String) -> anyhow::Result<IngressOutcomeProof> {
-        RedisIngressReservation::reject(self, reason)
+    async fn reject(
+        &self,
+        reason: String,
+        rejection_reason: IngressRejectionReason,
+    ) -> anyhow::Result<IngressOutcomeProof> {
+        RedisIngressReservation::reject(self, reason, rejection_reason)
             .await
             .map(|proof| common_proof(&proof))
             .map_err(anyhow::Error::new)
@@ -1177,6 +1268,9 @@ impl IngressReservation for RedisIngressReservation {
 
 #[async_trait]
 impl IngressOperation for RedisIngressOperation {
+    async fn activity_identity(&self) -> anyhow::Result<Option<(Uuid, Uuid)>> {
+        Ok(self.event_id.map(|event_id| (event_id, self.signal_id)))
+    }
     async fn mark_relayed(&self) -> anyhow::Result<IngressOutcomeProof> {
         RedisIngressOperation::mark_relayed(self)
             .await
@@ -1194,6 +1288,8 @@ fn common_proof(proof: &RedisIngressOutcomeProof) -> IngressOutcomeProof {
             RedisIngressTerminalOutcome::Rejected => IngressTerminalOutcome::Rejected,
         },
     )
+    .with_activity_identity(proof.event_id, proof.signal_id)
+    .with_rejection_reason(proof.rejection_reason())
 }
 
 fn decode_common_effects(effects: RedisIngressEffects) -> anyhow::Result<IngressEffects> {
@@ -1243,6 +1339,8 @@ pub fn redis_ingress_idempotency_operation_manifest(
 struct DecodedState {
     status: String,
     signal_id: String,
+    event_id: String,
+    rejection_reason: String,
     payload_digest: String,
     effect: Vec<u8>,
     results: Vec<u8>,
@@ -1270,12 +1368,14 @@ impl IdempotencyMutation {
         payload_digest: String,
         owner: String,
         signal_id: String,
+        event_id: String,
         units: u64,
         effect: Vec<u8>,
         results: Vec<u8>,
         intents: Vec<u8>,
         intent_count: u64,
         reason: String,
+        rejection_reason: String,
         config: &RedisIngressIdempotencyConfig,
     ) -> Result<Self, RedisIngressIdempotencyError> {
         let mut fingerprint = Vec::new();
@@ -1286,6 +1386,7 @@ impl IdempotencyMutation {
         append_framed(&mut fingerprint, &results);
         append_framed(&mut fingerprint, &intents);
         append_framed(&mut fingerprint, reason.as_bytes());
+        append_framed(&mut fingerprint, rejection_reason.as_bytes());
         Self::new_with_fingerprint(
             keys,
             action,
@@ -1294,12 +1395,14 @@ impl IdempotencyMutation {
             payload_digest,
             owner,
             signal_id,
+            event_id,
             units,
             effect,
             results,
             intents,
             intent_count,
             reason,
+            rejection_reason,
             config,
             fingerprint,
         )
@@ -1314,12 +1417,14 @@ impl IdempotencyMutation {
         payload_digest: String,
         owner: String,
         signal_id: String,
+        event_id: String,
         units: u64,
         effect: Vec<u8>,
         results: Vec<u8>,
         intents: Vec<u8>,
         intent_count: u64,
         reason: String,
+        rejection_reason: String,
         config: &RedisIngressIdempotencyConfig,
         fingerprint: Vec<u8>,
     ) -> Result<Self, RedisIngressIdempotencyError> {
@@ -1337,6 +1442,7 @@ impl IdempotencyMutation {
             payload_digest.as_bytes().to_vec(),
             owner.as_bytes().to_vec(),
             signal_id.as_bytes().to_vec(),
+            event_id.as_bytes().to_vec(),
             millis(config.claim_lease).to_string().into_bytes(),
             millis(config.terminal_retention).to_string().into_bytes(),
             config.max_producer_records.get().to_string().into_bytes(),
@@ -1347,6 +1453,7 @@ impl IdempotencyMutation {
             intents,
             intent_count.to_string().into_bytes(),
             reason.into_bytes(),
+            rejection_reason.into_bytes(),
             units.to_string().into_bytes(),
         ];
         Ok(Self {
@@ -1463,6 +1570,25 @@ fn encode_intents(intents: &[Vec<u8>]) -> Result<Vec<u8>, RedisIngressIdempotenc
 fn parse_uuid(value: &str) -> Result<Uuid, RedisIngressIdempotencyError> {
     Uuid::parse_str(value).map_err(|_| RedisIngressIdempotencyError::InvalidState)
 }
+fn parse_optional_uuid(value: &str) -> Result<Option<Uuid>, RedisIngressIdempotencyError> {
+    if value.is_empty() {
+        Ok(None)
+    } else {
+        parse_uuid(value).map(Some)
+    }
+}
+
+fn parse_optional_rejection_reason(
+    value: &str,
+) -> Result<Option<IngressRejectionReason>, RedisIngressIdempotencyError> {
+    if value.is_empty() {
+        Ok(None)
+    } else {
+        IngressRejectionReason::from_code(value)
+            .map(Some)
+            .ok_or(RedisIngressIdempotencyError::InvalidState)
+    }
+}
 
 fn stable_signal_id(producer_digest: &str, payload_digest: &str) -> Uuid {
     Uuid::new_v5(
@@ -1539,5 +1665,56 @@ mod tests {
             stable_signal_id(&producer, "a")
         );
         assert_ne!(producer, "42-0");
+    }
+
+    #[test]
+    fn durable_rejection_reason_accepts_only_closed_activity_codes() {
+        for reason in [
+            IngressRejectionReason::WorkflowNotFound,
+            IngressRejectionReason::InputValidation,
+            IngressRejectionReason::CaptureExtraction,
+        ] {
+            assert_eq!(
+                parse_optional_rejection_reason(reason.as_str()).unwrap(),
+                Some(reason)
+            );
+        }
+        assert_eq!(parse_optional_rejection_reason("").unwrap(), None);
+        assert_eq!(
+            parse_optional_rejection_reason("TranslationRejected"),
+            Err(RedisIngressIdempotencyError::InvalidState)
+        );
+    }
+
+    #[test]
+    fn terminal_proof_preserves_current_reason_and_pre_feature_absence() {
+        let event_id = Uuid::new_v4();
+        let signal_id = Uuid::new_v4();
+        let current = RedisIngressOutcomeProof {
+            producer_digest: "producer".to_string(),
+            payload_digest: "payload".to_string(),
+            outcome: RedisIngressTerminalOutcome::Rejected,
+            signal_id,
+            event_id: Some(event_id),
+            rejection_reason: Some(IngressRejectionReason::WorkflowNotFound),
+        };
+        let current = common_proof(&current);
+        assert_eq!(current.activity_identity(), Some((event_id, signal_id)));
+        assert_eq!(
+            current.rejection_reason(),
+            Some(IngressRejectionReason::WorkflowNotFound)
+        );
+
+        let pre_feature = RedisIngressOutcomeProof {
+            producer_digest: "producer".to_string(),
+            payload_digest: "payload".to_string(),
+            outcome: RedisIngressTerminalOutcome::Rejected,
+            signal_id,
+            event_id: None,
+            rejection_reason: None,
+        };
+        let pre_feature = common_proof(&pre_feature);
+        assert_eq!(pre_feature.activity_identity(), None);
+        assert_eq!(pre_feature.rejection_reason(), None);
     }
 }

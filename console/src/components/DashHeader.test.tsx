@@ -29,6 +29,7 @@ function renderStrip() {
 function rows(n: number, baseOffsetMs = 60_000): UpcomingInstance[] {
   return Array.from({ length: n }, (_, i) => ({
     workflow_instance_id: `inst-${i}`,
+    workflow_instance_code: `WI-${i}`,
     workflow_id: `wf-${i}`,
     workflow_name: `workflow ${i}`,
     name: `run ${i}`,
@@ -115,6 +116,7 @@ describe('DashHeader lead countdown', () => {
     setData([
       {
         workflow_instance_id: 'inst-0',
+        workflow_instance_code: 'WI-CX8BJJ',
         workflow_id: 'wf-0',
         workflow_name: 'soon',
         name: 'soon (2026-07-06 17:30)',

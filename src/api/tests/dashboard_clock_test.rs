@@ -93,11 +93,14 @@ async fn spawn_fake_control_plane(live: Vec<serde_json::Value>) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_decodes_and_merge_resolves_collision_to_archive(
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let shared = Uuid::new_v4().to_string();
+    let shared_uuid = Uuid::new_v4();
+    let shared = shared_uuid.to_string();
+    let shared_code = format!("WI-{}", tickr_proto::operator_code(&shared_uuid));
     // Live half claims the shared id is still InProgress; a disjoint live-only row too.
     let base = spawn_fake_control_plane(vec![
         serde_json::json!({
             "id": shared,
+            "workflow_instance_code": shared_code,
             "workflow_id": "00000000-0000-0000-0000-000000000000",
             "name": "Live settlement",
             "workflow_name": "etl",
@@ -106,6 +109,12 @@ async fn live_decodes_and_merge_resolves_collision_to_archive(
         }),
         serde_json::json!({
             "id": "11111111-1111-1111-1111-111111111111",
+            "workflow_instance_code": format!(
+                "WI-{}",
+                tickr_proto::operator_code(
+                    &Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap()
+                )
+            ),
             "workflow_id": "00000000-0000-0000-0000-000000000000",
             "name": "Upcoming settlement",
             "workflow_name": "live-only",
@@ -118,10 +127,16 @@ async fn live_decodes_and_merge_resolves_collision_to_archive(
         ControlPlaneClient::new(base, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", true).unwrap();
     let live = client.dashboard_clock(None, None).await?;
     assert_eq!(live.len(), 2, "live rows decode");
+    assert!(
+        live.iter()
+            .all(|row| row.workflow_instance_code.starts_with("WI-")),
+        "every live day-clock row exposes its Workflow-instance code"
+    );
 
     // Archive half claims the shared id reached Completed (the compaction race).
     let archive = vec![ClockInstance {
         id: shared.clone(),
+        workflow_instance_code: shared_code,
         workflow_id: "00000000-0000-0000-0000-000000000000".to_string(),
         name: "Archived settlement".to_string(),
         workflow_name: "etl".to_string(),
@@ -133,6 +148,10 @@ async fn live_decodes_and_merge_resolves_collision_to_archive(
     assert_eq!(merged.len(), 2, "shared id deduped; live-only kept");
     let shared_row = merged.iter().find(|c| c.id == shared).unwrap();
     assert_eq!(shared_row.name, "Archived settlement");
+    assert_eq!(
+        shared_row.workflow_instance_code,
+        format!("WI-{}", tickr_proto::operator_code(&shared_uuid))
+    );
     assert_eq!(shared_row.state, "Completed", "archive wins on collision");
     Ok(())
 }

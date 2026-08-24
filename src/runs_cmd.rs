@@ -1,3 +1,5 @@
+use std::fmt::Write;
+
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand};
 
@@ -39,6 +41,36 @@ pub async fn run(command: RunsCommand) -> Result<()> {
         RunsCommand::List(args) => list(args).await,
     }
 }
+fn format_terminal_runs(value: &serde_json::Value) -> Result<String> {
+    let items = value
+        .get("items")
+        .and_then(serde_json::Value::as_array)
+        .context("terminal runs response has no items array")?;
+    let mut output = String::new();
+    for item in items {
+        let name = item
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .context("terminal run has no name")?;
+        let code = item
+            .get("workflow_instance_code")
+            .and_then(serde_json::Value::as_str)
+            .context("terminal run has no workflow_instance_code")?;
+        let id = item
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .context("terminal run has no id")?;
+        let state = item
+            .get("state")
+            .and_then(serde_json::Value::as_str)
+            .context("terminal run has no state")?;
+        writeln!(output, "{name}  {code}  {id}  {state}")?;
+    }
+    if let Some(cursor) = value.get("next_cursor").and_then(serde_json::Value::as_str) {
+        writeln!(output, "next cursor: {cursor}")?;
+    }
+    Ok(output)
+}
 
 async fn list(args: ListRunsArgs) -> Result<()> {
     let mut query = vec![("limit", args.limit.to_string())];
@@ -74,6 +106,29 @@ async fn list(args: ListRunsArgs) -> Result<()> {
     }
     let value: serde_json::Value =
         serde_json::from_str(&body).context("decoding terminal runs response")?;
-    println!("{}", serde_json::to_string_pretty(&value)?);
+    print!("{}", format_terminal_runs(&value)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_terminal_runs;
+
+    #[test]
+    fn terminal_run_output_orders_name_code_then_authoritative_uuid() {
+        let value = serde_json::json!({
+            "items": [{
+                "id": "00000000-0000-0000-0000-000000001d0c",
+                "workflow_instance_code": "WI-CX8BJJ",
+                "name": "daily billing",
+                "state": "Completed"
+            }],
+            "next_cursor": "cursor-2"
+        });
+
+        assert_eq!(
+            format_terminal_runs(&value).expect("format terminal runs"),
+            "daily billing  WI-CX8BJJ  00000000-0000-0000-0000-000000001d0c  Completed\nnext cursor: cursor-2\n"
+        );
+    }
 }

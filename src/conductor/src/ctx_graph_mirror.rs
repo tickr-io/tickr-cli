@@ -107,6 +107,7 @@ fn gate_view(gate: &wf::Gate) -> ip::GateView {
         kind: String::new(),
         state: "Idle".to_string(),
         signal_id: None,
+        signal_code: None,
         signal_name: None,
         predicate: None,
         captures: Vec::new(),

@@ -32,7 +32,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tickr_ctx::envelope::SignalSource;
-use tickr_migrations::{backend::WriterRepositoryBundle, scope_repository::ScopeStore};
+use tickr_migrations::{
+    activity_repository::{
+        ActivityEffectKind, ActivityEffectTargetKind, IngressActivityInput,
+        PlannedActivityEffectInput,
+    },
+    backend::WriterRepositoryBundle,
+    scope_repository::ScopeStore,
+};
 use tickr_proto::signal as sp;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -40,8 +47,8 @@ use uuid::Uuid;
 use crate::canonical_json;
 use crate::ingress_idempotency::{
     observe_ingress_boundary, DeliveryOutcome, IngressBoundary, IngressCoordinator, IngressEffects,
-    IngressOperation, IngressOutcomeProof, IngressReservation, IngressTerminalOutcome,
-    NatsIngressIdempotencyStore, RelayIntent, ReservationOutcome,
+    IngressOperation, IngressOutcomeProof, IngressRejectionReason, IngressReservation,
+    IngressTerminalOutcome, NatsIngressIdempotencyStore, RelayIntent, ReservationOutcome,
 };
 
 /// Boundary for relay-forward dispatch. Production wires `GlobalRelaySender`
@@ -78,6 +85,7 @@ pub trait RelaySender: Send + Sync + 'static {
 #[async_trait]
 pub trait EventIngressDelivery: Send {
     fn transport_identity(&self) -> &str;
+    fn activity_transport(&self) -> &'static str;
     fn producer_key(&self) -> Option<&str>;
     fn payload(&self) -> &[u8];
 
@@ -243,6 +251,9 @@ struct NatsEventIngressDelivery {
 impl EventIngressDelivery for NatsEventIngressDelivery {
     fn transport_identity(&self) -> &str {
         &self.transport_identity
+    }
+    fn activity_transport(&self) -> &'static str {
+        "Nats"
     }
 
     fn producer_key(&self) -> Option<&str> {
@@ -649,12 +660,13 @@ pub trait IngressWorkingSet: Send + Sync {
     ) -> Result<crate::wakeup_translator::WakeupOutcome>;
 }
 
-pub(crate) struct NatsIngressWorkingSet {
+/// Formation-selected ingress working set backed by NATS.
+pub struct NatsIngressWorkingSet {
     nats: NatsClient,
 }
 
 impl NatsIngressWorkingSet {
-    pub(crate) fn new(nats: NatsClient) -> Self {
+    pub fn new(nats: NatsClient) -> Self {
         Self { nats }
     }
 }
@@ -698,12 +710,12 @@ impl IngressWorkingSet for NatsIngressWorkingSet {
     }
 }
 
-pub(crate) struct ScopeStoreIngressWorkingSet {
+pub struct ScopeStoreIngressWorkingSet {
     scope_store: Arc<dyn ScopeStore>,
 }
 
 impl ScopeStoreIngressWorkingSet {
-    pub(crate) fn new(scope_store: Arc<dyn ScopeStore>) -> Self {
+    pub fn new(scope_store: Arc<dyn ScopeStore>) -> Self {
         Self { scope_store }
     }
 }
@@ -813,6 +825,7 @@ async fn process_delivery(
     delivery: Box<dyn EventIngressDelivery>,
 ) {
     let transport_identity = delivery.transport_identity().to_owned();
+    let activity_transport = delivery.activity_transport();
     let payload_hash = stable_payload_hash(delivery.payload());
     let envelope = match parse_envelope(delivery.payload()) {
         Ok(envelope) => envelope,
@@ -872,6 +885,13 @@ async fn process_delivery(
             complete_delivery(delivery, &producer_key, &proof).await;
         }
         ReservationOutcome::Rejected(proof) => {
+            if let Err(error) =
+                settle_rejected_activity(repositories, &proof, activity_transport, &envelope).await
+            {
+                eprintln!("event_ingress: repair rejected Activity Event failed: {error}");
+                leave_pending(delivery).await;
+                return;
+            }
             complete_delivery(delivery, &producer_key, &proof).await;
         }
         ReservationOutcome::Conflict {
@@ -887,6 +907,25 @@ async fn process_delivery(
             complete_delivery(delivery, &producer_key, &proof).await;
         }
         ReservationOutcome::Ready(operation, effects) => {
+            match operation.activity_identity().await {
+                Ok(Some((event_id, signal_id))) => {
+                    let input =
+                        ingress_activity_input(event_id, signal_id, activity_transport, &envelope);
+                    if let Err(error) =
+                        materialize_ready_activity(repositories, &input, &effects).await
+                    {
+                        eprintln!("event_ingress: repair ready Activity lineage failed: {error}");
+                        leave_pending(delivery).await;
+                        return;
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    eprintln!("event_ingress: read ready Activity identity failed: {error}");
+                    leave_pending(delivery).await;
+                    return;
+                }
+            }
             forward_ready_intents(
                 delivery,
                 &producer_key,
@@ -898,6 +937,29 @@ async fn process_delivery(
         }
         ReservationOutcome::Acquired(reservation) => {
             observe_ingress_boundary(IngressBoundary::AfterReservation);
+            let activity = reservation.event_id().map(|event_id| {
+                ingress_activity_input(
+                    event_id,
+                    reservation.signal_id(),
+                    activity_transport,
+                    &envelope,
+                )
+            });
+            if let Some(input) = &activity {
+                if let Err(error) = repositories.record_ingress_activity_received(input).await {
+                    eprintln!("event_ingress: materialize acquired Activity Event failed: {error}");
+                    leave_pending(delivery).await;
+                    return;
+                }
+                if let Err(error) = repositories
+                    .mark_ingress_activity_translating(input.event_id)
+                    .await
+                {
+                    eprintln!("event_ingress: mark Activity Event translating failed: {error}");
+                    leave_pending(delivery).await;
+                    return;
+                }
+            }
             match process_reserved_envelope(
                 repositories,
                 working_set,
@@ -916,6 +978,17 @@ async fn process_delivery(
                             return;
                         }
                     };
+                    if let Some(input) = &activity {
+                        if let Err(error) =
+                            materialize_ready_activity(repositories, input, &effects).await
+                        {
+                            eprintln!(
+                                "event_ingress: settle translated Activity lineage failed: {error}"
+                            );
+                            leave_pending(delivery).await;
+                            return;
+                        }
+                    }
                     observe_ingress_boundary(IngressBoundary::AfterRelayIntentPersistence);
                     forward_ready_intents(
                         delivery,
@@ -926,10 +999,27 @@ async fn process_delivery(
                     )
                     .await;
                 }
-                Err(IngressProcessingFailure::Permanent(reason)) => {
+                Err(IngressProcessingFailure::Permanent { detail, reason }) => {
                     increment_processing_rejection(&envelope);
-                    match reservation.reject(reason).await {
-                        Ok(proof) => complete_delivery(delivery, &producer_key, &proof).await,
+                    match reservation.reject(detail, reason).await {
+                        Ok(proof) => {
+                            observe_ingress_boundary(IngressBoundary::AfterPermanentRejection);
+                            if let Err(error) = settle_rejected_activity(
+                                repositories,
+                                &proof,
+                                activity_transport,
+                                &envelope,
+                            )
+                            .await
+                            {
+                                eprintln!(
+                                    "event_ingress: settle rejected Activity Event failed: {error}"
+                                );
+                                leave_pending(delivery).await;
+                                return;
+                            }
+                            complete_delivery(delivery, &producer_key, &proof).await;
+                        }
                         Err(error) => {
                             eprintln!("event_ingress: persist producer rejection failed: {error}");
                             leave_pending(delivery).await;
@@ -950,9 +1040,201 @@ async fn process_delivery(
     }
 }
 
+fn ingress_activity_input(
+    event_id: Uuid,
+    signal_id: Uuid,
+    transport: &'static str,
+    envelope: &Envelope,
+) -> IngressActivityInput {
+    let (variant, workflow_id, name, idempotency_key) = match envelope {
+        Envelope::Trigger {
+            idempotency_key,
+            workflow_id,
+            ..
+        } => (
+            "Trigger",
+            Some(*workflow_id),
+            None,
+            Some(idempotency_key.clone()),
+        ),
+        Envelope::Wakeup {
+            idempotency_key,
+            name,
+            ..
+        } => (
+            "Wakeup",
+            None,
+            Some(name.clone()),
+            Some(idempotency_key.clone()),
+        ),
+        Envelope::Cancel {
+            idempotency_key, ..
+        } => ("Cancel", None, None, Some(idempotency_key.clone())),
+    };
+    IngressActivityInput {
+        event_id,
+        signal_id,
+        occurred_at: Utc::now(),
+        transport,
+        variant,
+        workflow_id,
+        name,
+        idempotency_key,
+    }
+}
+
+fn planned_activity_effects(
+    input: &IngressActivityInput,
+    effects: &IngressEffects,
+) -> Result<Vec<PlannedActivityEffectInput>> {
+    let mut planned = Vec::with_capacity(effects.relay_intents.len());
+    for intent in &effects.relay_intents {
+        match intent {
+            RelayIntent::Signal(bytes) | RelayIntent::WakeupSignal(bytes) => {
+                let signal = sp::Signal::decode(bytes.as_slice())
+                    .context("decode durable Activity Signal intent")?;
+                let durable_signal_id = Uuid::parse_str(&signal.signal_id)
+                    .context("decode durable Activity Signal id")?;
+                if durable_signal_id != input.signal_id {
+                    return Err(anyhow!(
+                        "durable Activity Signal id does not match reservation"
+                    ));
+                }
+                let effect = match signal.variant {
+                    Some(sp::signal::Variant::Trigger(trigger)) => {
+                        let workflow_id = Uuid::parse_str(&trigger.workflow_id)
+                            .context("decode durable Activity Trigger workflow id")?;
+                        PlannedActivityEffectInput {
+                            signal_id: input.signal_id,
+                            kind: ActivityEffectKind::Trigger,
+                            target_kind: Some(ActivityEffectTargetKind::Workflow),
+                            target_id: Some(workflow_id),
+                            workflow_id: Some(workflow_id),
+                            workflow_instance_id: None,
+                            edge_id: None,
+                        }
+                    }
+                    Some(sp::signal::Variant::Cancel(cancel)) => {
+                        let addressing = cancel
+                            .target
+                            .and_then(|target| target.addressing)
+                            .ok_or_else(|| anyhow!("durable Activity Cancel target is absent"))?;
+                        match addressing {
+                            sp::target::Addressing::Instance(instance) => {
+                                let workflow_instance_id = Uuid::parse_str(
+                                    &instance.workflow_instance_id,
+                                )
+                                .context("decode durable Activity Cancel workflow-instance id")?;
+                                PlannedActivityEffectInput {
+                                    signal_id: input.signal_id,
+                                    kind: ActivityEffectKind::Cancel,
+                                    target_kind: Some(ActivityEffectTargetKind::WorkflowInstance),
+                                    target_id: Some(workflow_instance_id),
+                                    workflow_id: None,
+                                    workflow_instance_id: Some(workflow_instance_id),
+                                    edge_id: None,
+                                }
+                            }
+                            sp::target::Addressing::ByTag(_) => PlannedActivityEffectInput {
+                                signal_id: input.signal_id,
+                                kind: ActivityEffectKind::Cancel,
+                                target_kind: Some(ActivityEffectTargetKind::ByTag),
+                                target_id: None,
+                                workflow_id: None,
+                                workflow_instance_id: None,
+                                edge_id: None,
+                            },
+                        }
+                    }
+                    _ => {
+                        return Err(anyhow!(
+                            "durable ingress intent has no planned Activity effect"
+                        ))
+                    }
+                };
+                planned.push(effect);
+            }
+            RelayIntent::GateOutcome(bytes) => {
+                let outcome = sp::GateOutcome::decode(bytes.as_slice())
+                    .context("decode durable Activity GateOutcome intent")?;
+                let durable_signal_id = Uuid::parse_str(&outcome.signal_id)
+                    .context("decode durable Activity GateOutcome signal id")?;
+                if durable_signal_id != input.signal_id {
+                    return Err(anyhow!(
+                        "durable Activity GateOutcome signal id does not match reservation"
+                    ));
+                }
+                let workflow_instance_id = Uuid::parse_str(&outcome.workflow_instance_id)
+                    .context("decode durable Activity GateOutcome workflow-instance id")?;
+                let edge_id = Uuid::parse_str(&outcome.edge_id)
+                    .context("decode durable Activity GateOutcome edge id")?;
+                planned.push(PlannedActivityEffectInput {
+                    signal_id: input.signal_id,
+                    kind: ActivityEffectKind::GateOutcome,
+                    target_kind: Some(ActivityEffectTargetKind::Edge),
+                    target_id: Some(edge_id),
+                    workflow_id: None,
+                    workflow_instance_id: Some(workflow_instance_id),
+                    edge_id: Some(edge_id),
+                });
+            }
+        }
+    }
+    Ok(planned)
+}
+
+async fn materialize_ready_activity(
+    repositories: &WriterRepositoryBundle,
+    input: &IngressActivityInput,
+    effects: &IngressEffects,
+) -> Result<()> {
+    let planned_effects = planned_activity_effects(input, effects)?;
+    repositories.record_ingress_activity_received(input).await?;
+    repositories
+        .mark_ingress_activity_translating(input.event_id)
+        .await?;
+    repositories
+        .settle_ingress_activity_translated(input, &planned_effects)
+        .await?;
+    if !planned_effects.is_empty() {
+        repositories
+            .mark_activity_signal_dispatching(input.signal_id)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn settle_rejected_activity(
+    repositories: &WriterRepositoryBundle,
+    proof: &IngressOutcomeProof,
+    transport: &'static str,
+    envelope: &Envelope,
+) -> Result<()> {
+    let Some((event_id, signal_id)) = proof.activity_identity() else {
+        return Ok(());
+    };
+    let reason = proof
+        .rejection_reason()
+        .ok_or_else(|| anyhow!("current rejected reservation has no typed Activity reason"))?;
+    let input = ingress_activity_input(event_id, signal_id, transport, envelope);
+    repositories
+        .record_ingress_activity_received(&input)
+        .await?;
+    repositories
+        .mark_ingress_activity_translating(event_id)
+        .await?;
+    repositories
+        .settle_ingress_activity_rejected(event_id, reason.as_str())
+        .await?;
+    Ok(())
+}
+
 #[derive(Debug)]
 enum IngressProcessingFailure {
-    Permanent(String),
+    Permanent {
+        detail: String,
+        reason: IngressRejectionReason,
+    },
     Transient(anyhow::Error),
 }
 
@@ -1021,13 +1303,17 @@ async fn process_reserved_envelope(
                 },
                 hash_payload,
                 name: None,
+                activity: None,
             };
             let effects = working_set
                 .process_trigger(repositories, request, reservation.signal_id())
                 .await
                 .map_err(|error| {
-                    if error.is_permanent_ingress_rejection() {
-                        IngressProcessingFailure::Permanent(error.to_string())
+                    if let Some(reason) = trigger_rejection_reason(&error) {
+                        IngressProcessingFailure::Permanent {
+                            detail: error.to_string(),
+                            reason,
+                        }
                     } else {
                         IngressProcessingFailure::Transient(anyhow!(error))
                     }
@@ -1046,14 +1332,16 @@ async fn process_reserved_envelope(
             note,
         } => {
             let target: ExtTarget = serde_json::from_value(target).map_err(|error| {
-                IngressProcessingFailure::Permanent(format!(
-                    "decode Cancel.target as Signal::Target: {error}"
-                ))
+                IngressProcessingFailure::Permanent {
+                    detail: format!("decode Cancel.target as Signal::Target: {error}"),
+                    reason: IngressRejectionReason::InputValidation,
+                }
             })?;
             let reason: ExtCancelReason = serde_json::from_value(reason).map_err(|error| {
-                IngressProcessingFailure::Permanent(format!(
-                    "decode Cancel.reason as Signal::CancelReason: {error}"
-                ))
+                IngressProcessingFailure::Permanent {
+                    detail: format!("decode Cancel.reason as Signal::CancelReason: {error}"),
+                    reason: IngressRejectionReason::InputValidation,
+                }
             })?;
             let signal = sp::Signal {
                 signal_id: reservation.signal_id().to_string(),
@@ -1079,9 +1367,10 @@ async fn process_reserved_envelope(
         } => {
             if !target.is_null() {
                 serde_json::from_value::<ExtTarget>(target).map_err(|error| {
-                    IngressProcessingFailure::Permanent(format!(
-                        "decode Wakeup.target as Signal::Target: {error}"
-                    ))
+                    IngressProcessingFailure::Permanent {
+                        detail: format!("decode Wakeup.target as Signal::Target: {error}"),
+                        reason: IngressRejectionReason::InputValidation,
+                    }
                 })?;
             }
             let request = crate::wakeup_translator::WakeupRequest {
@@ -1105,6 +1394,25 @@ async fn process_reserved_envelope(
                 relay_intents,
             })
         }
+    }
+}
+
+fn trigger_rejection_reason(
+    error: &crate::trigger_pipeline::TriggerError,
+) -> Option<IngressRejectionReason> {
+    use crate::trigger_pipeline::TriggerError;
+    match error {
+        TriggerError::WorkflowNotFound { .. } => Some(IngressRejectionReason::WorkflowNotFound),
+        TriggerError::InputsProvidedButNoCaptures => Some(IngressRejectionReason::InputValidation),
+        TriggerError::CapturesExtractionFailed { .. } => {
+            Some(IngressRejectionReason::CaptureExtraction)
+        }
+        TriggerError::WorkflowLookup(_)
+        | TriggerError::Idempotency(_)
+        | TriggerError::RepositoryWrite(_)
+        | TriggerError::NatsWrite(_)
+        | TriggerError::ScopeWrite(_)
+        | TriggerError::EffectsEncoding(_) => None,
     }
 }
 
@@ -1405,5 +1713,81 @@ mod tests {
             err,
             EnvelopeError::VariantDeserialize { ref variant, .. } if variant == "Trigger"
         ));
+    }
+
+    #[test]
+    fn durable_ready_intents_are_the_authoritative_planned_effect_set() {
+        let signal_id = Uuid::new_v4();
+        let workflow_id = Uuid::new_v4();
+        let workflow_instance_id = Uuid::new_v4();
+        let edge_id = Uuid::new_v4();
+        let input = IngressActivityInput {
+            event_id: Uuid::new_v4(),
+            signal_id,
+            occurred_at: Utc::now(),
+            transport: "Nats",
+            variant: "Wakeup",
+            workflow_id: None,
+            name: Some("order-paid".to_string()),
+            idempotency_key: Some("producer-1".to_string()),
+        };
+        let trigger = sp::Signal {
+            signal_id: signal_id.to_string(),
+            idempotency_key: None,
+            variant: Some(sp::signal::Variant::Trigger(sp::Trigger {
+                workflow_id: workflow_id.to_string(),
+                scheduled_at: None,
+                source: None,
+                name: None,
+                replay: None,
+            })),
+        };
+        let gate_outcome = sp::GateOutcome {
+            workflow_instance_id: workflow_instance_id.to_string(),
+            edge_id: edge_id.to_string(),
+            signal_id: signal_id.to_string(),
+        };
+        let effects = IngressEffects {
+            signal_effect: vec![1],
+            event_results: vec![2],
+            relay_intents: vec![
+                RelayIntent::WakeupSignal(trigger.encode_to_vec()),
+                RelayIntent::GateOutcome(gate_outcome.encode_to_vec()),
+            ],
+        };
+
+        let planned = planned_activity_effects(&input, &effects).unwrap();
+        assert_eq!(planned.len(), 2);
+        assert!(matches!(planned[0].kind, ActivityEffectKind::Trigger));
+        assert_eq!(planned[0].target_id, Some(workflow_id));
+        assert_eq!(planned[0].workflow_id, Some(workflow_id));
+        assert!(matches!(planned[1].kind, ActivityEffectKind::GateOutcome));
+        assert_eq!(planned[1].target_id, Some(edge_id));
+        assert_eq!(planned[1].workflow_instance_id, Some(workflow_instance_id));
+        assert_eq!(planned[1].edge_id, Some(edge_id));
+    }
+
+    #[test]
+    fn trigger_permanent_failures_map_to_closed_activity_reasons() {
+        use crate::trigger_pipeline::TriggerError;
+
+        assert_eq!(
+            trigger_rejection_reason(&TriggerError::WorkflowNotFound {
+                workflow_id: Uuid::new_v4()
+            }),
+            Some(IngressRejectionReason::WorkflowNotFound)
+        );
+        assert_eq!(
+            trigger_rejection_reason(&TriggerError::InputsProvidedButNoCaptures),
+            Some(IngressRejectionReason::InputValidation)
+        );
+        assert_eq!(
+            trigger_rejection_reason(&TriggerError::CapturesExtractionFailed {
+                name: "payload".to_string(),
+                jsonpath: "$.missing".to_string(),
+                message: "missing".to_string(),
+            }),
+            Some(IngressRejectionReason::CaptureExtraction)
+        );
     }
 }

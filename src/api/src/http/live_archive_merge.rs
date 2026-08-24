@@ -76,6 +76,7 @@ mod tests {
     fn instance(id: &str, state: &str) -> WorkflowInstanceResponse {
         WorkflowInstanceResponse {
             id: id.to_string(),
+            workflow_instance_code: String::new(),
             workflow_id: "00000000-0000-0000-0000-000000000000".to_string(),
             workflow_version: 0,
             name: String::new(),
@@ -151,8 +152,10 @@ mod tests {
     fn task(id: &str, state: &str) -> TaskInstanceResponse {
         TaskInstanceResponse {
             id: id.to_string(),
+            task_instance_code: String::new(),
             task_id: "00000000-0000-0000-0000-000000000000".to_string(),
             workflow_instance_id: "00000000-0000-0000-0000-000000000000".to_string(),
+            workflow_instance_code: String::new(),
             workflow_id: "00000000-0000-0000-0000-000000000000".to_string(),
             name: "test".to_string(),
             task_type: "RegularTask".to_string(),
@@ -191,6 +194,7 @@ mod tests {
     fn clock(id: &str, state: &str) -> ClockInstance {
         ClockInstance {
             id: id.to_string(),
+            workflow_instance_code: String::new(),
             workflow_id: "00000000-0000-0000-0000-000000000000".to_string(),
             name: "run".to_string(),
             workflow_name: "wf".to_string(),

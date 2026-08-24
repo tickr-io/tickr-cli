@@ -1,7 +1,6 @@
-// Event log domain mapping: category per substrate event type, filter
-// groups, and the row projection (summary + typed id-chips) derived from the
-// event's archived payload. The vocabulary is the real `EventType` set —
-// never invent event types (DC-0007).
+// Event log domain mapping: category, filter groups, exact row actions, and
+// identity fallback over the generated normalized contract. Raw Event payloads
+// remain inspector evidence and are never decoded by presentation code.
 
 import type { Event } from '@/api/client';
 import { semanticTokenForState, STATE_TOKEN, type SemanticToken } from '@/api/normalize';
@@ -24,12 +23,9 @@ export type EventCat =
   | 'waiting';
 
 /**
- * Category per tenant-visible event type. Pinned to the server's exact
- * tenant-visible set (20 types) — a parity test fails if this drifts from the
- * wire allowlist. Cluster and timer internals never reach the data plane, so
- * no cluster/timer categories exist here; an unknown type (a future addition
- * outpacing the UI) falls back to `task` neutral styling rather than breaking
- * the row.
+ * Category per current Tenant-visible event type. Cluster and timer internals
+ * never reach the data plane. A future type is deliberately uncategorized and
+ * receives neutral styling without failing the row.
  */
 export const EVENT_CAT: Record<string, EventCat> = {
   CreateWorkflowInstance: 'workflow',
@@ -82,24 +78,17 @@ export const EVENT_TOKEN: Record<EventCat, EventLogToken> = {
   waiting: 'warning',
 };
 
-function eventCancelReason(eventType: string, payload: unknown): string | null {
-  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
-  const inner = (payload as Record<string, unknown>)[eventType];
-  if (!inner || typeof inner !== 'object' || Array.isArray(inner)) return null;
-  const reason = (inner as Record<string, unknown>).reason;
-  if (typeof reason === 'string') return reason;
-  if (reason && typeof reason === 'object' && !Array.isArray(reason)) {
-    return Object.keys(reason as Record<string, unknown>)[0] ?? null;
-  }
-  return null;
-}
+type EventFacts = Event['normalized']['facts'];
+type EventEntity = NonNullable<Event['normalized']['subject']>;
 
-/** Resolve an event through its canonical category and cancellation reason. */
-export function eventToken(eventType: string, payload?: unknown): EventLogToken {
+/** Resolve an event through its canonical category and payload-proven reason. */
+export function eventToken(eventType: string, facts?: EventFacts): EventLogToken {
   const cat = EVENT_CAT[eventType];
   if (cat === undefined) return 'neutral';
   if (cat === 'cancel') {
-    return semanticTokenForState('cancelled', eventCancelReason(eventType, payload));
+    const reason =
+      facts && 'reason' in facts && typeof facts.reason === 'string' ? facts.reason : null;
+    return semanticTokenForState('cancelled', reason);
   }
   return EVENT_TOKEN[cat];
 }
@@ -122,12 +111,20 @@ export const EVENT_STATE_PARITY: ReadonlyArray<[string, keyof typeof STATE_TOKEN
 ];
 
 /**
- * Filter groups. The kit's Cluster filter is deliberately absent: cluster
- * events never reach the tenant page, by design.
+ * Operator filters include both entity families and every lifecycle/outcome
+ * category. Unknown future Events remain visible only under All.
  */
-export const FILTERS = ['All', 'Workflow', 'Task', 'Gate'] as const;
+export const FILTERS = [
+  'All',
+  'Workflow',
+  'Task',
+  'Gate',
+  'Success',
+  'Failure',
+  'Cancelled',
+  'Waiting',
+] as const;
 export type EventFilter = (typeof FILTERS)[number];
-
 const WORKFLOW_TYPES = new Set([
   'CreateWorkflowInstance',
   'CancelWorkflowInstance',
@@ -162,92 +159,143 @@ export function matchesFilter(eventType: string, filter: EventFilter): boolean {
       return TASK_TYPES.has(eventType);
     case 'Gate':
       return GATE_TYPES.has(eventType);
+    case 'Success':
+      return EVENT_CAT[eventType] === 'success';
+    case 'Failure':
+      return EVENT_CAT[eventType] === 'failure';
+    case 'Cancelled':
+      return EVENT_CAT[eventType] === 'cancel';
+    case 'Waiting':
+      return EVENT_CAT[eventType] === 'waiting';
   }
 }
 
-/** Human phrasing per event type (the payload supplies the ids). */
-const SUMMARY: Record<string, string> = {
-  CreateWorkflowInstance: 'workflow instance requested',
-  CancelWorkflowInstance: 'cancel requested',
-  WorkflowSubmitted: 'workflow definition submitted',
-  WorkflowInstanceCreated: 'workflow instance created',
-  WorkflowTriggered: 'workflow triggered',
-  WorkflowCompleted: 'workflow completed',
-  WorkflowFailed: 'workflow failed',
-  WorkflowCancelled: 'workflow cancelled',
-  WorkflowInstancePatched: 'workflow instance patched',
-  TaskInstanceCreated: 'task instance minted',
-  TaskQueued: 'task queued for execution',
-  TaskDelivered: 'task delivered to executor',
-  TaskAssigned: 'task assigned to executor',
-  TaskStarted: 'task execution started',
-  TaskCompleted: 'task completed',
-  TaskFailed: 'task failed',
-  TaskCancelled: 'task cancelled',
-  TaskParked: 'task parked — loop turn',
-  GateDispatched: 'edge gate dispatched',
-  GateOutcome: 'gate outcome received',
-  GateTimeoutFired: 'gate expired — no wakeup in time',
+const ACTION = {
+  create_workflow_instance: 'workflow instance requested',
+  cancel_workflow_instance: 'cancel requested',
+  workflow_submitted: 'workflow definition submitted',
+  workflow_instance_created: 'workflow instance created',
+  workflow_triggered: 'workflow triggered',
+  workflow_completed: 'workflow completed',
+  workflow_failed: 'workflow failed',
+  workflow_cancelled: 'workflow cancelled',
+  workflow_instance_patched: 'workflow instance patched',
+  task_instance_created: 'task instance minted',
+  task_queued: 'task queued for execution',
+  task_delivered: 'task delivered',
+  task_assigned: 'task assigned to executor',
+  task_started: 'task execution started',
+  task_completed: 'task completed',
+  task_failed: 'task failed',
+  task_parked: 'task parked — loop turn',
+  task_cancelled: 'task cancelled',
+  gate_dispatched: 'edge gates dispatched',
+  gate_outcome: 'gate outcome received',
+  gate_timeout_fired: 'edge gates expired — no wakeup in time',
+  unknown: 'event recorded',
+} satisfies Record<EventFacts['kind'], string>;
+
+const KIND_LABEL: Record<EventEntity['kind'], string> = {
+  Tenant: 'Tenant',
+  Workflow: 'Workflow',
+  WorkflowInstance: 'Workflow instance',
+  Task: 'Task',
+  TaskInstance: 'Task instance',
+  Edge: 'Edge',
+  Signal: 'Signal',
+  Executor: 'Executor',
+  Patch: 'Patch',
+  ExternalEvent: 'External Event',
 };
 
-export interface EventChip {
-  /** Short chip label, e.g. `instance`, `task`, `edge`, `signal`. */
-  label: string;
-  /** Short rendering of the value (uuid head or enum name). */
-  value: string;
+export function entityKindLabel(kind: EventEntity['kind']): string {
+  return KIND_LABEL[kind];
 }
 
-/** Chip label per payload key — anything else uuid-ish falls back to the key
- *  with `_id` stripped. */
-const CHIP_LABEL: Record<string, string> = {
-  workflow_id: 'workflow',
-  workflow_instance_id: 'instance',
-  task_instance_id: 'task',
-  task_id: 'taskdef',
-  executor_id: 'executor',
-  edge_id: 'edge',
-  signal_id: 'signal',
-  originating_signal_id: 'signal',
-};
+/** Honest identity fallback: retained name, then typed code, then UUID. */
+export function entityDisplay(entity: EventEntity): string {
+  return entity.name || entity.code || entity.id;
+}
 
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-export function shortId(v: string): string {
-  return UUID_RE.test(v) ? v.slice(0, 8) : v;
+function factContext(facts: EventFacts): string[] {
+  const context: string[] = [];
+  if ('reason' in facts) context.push(`reason ${facts.reason}`);
+  if ('trigger_provenance' in facts) {
+    context.push(`trigger ${facts.trigger_provenance.kind}`);
+  }
+  if ('workflow_version' in facts) context.push(`version ${facts.workflow_version}`);
+  if ('resulting_version' in facts) context.push(`version ${facts.resulting_version}`);
+  if ('scheduled_at' in facts && facts.scheduled_at) {
+    context.push(`scheduled ${facts.scheduled_at}`);
+  }
+  if ('routing_variable_names' in facts && facts.routing_variable_names.length > 0) {
+    context.push(`routing ${facts.routing_variable_names.join(', ')}`);
+  }
+  if (
+    'self_patch_stall_ttl_seconds' in facts &&
+    facts.self_patch_stall_ttl_seconds !== null &&
+    facts.self_patch_stall_ttl_seconds !== undefined
+  ) {
+    context.push(`stall TTL ${facts.self_patch_stall_ttl_seconds}s`);
+  }
+  if ('replay_seed_present' in facts && facts.replay_seed_present) {
+    context.push('replay seed retained');
+  }
+  return context;
 }
 
 /**
- * Project one event row for display: the human summary plus typed id-chips
- * pulled from the payload. The archived payload is the serde shape
- * `{ "<EventType>": { ...fields } }`; fields that are uuid-ish or known
- * enums (trigger provenance, cancel reason) become chips, nested structures
- * are skipped.
+ * The row view model consumes generated normalized fields only. Raw payload
+ * remains evidence for the inspector and is never interpreted by React.
  */
-export function describeEvent(ev: Pick<Event, 'event_type' | 'payload'>): {
-  summary: string;
-  chips: EventChip[];
+export function describeEvent(ev: Pick<Event, 'normalized'>): {
+  action: string;
+  subject: EventEntity | null;
+  context: string[];
 } {
-  const summary = SUMMARY[ev.event_type] ?? ev.event_type;
-  const inner = (ev.payload as Record<string, unknown>)?.[ev.event_type];
-  const chips: EventChip[] = [];
-  if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
-    for (const [key, raw] of Object.entries(inner as Record<string, unknown>)) {
-      if (raw === null || raw === undefined) continue;
-      if (typeof raw === 'string') {
-        if (key.endsWith('_id') || UUID_RE.test(raw)) {
-          chips.push({ label: CHIP_LABEL[key] ?? key.replace(/_id$/, ''), value: shortId(raw) });
-        } else if (key === 'reason' || key === 'triggered_by') {
-          chips.push({ label: key, value: raw });
-        }
-      } else if ((key === 'reason' || key === 'triggered_by') && typeof raw === 'object') {
-        // Enum-with-data serde shape, e.g. { "Manual": { signal_id: … } } —
-        // the variant name is the readable part.
-        const variant = Object.keys(raw as Record<string, unknown>)[0];
-        if (variant) chips.push({ label: key, value: variant });
-      }
+  const subject = ev.normalized.subject ?? null;
+  const related = ev.normalized.references
+    .filter(
+      (reference) =>
+        !subject || reference.kind !== subject.kind || reference.id !== subject.id,
+    )
+    .slice(0, 2)
+    .map((reference) => `${entityKindLabel(reference.kind)} ${entityDisplay(reference)}`);
+  return {
+    action: ACTION[ev.normalized.facts.kind],
+    subject,
+    context: [...factContext(ev.normalized.facts), ...related],
+  };
+}
+
+/**
+ * Merge a newest-first Event page into the arrival-ordered buffer by `seq`.
+ * Concurrent initial polls can return the same page before either advances the
+ * cursor, so deduplication belongs at the buffer boundary rather than relying
+ * on request timing.
+ */
+export function mergeEventPage<T extends Pick<Event, 'seq'>>(
+  fresh: readonly T[],
+  previous: readonly T[],
+  cap: number,
+): T[] {
+  const merged: T[] = [];
+  const seen = new Set<number>();
+  for (const event of fresh) {
+    if (!seen.has(event.seq)) {
+      seen.add(event.seq);
+      merged.push(event);
+      if (merged.length === cap) return merged;
     }
   }
-  return { summary, chips };
+  for (const event of previous) {
+    if (!seen.has(event.seq)) {
+      seen.add(event.seq);
+      merged.push(event);
+      if (merged.length === cap) break;
+    }
+  }
+  return merged;
 }
 
 /**

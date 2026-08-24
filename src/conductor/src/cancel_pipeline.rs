@@ -91,10 +91,10 @@ pub enum CancelError {
     ByTagTimeout { signal_id: Uuid },
 }
 
-/// Run the shared cancel pipeline. Mints a `signal_id`, consults the
-/// idempotency cache, stages ByTag Signal state, forwards the wire Signal, and
-/// reconciles its materialization from SQL. Side effects run only past the
-/// dedup/conflict short-circuit.
+/// Run the shared cancel pipeline. A fresh identity commits its closed Activity
+/// plan before Signal staging or relay dispatch. A keyed duplicate repairs the
+/// same stable plan without resending; durable `SignalApplied` materialization
+/// is the only authority that settles ByTag application.
 pub async fn process_cancel<S>(
     repositories: &WriterRepositoryBundle,
     nats: &NatsClient,
@@ -126,6 +126,8 @@ where
         match outcome {
             crate::idempotency::CacheOutcome::Fresh => {}
             crate::idempotency::CacheOutcome::DeduplicatedSameHash { original_signal_id } => {
+                record_operator_cancel_activity(repositories, original_signal_id, &req.target)
+                    .await?;
                 return Ok(CancelOutcome::Deduplicated { original_signal_id });
             }
             crate::idempotency::CacheOutcome::ConflictDifferentHash {
@@ -185,6 +187,8 @@ async fn process_prepared_cancel<S>(
 where
     S: crate::signal_applied_notifier::SignalAppliedReconciliationStream,
 {
+    record_operator_cancel_activity(repositories, signal_id, &req.target).await?;
+
     let wire_target = match &req.target {
         CancelTargetBody::Instance {
             workflow_instance_id,
@@ -240,6 +244,13 @@ where
     if let Some(stream) = notification_stream.as_mut() {
         let instances_matched =
             await_bytag_materialization(repositories, signal_id, &mut **stream).await?;
+        repositories
+            .settle_activity_signal_from_authoritative_count(
+                signal_id,
+                i64::from(instances_matched),
+            )
+            .await
+            .map_err(|error| CancelError::DurableSignalState(error.into()))?;
         Ok(CancelOutcome::ByTag {
             signal_id,
             instances_matched,
@@ -256,6 +267,66 @@ where
         }
         Ok(CancelOutcome::Instance { signal_id })
     }
+}
+
+async fn record_operator_cancel_activity(
+    repositories: &WriterRepositoryBundle,
+    signal_id: Uuid,
+    target: &CancelTargetBody,
+) -> Result<(), CancelError> {
+    use tickr_migrations::activity_repository::{
+        ActivityEffectKind, ActivityEffectTargetKind, PlannedActivityEffectInput,
+        StandaloneActivitySignalInput,
+    };
+
+    let (target_kind, target_id, workflow_instance_id) = match target {
+        CancelTargetBody::Instance {
+            workflow_instance_id,
+            ..
+        } => (
+            ActivityEffectTargetKind::WorkflowInstance,
+            Some(*workflow_instance_id),
+            Some(*workflow_instance_id),
+        ),
+        CancelTargetBody::ByTag { .. } => (ActivityEffectTargetKind::ByTag, None, None),
+    };
+    let planned_effects = [PlannedActivityEffectInput {
+        signal_id,
+        kind: ActivityEffectKind::Cancel,
+        target_kind: Some(target_kind),
+        target_id,
+        workflow_id: None,
+        workflow_instance_id,
+        edge_id: None,
+    }];
+    repositories
+        .record_standalone_activity_signal(
+            &StandaloneActivitySignalInput {
+                signal_id,
+                minted_at: chrono::Utc::now(),
+                variant: "Cancel",
+                source_kind: "OperatorCommand",
+            },
+            &planned_effects,
+        )
+        .await
+        .map_err(|error| CancelError::DurableSignalState(error.into()))?;
+    let _ = repositories
+        .mark_activity_signal_dispatching(signal_id)
+        .await
+        .map_err(|error| CancelError::DurableSignalState(error.into()))?;
+    if matches!(target, CancelTargetBody::ByTag { .. }) {
+        if let Some(matched_count) = durable_materialization_count(repositories, signal_id).await? {
+            repositories
+                .settle_activity_signal_from_authoritative_count(
+                    signal_id,
+                    i64::from(matched_count),
+                )
+                .await
+                .map_err(|error| CancelError::DurableSignalState(error.into()))?;
+        }
+    }
+    Ok(())
 }
 
 async fn durable_materialization_count(

@@ -1,7 +1,8 @@
 import { useState } from 'react';
-import { Link, NavLink, Outlet } from 'react-router-dom';
+import { Link, NavLink, Outlet, useLocation } from 'react-router-dom';
 import {
   LayoutDashboard,
+  Activity as ActivityIcon,
   Workflow,
   ScrollText,
   HeartPulse,
@@ -44,6 +45,7 @@ const navGroups: NavGroup[] = [
     items: [
       { to: '/', label: 'Dashboard', icon: LayoutDashboard },
       { to: '/workflows', label: 'Workflows', icon: Workflow },
+      { to: '/activity/events', label: 'Activity', icon: ActivityIcon },
     ],
   },
   {
@@ -75,6 +77,13 @@ function ThemeToggle() {
 
 export function Layout() {
   const [collapsed, setCollapsed] = useState(false);
+  const location = useLocation();
+  const rememberedActivityTab =
+    location.pathname.startsWith('/activity/signals') ||
+    (!location.pathname.startsWith('/activity/events') &&
+      sessionStorage.getItem('tickr.activity.tab') === 'signals')
+      ? '/activity/signals'
+      : '/activity/events';
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-background text-foreground">
@@ -108,6 +117,7 @@ export function Layout() {
               <ul className="space-y-0.5 px-2">
                 {group.items.map((item) => {
                   const Icon = item.icon;
+                  const target = item.label === 'Activity' ? rememberedActivityTab : item.to;
                   const inner = (
                     <>
                       <Icon size={18} className="shrink-0" />
@@ -131,8 +141,8 @@ export function Layout() {
                   return (
                     <li key={item.to}>
                       <NavLink
-                        to={item.to}
-                        end={item.to === '/'}
+                        to={target}
+                        end={target === '/'}
                         className={({ isActive }) =>
                           cn(
                             'flex items-center gap-3 rounded-md px-3 py-2 text-sm transition-colors',

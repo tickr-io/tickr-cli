@@ -30,11 +30,36 @@ export type UpcomingInstance = components['schemas']['UpcomingInstance'];
 export type TaskLogs = components['schemas']['TaskLogs'];
 export type TaskLogPage = components['schemas']['TaskLogBatchResponse'];
 export type Event = components['schemas']['Event'];
+export type EventPage = components['schemas']['EventPage'];
+export type EventCategory = components['schemas']['EventCategory'];
+export type EventType = components['schemas']['EventType'];
+export type EventAttention = components['schemas']['EventAttention'];
+export type EventHistoryQuery =
+  NonNullable<paths['/api/events']['get']['parameters']['query']>;
 export type TriggerProvenanceView = components['schemas']['TriggerProvenanceView'];
 export type IdentityRef = components['schemas']['IdentityRef'];
 export type ReplayResult = components['schemas']['ReplayResult'];
 export type ReplayRow = components['schemas']['ReplayRow'];
 export type TenantInfo = components['schemas']['TenantInfo'];
+export type ActivityEvent = components['schemas']['ActivityEventResponse'];
+export type ActivitySignal = components['schemas']['ActivitySignalResponse'];
+export type ActivityEventsPage = components['schemas']['ActivityEventsPageResponse'];
+export type ActivitySignalsPage = components['schemas']['ActivitySignalsPageResponse'];
+export type ActivityEventDetail = components['schemas']['ActivityEventDetailResponse'];
+export type ActivitySignalDetail = components['schemas']['ActivitySignalDetailResponse'];
+export type ActivityEventState = components['schemas']['ActivityEventState'];
+export type ActivityEventResult = components['schemas']['ActivityEventResult'];
+export type ActivityTransport = components['schemas']['ActivityTransport'];
+export type ActivitySignalState = components['schemas']['ActivitySignalState'];
+export type ActivitySignalResult = components['schemas']['ActivitySignalResult'];
+export type ActivitySignalVariant = components['schemas']['ActivitySignalVariant'];
+export type ActivitySignalSourceKind = components['schemas']['ActivitySignalSourceKind'];
+export type ActivityEventQuery = NonNullable<
+  paths['/api/activity/events']['get']['parameters']['query']
+>;
+export type ActivitySignalQuery = NonNullable<
+  paths['/api/activity/signals']['get']['parameters']['query']
+>;
 
 export class ApiError extends Error {
   status: number;

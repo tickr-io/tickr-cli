@@ -4,6 +4,12 @@
 //! coordinator query results.
 
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+pub(crate) fn operator_code_for(prefix: &str, id: &str) -> String {
+    let uuid = Uuid::parse_str(id).expect("operator-facing identity must be a UUID");
+    format!("{prefix}-{}", tickr_proto::operator_code(&uuid))
+}
 use tickr_proto::workflow as wf;
 use utoipa::ToSchema;
 
@@ -172,6 +178,7 @@ pub struct WorkflowDetailResponse {
 #[schema(as = WorkflowInstance)]
 pub struct WorkflowInstanceResponse {
     pub id: String,
+    pub workflow_instance_code: String,
     pub workflow_id: String,
     /// The workflow definition version this run materialized under (the
     /// system-assigned integer). Carried by both projection sources; the
@@ -200,6 +207,7 @@ pub struct WorkflowInstanceResponse {
 #[schema(as = UpcomingInstance)]
 pub struct UpcomingInstanceResponse {
     pub workflow_instance_id: String,
+    pub workflow_instance_code: String,
     pub workflow_id: String,
     pub workflow_name: String,
     #[serde(default)]
@@ -286,8 +294,10 @@ pub struct TaskLogBatchResponse {
 #[schema(as = TaskInstance)]
 pub struct TaskInstanceResponse {
     pub id: String,
+    pub task_instance_code: String,
     pub task_id: String,
     pub workflow_instance_id: String,
+    pub workflow_instance_code: String,
     pub workflow_id: String,
     pub name: String,
     /// Published task-kind token (`RegularTask` / `SensorTask` /
@@ -310,6 +320,7 @@ pub struct TaskInstanceResponse {
 #[derive(Serialize, Deserialize, ToSchema, Debug, Clone, PartialEq, Eq)]
 pub struct ClockInstance {
     pub id: String,
+    pub workflow_instance_code: String,
     pub workflow_id: String,
     /// Run name — the Workflow instance's human-readable primary identity.
     pub name: String,
@@ -339,9 +350,96 @@ pub struct ClockResponse {
 pub struct EventResponse {
     pub seq: i64,
     pub id: String,
+    pub server_event_code: String,
     pub ts: String,
     pub event_type: String,
     pub payload: serde_json::Value,
+    pub normalized: super::event_normalization::NormalizedEvent,
+}
+
+/// Durable category values accepted by complete-history Event filters.
+#[derive(Serialize, Deserialize, ToSchema, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventCategory {
+    Workflow,
+    Task,
+    Gate,
+}
+
+/// Current Tenant-visible Event types accepted by exact type filtering.
+#[derive(Serialize, Deserialize, ToSchema, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventType {
+    CreateWorkflowInstance,
+    CancelWorkflowInstance,
+    WorkflowSubmitted,
+    WorkflowInstanceCreated,
+    WorkflowTriggered,
+    WorkflowCompleted,
+    WorkflowFailed,
+    WorkflowCancelled,
+    WorkflowInstancePatched,
+    TaskInstanceCreated,
+    TaskQueued,
+    TaskDelivered,
+    TaskAssigned,
+    TaskStarted,
+    TaskCompleted,
+    TaskFailed,
+    TaskParked,
+    TaskCancelled,
+    GateDispatched,
+    GateOutcome,
+    GateTimeoutFired,
+}
+
+impl EventType {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::CreateWorkflowInstance => "CreateWorkflowInstance",
+            Self::CancelWorkflowInstance => "CancelWorkflowInstance",
+            Self::WorkflowSubmitted => "WorkflowSubmitted",
+            Self::WorkflowInstanceCreated => "WorkflowInstanceCreated",
+            Self::WorkflowTriggered => "WorkflowTriggered",
+            Self::WorkflowCompleted => "WorkflowCompleted",
+            Self::WorkflowFailed => "WorkflowFailed",
+            Self::WorkflowCancelled => "WorkflowCancelled",
+            Self::WorkflowInstancePatched => "WorkflowInstancePatched",
+            Self::TaskInstanceCreated => "TaskInstanceCreated",
+            Self::TaskQueued => "TaskQueued",
+            Self::TaskDelivered => "TaskDelivered",
+            Self::TaskAssigned => "TaskAssigned",
+            Self::TaskStarted => "TaskStarted",
+            Self::TaskCompleted => "TaskCompleted",
+            Self::TaskFailed => "TaskFailed",
+            Self::TaskParked => "TaskParked",
+            Self::TaskCancelled => "TaskCancelled",
+            Self::GateDispatched => "GateDispatched",
+            Self::GateOutcome => "GateOutcome",
+            Self::GateTimeoutFired => "GateTimeoutFired",
+        }
+    }
+}
+
+/// Operator-attention groups accepted by complete-history Event filters.
+#[derive(Serialize, Deserialize, ToSchema, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventAttention {
+    Success,
+    Failure,
+    Cancellation,
+    Waiting,
+}
+
+/// Fixed-size Event history page. Cursor values are opaque API capabilities;
+/// `snapshot_high_water` is informational and is never accepted as navigation
+/// input on its own.
+#[derive(Serialize, Deserialize, ToSchema, Debug, Clone, PartialEq)]
+#[schema(as = EventPage)]
+pub struct EventPageResponse {
+    pub items: Vec<EventResponse>,
+    pub matching_count: i64,
+    pub snapshot_high_water: i64,
+    pub older_cursor: Option<String>,
+    pub newer_cursor: Option<String>,
+    pub at_live_head: bool,
 }
 
 /// One structure's identity for the reverse-link list: the full UUID
@@ -363,7 +461,9 @@ pub struct IdentityRefResponse {
 #[schema(as = ReplayRow)]
 pub struct ReplayRowResponse {
     pub replay_instance_id: String,
+    pub replay_instance_code: String,
     pub source_instance_id: String,
+    pub source_instance_code: String,
     pub status: String,
     pub name: Option<String>,
     pub resume_from: Vec<IdentityRefResponse>,
@@ -429,8 +529,10 @@ mod tests {
     fn task_response_keeps_published_task_token() {
         let response = TaskInstanceResponse {
             id: "task-instance".to_string(),
+            task_instance_code: "TI-test".to_string(),
             task_id: "task".to_string(),
             workflow_instance_id: "instance".to_string(),
+            workflow_instance_code: "WI-test".to_string(),
             workflow_id: "workflow".to_string(),
             name: "extract".to_string(),
             task_type: "SensorTask".to_string(),
