@@ -42,8 +42,8 @@ pub trait TaskEventWriter: Send + Sync {
     ) -> TaskEventFuture<'a, Result<(), String>>;
 }
 
-/// One durable TaskEvent delivery held until the Conductor decides whether the
-/// existing relay-forward boundary was crossed.
+/// One durable TaskEvent delivery held until the Conductor observes terminal
+/// Server application settlement for its stable delivery identity.
 pub trait TaskEventDelivery: Send {
     fn payload(&self) -> &[u8];
 
@@ -225,9 +225,9 @@ pub const TASK_PICKUP_BUCKET: &str = all_nats::TASK_PICKUP_BUCKET;
 
 // --- Task-event leg (executor → conductor) ---
 
-/// JetStream stream name backing the durable executor→conductor update leg. A
-/// work queue: a message is removed once the conductor acks it (ack-on-forward),
-/// redelivered on un-ack so a relay/conductor blip can't drop a completion.
+/// JetStream stream name backing the durable executor→conductor TaskEvent leg.
+/// A work queue: a message remains until terminal Server application settlement
+/// and redelivers across relay, Conductor, or source-completion loss.
 pub const TASK_EVENT_STREAM: &str = all_nats::TASK_EVENT_STREAM;
 
 /// JetStream subject the executor publishes typed task events to and the

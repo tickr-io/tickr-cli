@@ -16,6 +16,14 @@ PROTO_IGNORED = re.compile(
 PROTO_TOKEN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|[{};.]")
 EXPECTED_ROOT_DECLARATIONS = {
     ("message", "ConductorRelayMessage"),
+    ("message", "RelayDelivery"),
+    ("message", "RelaySettlement"),
+    ("enum", "RelaySettlementState"),
+    ("message", "RelayDomainResult"),
+    ("message", "WorkflowSuperseded"),
+    ("message", "RelayAccepted"),
+    ("message", "RelayHandshake"),
+    ("message", "GuestAdmission"),
     ("enum", "EntityType"),
     ("service", "ConductorRelayService"),
 }
@@ -89,7 +97,10 @@ def findings(root: Path = ROOT) -> list[str]:
         result.append(f"unexpected protobuf services: {services}")
     if root_files != {"proto/conductor-relay.proto"}:
         result.append(f"package tickr must exist only in conductor-relay.proto: {sorted(root_files)}")
-    if set(root_declarations) != EXPECTED_ROOT_DECLARATIONS or len(root_declarations) != 3:
+    if (
+        set(root_declarations) != EXPECTED_ROOT_DECLARATIONS
+        or len(root_declarations) != len(EXPECTED_ROOT_DECLARATIONS)
+    ):
         result.append(f"unexpected package tickr declarations: {root_declarations}")
 
     relay_syntax = proto_syntax(relay.read_text(encoding="utf-8"))
@@ -117,6 +128,14 @@ class Tests(unittest.TestCase):
             package tickr;
             // message Hidden {}
             message ConductorRelayMessage { message Nested {} }
+            message RelayDelivery {}
+            message RelaySettlement {}
+            enum RelaySettlementState { UNSPECIFIED = 0; }
+            message RelayDomainResult {}
+            message WorkflowSuperseded {}
+            message RelayAccepted {}
+            message RelayHandshake {}
+            message GuestAdmission {}
             enum EntityType { UNKNOWN = 0; reserved 4, 5, 6; }
             service ConductorRelayService {
               rpc StreamConductorRelay(stream ConductorRelayMessage)

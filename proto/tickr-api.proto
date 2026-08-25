@@ -9,6 +9,7 @@ syntax = "proto3";
 // on the other for message shape — both generate from this file via
 // tickr_proto.
 package tickr.api;
+import "workflow-definition.proto";
 
 // One request from the API to the conductor. Exactly one `body` variant is
 // set; the conductor dispatches on it.
@@ -22,6 +23,7 @@ message ApiCommandRequest {
     ReplayRequest replay = 6;
     PingRequest ping = 7;
     CompactionRedriveRequest compaction_redrive = 8;
+    SetWorkflowStatusRequest set_workflow_status = 9;
   }
 }
 
@@ -41,6 +43,7 @@ message ApiCommandResponse {
     ReplayPayload replay = 8;
     PingPayload ping = 9;
     CompactionRedrivePayload compaction_redrive = 10;
+    SetWorkflowStatusPayload set_workflow_status = 11;
   }
 }
 
@@ -63,6 +66,11 @@ enum CommandErrorCode {
   UNAVAILABLE = 4;
   UNSUPPORTED_COMMAND = 5;
   PARSE_TIMEOUT = 6;
+  GUEST_LEASE_EXPIRED = 7;
+  GUEST_TENANT_LIFECYCLE = 8;
+  WORKFLOW_INACTIVE = 9;
+  WORKFLOW_CONCURRENCY_LIMIT = 10;
+  TENANT_CONCURRENCY_LIMIT = 11;
 }
 
 // === Compaction quarantine redrive ===
@@ -130,6 +138,32 @@ message RegisterPayload {
     int64 workflow_version = 2;
     uint32 task_count = 3;
     string message = 4;
+  }
+}
+
+// === Workflow definition status ===
+
+message SetWorkflowStatusRequest {
+  string workflow_id = 1;
+  tickr.workflow.WorkflowStatus target = 2;
+}
+
+message SetWorkflowStatusPayload {
+  string workflow_id = 1;
+  int64 workflow_version = 2;
+  tickr.workflow.WorkflowStatus status = 3;
+  string effect_id = 4;
+  bool created = 5;
+
+  oneof application {
+    Applied applied = 6;
+    Superseded superseded = 7;
+  }
+
+  message Applied {}
+
+  message Superseded {
+    int64 current_version = 1;
   }
 }
 
