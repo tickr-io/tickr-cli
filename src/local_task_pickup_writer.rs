@@ -5,13 +5,14 @@
 //! TaskEvent staging without exposing SQLite or channel internals.
 
 use sha2::{Digest, Sha256};
+use std::num::NonZeroU32;
 use tickr_executor::local_pickup::{
     CancellationReconciliation, ClaimLocalPickup, ClaimWriteError, DueLocalPickup,
     LocalAttemptOutcome, LocalCancellationFence, LocalPickupClaim, PendingLocalDispatch,
     SafeAttemptOutcomeHandoff, SafeCancellationFence, SafeLivenessDeadlineSource, SafePickupWriter,
     TerminalElection,
 };
-use tickr_executor::wire::{decode_dispatch, CancelRequest};
+use tickr_executor::wire::{decode_dispatch, CancelRequest, LoopExecutionContext};
 use tickr_migrations::backend::WriterRepositoryBundle;
 use tickr_migrations::task_pickup_repository::{
     pickup_now, ClaimTaskPickupInput, ClaimTaskPickupOutcome, DueTaskPickup,
@@ -1002,14 +1003,57 @@ fn repository_cancellation_fence(fence: &LocalCancellationFence) -> TaskCancella
 }
 
 fn cancellation_request(fence: &TaskCancellationFence) -> WriterResult<CancelRequest> {
+    let workflow_instance_id = fence
+        .workflow_instance_id
+        .parse()
+        .map_err(|error| format!("stored cancellation workflow identity is invalid: {error}"))?;
+    let task_instance_id = fence
+        .task_instance_id
+        .parse()
+        .map_err(|error| format!("stored cancellation task identity is invalid: {error}"))?;
+    let identity = fence
+        .acknowledgement_identity
+        .strip_prefix("cancel-task-ack-v1:")
+        .ok_or_else(|| "stored cancellation acknowledgement identity is invalid".to_owned())?;
+    let mut parts = identity.split(':');
+    let stored_workflow = parts
+        .next()
+        .ok_or_else(|| "stored cancellation acknowledgement identity is invalid".to_owned())?;
+    let stored_task = parts
+        .next()
+        .ok_or_else(|| "stored cancellation acknowledgement identity is invalid".to_owned())?;
+    if stored_workflow != fence.workflow_instance_id || stored_task != fence.task_instance_id {
+        return Err("stored cancellation acknowledgement identity conflicts with task".to_owned());
+    }
+    let loop_execution_context = match (parts.next(), parts.next(), parts.next()) {
+        (None, None, None) => None,
+        (Some(loop_id), Some(activation_id), Some(iteration)) => {
+            let iteration = iteration
+                .parse()
+                .ok()
+                .and_then(NonZeroU32::new)
+                .ok_or_else(|| "stored cancellation Loop iteration is invalid".to_owned())?;
+            Some(LoopExecutionContext {
+                loop_id: loop_id.parse().map_err(|error| {
+                    format!("stored cancellation loop identity is invalid: {error}")
+                })?,
+                activation_id: activation_id.parse().map_err(|error| {
+                    format!("stored cancellation activation identity is invalid: {error}")
+                })?,
+                iteration,
+            })
+        }
+        _ => {
+            return Err("stored cancellation acknowledgement identity is invalid".to_owned());
+        }
+    };
+    if parts.next().is_some() {
+        return Err("stored cancellation acknowledgement identity is invalid".to_owned());
+    }
     Ok(CancelRequest {
-        task_instance_id: fence
-            .task_instance_id
-            .parse()
-            .map_err(|error| format!("stored cancellation task identity is invalid: {error}"))?,
-        workflow_instance_id: fence.workflow_instance_id.parse().map_err(|error| {
-            format!("stored cancellation workflow identity is invalid: {error}")
-        })?,
+        task_instance_id,
+        workflow_instance_id,
+        loop_execution_context,
     })
 }
 
@@ -1196,6 +1240,8 @@ mod tests {
             originating_signal_id: None,
             gate_signal_ids: HashMap::new(),
             gate_signal_ids_ambient: HashSet::new(),
+            loop_execution_context: None,
+            active_loop_targets: Vec::new(),
         }
     }
 
@@ -1287,6 +1333,7 @@ mod tests {
         CancelRequest {
             task_instance_id: task.task_instance_id,
             workflow_instance_id: task.workflow_instance_id,
+            loop_execution_context: task.loop_execution_context,
         }
     }
 
@@ -2175,11 +2222,7 @@ mod tests {
                 .cancellation_ack_forwarded
         );
 
-        let expected_ack = encode_cancel_ack(
-            task.task_instance_id,
-            task.workflow_instance_id,
-            KillOutcome::NoSuchTask,
-        );
+        let expected_ack = encode_cancel_ack(&cancel_request(&task), KillOutcome::NoSuchTask);
         let pending = runtime
             .client
             .next_cancellation_ack()
@@ -2358,11 +2401,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             pending.acknowledgement,
-            encode_cancel_ack(
-                task.task_instance_id,
-                task.workflow_instance_id,
-                KillOutcome::Killed,
-            )
+            encode_cancel_ack(&cancel_request(&task), KillOutcome::Killed)
         );
         runtime.stop().await;
     }
@@ -2497,11 +2536,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             acknowledgement.acknowledgement,
-            encode_cancel_ack(
-                task.task_instance_id,
-                task.workflow_instance_id,
-                KillOutcome::NoSuchTask,
-            )
+            encode_cancel_ack(&cancel_request(&task), KillOutcome::NoSuchTask)
         );
         restart.stop().await;
     }

@@ -16,6 +16,39 @@ syntax = "proto3";
 package tickr.task;
 
 import "workflow-definition.proto";
+// Coordinate fencing for one Loop-owned task execution turn. Omitted only
+// for tasks dispatched outside a canonical Loop region.
+message LoopExecutionContext {
+  string loop_id = 1;
+  string activation_id = 2;
+  uint32 iteration = 3;
+}
+
+// Same-workflow active Loop target captured when a task was dispatched.
+// Commands resolve names against this immutable snapshot locally.
+message ActiveLoopTarget {
+  string name = 1;
+  string loop_id = 2;
+  string activation_id = 3;
+}
+
+enum LoopControlOutcome {
+  LOOP_CONTROL_OUTCOME_UNSPECIFIED = 0;
+  LOOP_CONTROL_OUTCOME_CONTINUE = 1;
+  LOOP_CONTROL_OUTCOME_DONE = 2;
+  LOOP_CONTROL_OUTCOME_FAIL = 3;
+  LOOP_CONTROL_OUTCOME_CANCEL = 4;
+}
+
+// One task-originated typed Loop command. `command_id` is minted once by
+// tickr-ctx; target activation identity is resolved from the dispatch snapshot.
+message LoopControlCommand {
+  string command_id = 1;
+  LoopControlOutcome outcome = 2;
+  string loop_id = 3;
+  string expected_activation_id = 4;
+}
+
 
 // The internal, non-tenant-visible task lifecycle event the executor and
 // conductor report on. `Delivered`/`Unhealthy` are conductor-produced; the rest
@@ -31,6 +64,7 @@ message TaskEvent {
   // `Delivered` (no executor has picked the task up yet) and `Unhealthy` (the
   // executor is gone).
   optional string executor_id = 5;
+  optional LoopExecutionContext loop_execution_context = 12;
   oneof kind {
     Delivered delivered = 6;
     Assigned assigned = 7;
@@ -55,6 +89,7 @@ message TaskEvent {
     // The author-declared stall TTL in seconds read off the self-patch
     // document; meaningful only alongside `self_patch`.
     optional int64 self_patch_stall_ttl = 3;
+    optional LoopControlCommand loop_control = 4;
   }
   message Failed {}
   message Unhealthy {}
@@ -91,6 +126,8 @@ message TaskDispatch {
   // Satisfied gate signal ids on every edge incident to this task — the ambient
   // resolver set. A set by construction (order is never consulted).
   repeated string gate_signal_ids_ambient = 15;
+  repeated ActiveLoopTarget active_loop_targets = 16;
+  optional LoopExecutionContext loop_execution_context = 17;
 }
 
 // Server -> conductor: a hyperedge gate's preconditions, dispatched when the
@@ -119,6 +156,7 @@ message CancelTaskRequest {
   string task_id = 2;
   string workflow_instance_id = 3;
   string workflow_id = 4;
+  optional LoopExecutionContext loop_execution_context = 5;
 }
 
 // Executor -> conductor -> server: acknowledgement that a cancel-request was
@@ -127,6 +165,7 @@ message CancelTaskAck {
   string task_instance_id = 1;
   string workflow_instance_id = 2;
   KillOutcome outcome = 3;
+  optional LoopExecutionContext loop_execution_context = 4;
 }
 
 // What the executor found when it handled a cancel-request.

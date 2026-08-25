@@ -346,14 +346,27 @@ fn request(dispatch: &tc::TaskDispatch) -> CancelRequest {
     CancelRequest {
         task_instance_id: Uuid::parse_str(&dispatch.task_instance_id).unwrap(),
         workflow_instance_id: Uuid::parse_str(&dispatch.workflow_instance_id).unwrap(),
+        loop_execution_context: tickr_executor::wire::decode_dispatch(&dispatch.encode_to_vec())
+            .unwrap()
+            .loop_execution_context,
     }
 }
 
 fn acknowledgement_identity(request: CancelRequest) -> String {
-    format!(
-        "cancel-task-ack-v1:{}:{}",
-        request.workflow_instance_id, request.task_instance_id
-    )
+    match request.loop_execution_context {
+        Some(context) => format!(
+            "cancel-task-ack-v1:{}:{}:{}:{}:{}",
+            request.workflow_instance_id,
+            request.task_instance_id,
+            context.loop_id,
+            context.activation_id,
+            context.iteration
+        ),
+        None => format!(
+            "cancel-task-ack-v1:{}:{}",
+            request.workflow_instance_id, request.task_instance_id
+        ),
+    }
 }
 
 async fn append(
@@ -397,6 +410,7 @@ fn cancellation_message(dispatch: &tc::TaskDispatch) -> Vec<u8> {
         task_id: dispatch.task_id.clone(),
         workflow_instance_id: dispatch.workflow_instance_id.clone(),
         workflow_id: dispatch.workflow_id.clone(),
+        loop_execution_context: dispatch.loop_execution_context.clone(),
     }
     .encode_to_vec()
 }

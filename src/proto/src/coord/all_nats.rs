@@ -43,11 +43,13 @@ pub enum TaskCancellationReconciliation {
 }
 
 /// Restartable all-NATS cancellation fence and acknowledgement outbox.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TaskCancellationRecord {
     pub acknowledgement_identity: String,
     pub task_instance_id: String,
     pub workflow_instance_id: String,
+    #[serde(default)]
+    pub loop_execution_context: Option<crate::task::LoopExecutionContext>,
     pub dispatch_key: Option<String>,
     pub pickup_generation: Option<i64>,
     pub owner: Option<String>,

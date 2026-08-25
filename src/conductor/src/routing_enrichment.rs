@@ -27,6 +27,7 @@ use std::collections::BTreeMap;
 use tickr_ctx::envelope::{Envelope, Producer};
 use tickr_ctx::scope::sanitize_segment;
 use tickr_migrations::backend::WriterRepositoryBundle;
+use tickr_proto::coord::loop_control_output_name;
 use tickr_proto::task as tc;
 use tickr_proto::workflow::{RoutingValue, RoutingVarDecl};
 use uuid::Uuid;
@@ -67,6 +68,11 @@ pub enum EnrichmentError {
         task_id: Uuid,
         fault: DroppedDeclared,
     },
+    /// Typed Loop command could not be read or validated. The relay must not
+    /// forward a completion stripped of control; delayed redelivery preserves
+    /// the source event until the enrichment source is readable.
+    #[error("task {task_id}: Loop control enrichment failed closed: {message}")]
+    LoopControl { task_id: Uuid, message: String },
     /// Any other enrichment failure (emitted-bag read). The caller surfaces
     /// it loudly and forwards the un-enriched event, so a task completion is
     /// never dropped on a routing-variable bug.
@@ -160,21 +166,34 @@ pub async fn enrich_completed_task_event(
         Uuid::parse_str(&event.task_instance_id).context("task event task_instance_id")?;
 
     let declared = load_declared_specs(repositories, task_id).await?;
-    if declared.is_empty() {
-        // The task legitimately declares no routing variables → nothing to
-        // enrich; the bare event forwards unchanged.
-        return Ok(());
+    if !declared.is_empty() {
+        let emitted = read_emitted_outputs(nats, workflow_instance_id, task_instance_id).await?;
+        if let Some(Kind::Completed(completed)) = &mut event.kind {
+            // Stamp on the conductor's scalar routing value, then project onto
+            // the published proto value model the wire event carries.
+            let mut routing_variables = BTreeMap::new();
+            stamp_routing_variables(&declared, emitted, &mut routing_variables)
+                .map_err(|fault| EnrichmentError::SplitStageDrop { task_id, fault })?;
+            completed.routing_variables = routing_variables.into_iter().collect();
+        }
     }
 
-    let emitted = read_emitted_outputs(nats, workflow_instance_id, task_instance_id).await?;
-
+    if let Some(Kind::Completed(completed)) = &event.kind {
+        if completed.loop_control.is_some() {
+            return Err(EnrichmentError::LoopControl {
+                task_id,
+                message: "executor supplied Loop control before conductor enrichment".to_owned(),
+            });
+        }
+    }
+    let loop_control = read_loop_control_output(nats, workflow_instance_id, task_instance_id)
+        .await
+        .map_err(|error| EnrichmentError::LoopControl {
+            task_id,
+            message: format!("{error:#}"),
+        })?;
     if let Some(Kind::Completed(completed)) = &mut event.kind {
-        // Stamp on the conductor's scalar routing value, then project onto the
-        // published proto value model the wire event carries.
-        let mut routing_variables = BTreeMap::new();
-        stamp_routing_variables(&declared, emitted, &mut routing_variables)
-            .map_err(|fault| EnrichmentError::SplitStageDrop { task_id, fault })?;
-        completed.routing_variables = routing_variables.into_iter().map(|(k, v)| (k, v)).collect();
+        completed.loop_control = loop_control;
     }
     Ok(())
 }
@@ -204,6 +223,61 @@ async fn load_declared_specs(
         Some(specs) => Ok(specs),
         None => Err(EnrichmentError::LookupIntegrity { task_id, rows: 0 }),
     }
+}
+
+fn decode_loop_control_output(
+    bytes: &[u8],
+    task_instance_id: Uuid,
+) -> Result<tc::LoopControlCommand> {
+    let envelope: Envelope =
+        serde_json::from_slice(bytes).context("decode Loop control ctx envelope")?;
+    let producer_id = task_instance_id.to_string();
+    match &envelope.producer {
+        Producer::Task { task_id, .. } if task_id == &producer_id => {}
+        producer => {
+            return Err(anyhow::anyhow!(
+                "Loop control producer {producer:?} does not match completing task {producer_id}"
+            ));
+        }
+    }
+    let command: tc::LoopControlCommand =
+        serde_json::from_value(envelope.value).context("decode typed Loop control command")?;
+    Uuid::parse_str(&command.command_id).context("Loop control command_id")?;
+    Uuid::parse_str(&command.loop_id).context("Loop control loop_id")?;
+    Uuid::parse_str(&command.expected_activation_id)
+        .context("Loop control expected_activation_id")?;
+    match tc::LoopControlOutcome::try_from(command.outcome)
+        .context("Loop control outcome discriminant")?
+    {
+        tc::LoopControlOutcome::Unspecified => {
+            return Err(anyhow::anyhow!("Loop control outcome is unspecified"));
+        }
+        tc::LoopControlOutcome::Continue
+        | tc::LoopControlOutcome::Done
+        | tc::LoopControlOutcome::Fail
+        | tc::LoopControlOutcome::Cancel => {}
+    }
+    Ok(command)
+}
+
+async fn read_loop_control_output(
+    nats: &NatsClient,
+    run_id: Uuid,
+    task_instance_id: Uuid,
+) -> Result<Option<tc::LoopControlCommand>> {
+    let js = jetstream::new(nats.clone());
+    let bucket = tickr_ctx::scope::bucket_for_namespace(DEFAULT_CTX_NAMESPACE);
+    let kv = match js.get_key_value(&bucket).await {
+        Ok(kv) => kv,
+        // A task that never used tickr-ctx has no bucket and no command.
+        Err(_) => return Ok(None),
+    };
+    let output_name = loop_control_output_name(&task_instance_id.to_string());
+    let key = format!("{}/{}", sanitize_segment(&run_id.to_string()), output_name);
+    let Some(bytes) = kv.get(&key).await.context("read Loop control output")? else {
+        return Ok(None);
+    };
+    decode_loop_control_output(&bytes, task_instance_id).map(Some)
 }
 
 /// Read the completing task's reserved self-patch output
@@ -451,5 +525,71 @@ mod tests {
             declared,
             vec![spec("loop_control", Some("string")), spec("decision", None)]
         );
+    }
+
+    #[test]
+    fn loop_control_enrichment_decodes_one_typed_command_from_completing_task() {
+        let task_instance_id = Uuid::new_v4();
+        let command = tc::LoopControlCommand {
+            command_id: Uuid::new_v4().to_string(),
+            outcome: tc::LoopControlOutcome::Done as i32,
+            loop_id: Uuid::new_v4().to_string(),
+            expected_activation_id: Uuid::new_v4().to_string(),
+        };
+        let envelope = Envelope::new(
+            "json",
+            serde_json::to_value(&command).unwrap(),
+            false,
+            Producer::Task {
+                task_id: task_instance_id.to_string(),
+                task_name: "judge".to_owned(),
+            },
+        );
+        let decoded =
+            decode_loop_control_output(&serde_json::to_vec(&envelope).unwrap(), task_instance_id)
+                .unwrap();
+        assert_eq!(decoded, command);
+    }
+
+    #[test]
+    fn loop_control_enrichment_fails_closed_on_wrong_producer_or_untyped_outcome() {
+        let task_instance_id = Uuid::new_v4();
+        let command = tc::LoopControlCommand {
+            command_id: Uuid::new_v4().to_string(),
+            outcome: tc::LoopControlOutcome::Unspecified as i32,
+            loop_id: Uuid::new_v4().to_string(),
+            expected_activation_id: Uuid::new_v4().to_string(),
+        };
+        let wrong_producer = Envelope::new(
+            "json",
+            serde_json::to_value(&command).unwrap(),
+            false,
+            Producer::Task {
+                task_id: Uuid::new_v4().to_string(),
+                task_name: "other".to_owned(),
+            },
+        );
+        let error = decode_loop_control_output(
+            &serde_json::to_vec(&wrong_producer).unwrap(),
+            task_instance_id,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("does not match completing task"));
+
+        let matching_producer = Envelope::new(
+            "json",
+            serde_json::to_value(command).unwrap(),
+            false,
+            Producer::Task {
+                task_id: task_instance_id.to_string(),
+                task_name: "judge".to_owned(),
+            },
+        );
+        let error = decode_loop_control_output(
+            &serde_json::to_vec(&matching_producer).unwrap(),
+            task_instance_id,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("outcome is unspecified"));
     }
 }

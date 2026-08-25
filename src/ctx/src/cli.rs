@@ -13,6 +13,11 @@ use clap::{Args, Parser, Subcommand};
 use futures_util::StreamExt;
 use std::io::{IsTerminal, Read, Write};
 use std::time::Duration;
+use tickr_proto::coord::{
+    loop_control_output_name, ACTIVE_LOOP_TARGETS_ENV, LOOP_EXECUTION_CONTEXT_ENV,
+};
+use tickr_proto::task as tc;
+use uuid::Uuid;
 
 use crate::envelope::{Envelope, Producer};
 use crate::scope::Scope;
@@ -57,6 +62,8 @@ pub enum Command {
     Tail(TailArgs),
     /// Delete a key from the run's context store.
     Rm(RmArgs),
+    /// Emit one typed Loop control command for this task completion.
+    Loop(LoopArgs),
     /// Dump the entire run scope (KEY=value lines or JSON).
     Export(ExportArgs),
 }
@@ -137,6 +144,27 @@ pub struct ExportArgs {
     pub format: String,
 }
 
+#[derive(Args, Debug)]
+pub struct LoopArgs {
+    #[command(subcommand)]
+    pub action: LoopAction,
+}
+
+#[derive(Subcommand, Clone, Debug)]
+pub enum LoopAction {
+    Continue(LoopTargetArgs),
+    Done(LoopTargetArgs),
+    Fail(LoopTargetArgs),
+    Cancel(LoopTargetArgs),
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct LoopTargetArgs {
+    /// Resolve a terminal command against this dispatch's active Loop snapshot.
+    #[arg(long)]
+    pub target: Option<String>,
+}
+
 pub async fn run(cli: Cli) -> Result<i32> {
     let scope = Scope::resolve(
         cli.scope.ns.clone(),
@@ -151,7 +179,137 @@ pub async fn run(cli: Cli) -> Result<i32> {
         Command::Tail(a) => tail(scope, a).await,
         Command::Rm(a) => rm(scope, a).await,
         Command::Export(a) => export(scope, a).await,
+        Command::Loop(a) => loop_control(scope, a).await,
     }
+}
+
+fn resolve_loop_control_command(
+    action: LoopAction,
+    execution_context_json: Option<&str>,
+    active_targets_json: Option<&str>,
+    command_id: Uuid,
+) -> Result<tc::LoopControlCommand> {
+    let (outcome, target) = match action {
+        LoopAction::Continue(args) => (tc::LoopControlOutcome::Continue, args.target),
+        LoopAction::Done(args) => (tc::LoopControlOutcome::Done, args.target),
+        LoopAction::Fail(args) => (tc::LoopControlOutcome::Fail, args.target),
+        LoopAction::Cancel(args) => (tc::LoopControlOutcome::Cancel, args.target),
+    };
+
+    if target.is_some() && outcome == tc::LoopControlOutcome::Continue {
+        return Err(anyhow!(
+            "targeted continue is invalid; continue only addresses the task's directly owning Loop"
+        ));
+    }
+    if target.is_none() && outcome == tc::LoopControlOutcome::Cancel {
+        return Err(anyhow!("loop cancel requires --target <active-loop-name>"));
+    }
+
+    let (loop_id, activation_id) = if let Some(target_name) = target {
+        let raw = active_targets_json.ok_or_else(|| {
+            anyhow!(
+                "unknown Loop target `{target_name}`; this dispatch snapshot contains no active Loop targets"
+            )
+        })?;
+        let targets: Vec<tc::ActiveLoopTarget> =
+            serde_json::from_str(raw).context("TICKR_ACTIVE_LOOP_TARGETS is not valid JSON")?;
+        let mut matches = targets
+            .into_iter()
+            .filter(|candidate| candidate.name == target_name);
+        let target = matches.next().ok_or_else(|| {
+            anyhow!("unknown Loop target `{target_name}` in this task's dispatch snapshot")
+        })?;
+        if matches.next().is_some() {
+            return Err(anyhow!(
+                "Loop target `{target_name}` is duplicated in this task's dispatch snapshot"
+            ));
+        }
+        Uuid::parse_str(&target.loop_id).context("active Loop target carries invalid loop_id")?;
+        Uuid::parse_str(&target.activation_id)
+            .context("active Loop target carries invalid activation_id")?;
+        (target.loop_id, target.activation_id)
+    } else {
+        let raw = execution_context_json.ok_or_else(|| {
+            anyhow!(
+                "implicit Loop control needs direct ownership; this task was not dispatched inside a Loop"
+            )
+        })?;
+        let context: tc::LoopExecutionContext =
+            serde_json::from_str(raw).context("TICKR_LOOP_EXECUTION_CONTEXT is not valid JSON")?;
+        Uuid::parse_str(&context.loop_id).context("owning Loop context carries invalid loop_id")?;
+        Uuid::parse_str(&context.activation_id)
+            .context("owning Loop context carries invalid activation_id")?;
+        if context.iteration == 0 {
+            return Err(anyhow!(
+                "owning Loop context carries invalid iteration 0; iteration must be positive"
+            ));
+        }
+        (context.loop_id, context.activation_id)
+    };
+
+    Ok(tc::LoopControlCommand {
+        command_id: command_id.to_string(),
+        outcome: outcome as i32,
+        loop_id,
+        expected_activation_id: activation_id,
+    })
+}
+
+fn reject_conflicting_loop_control(existing: Option<&[u8]>, task_id: &str) -> Result<()> {
+    if existing.is_some() {
+        return Err(anyhow!(
+            "a Loop control command is already submitted for task {task_id}; \
+             only one continue/done/fail/cancel command is allowed per completion"
+        ));
+    }
+    Ok(())
+}
+
+async fn loop_control(scope: Scope, args: LoopArgs) -> Result<i32> {
+    if scope.task_id.is_empty() {
+        eprintln!(
+            "tickr-ctx: loop control needs TICKR_TASK_ID (the executor injects this) or --task"
+        );
+        return Ok(2);
+    }
+
+    let execution_context = std::env::var(LOOP_EXECUTION_CONTEXT_ENV).ok();
+    let active_targets = std::env::var(ACTIVE_LOOP_TARGETS_ENV).ok();
+    let command = match resolve_loop_control_command(
+        args.action,
+        execution_context.as_deref(),
+        active_targets.as_deref(),
+        Uuid::new_v4(),
+    ) {
+        Ok(command) => command,
+        Err(error) => {
+            eprintln!("tickr-ctx: {error:#}");
+            return Ok(4);
+        }
+    };
+
+    let store = Store::open(&scope).await?;
+    let output_name = loop_control_output_name(&scope.task_id);
+    let key = scope.key(&output_name);
+    if let Err(error) =
+        reject_conflicting_loop_control(store.get(&key).await?.as_deref(), &scope.task_id)
+    {
+        eprintln!("tickr-ctx: {error}");
+        return Ok(4);
+    }
+
+    let envelope = Envelope::new(
+        "json",
+        serde_json::to_value(command)?,
+        false,
+        Producer::Task {
+            task_id: scope.task_id.clone(),
+            task_name: scope.task_name.clone(),
+        },
+    );
+    let bytes = serde_json::to_vec(&envelope)?;
+    store.put(key, bytes).await?;
+    Ok(0)
 }
 
 async fn capture(scope: Scope, args: CaptureArgs) -> Result<i32> {
@@ -563,5 +721,122 @@ mod tests {
         assert_eq!(parse_duration("5m").unwrap(), Duration::from_secs(300));
         assert_eq!(parse_duration("1h").unwrap(), Duration::from_secs(3600));
         assert_eq!(parse_duration("42").unwrap(), Duration::from_secs(42));
+    }
+
+    fn loop_args(target: Option<&str>) -> LoopTargetArgs {
+        LoopTargetArgs {
+            target: target.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn loop_control_implicit_commands_resolve_direct_owner_with_one_command_id() {
+        let loop_id = Uuid::new_v4();
+        let activation_id = Uuid::new_v4();
+        let context = serde_json::to_string(&tc::LoopExecutionContext {
+            loop_id: loop_id.to_string(),
+            activation_id: activation_id.to_string(),
+            iteration: 2,
+        })
+        .unwrap();
+
+        for (action, outcome) in [
+            (
+                LoopAction::Continue(loop_args(None)),
+                tc::LoopControlOutcome::Continue,
+            ),
+            (
+                LoopAction::Done(loop_args(None)),
+                tc::LoopControlOutcome::Done,
+            ),
+            (
+                LoopAction::Fail(loop_args(None)),
+                tc::LoopControlOutcome::Fail,
+            ),
+        ] {
+            let command_id = Uuid::new_v4();
+            let command =
+                resolve_loop_control_command(action, Some(&context), None, command_id).unwrap();
+            assert_eq!(command.command_id, command_id.to_string());
+            assert_eq!(command.outcome, outcome as i32);
+            assert_eq!(command.loop_id, loop_id.to_string());
+            assert_eq!(command.expected_activation_id, activation_id.to_string());
+        }
+    }
+
+    #[test]
+    fn loop_control_explicit_terminal_commands_resolve_dispatch_snapshot() {
+        let loop_id = Uuid::new_v4();
+        let activation_id = Uuid::new_v4();
+        let targets = serde_json::to_string(&vec![tc::ActiveLoopTarget {
+            name: "outer".to_owned(),
+            loop_id: loop_id.to_string(),
+            activation_id: activation_id.to_string(),
+        }])
+        .unwrap();
+
+        for (action, outcome) in [
+            (
+                LoopAction::Done(loop_args(Some("outer"))),
+                tc::LoopControlOutcome::Done,
+            ),
+            (
+                LoopAction::Fail(loop_args(Some("outer"))),
+                tc::LoopControlOutcome::Fail,
+            ),
+            (
+                LoopAction::Cancel(loop_args(Some("outer"))),
+                tc::LoopControlOutcome::Cancel,
+            ),
+        ] {
+            let command =
+                resolve_loop_control_command(action, None, Some(&targets), Uuid::new_v4()).unwrap();
+            assert_eq!(command.outcome, outcome as i32);
+            assert_eq!(command.loop_id, loop_id.to_string());
+            assert_eq!(command.expected_activation_id, activation_id.to_string());
+        }
+    }
+
+    #[test]
+    fn loop_control_invalid_ownership_target_and_conflicts_are_actionable() {
+        let missing = resolve_loop_control_command(
+            LoopAction::Done(loop_args(None)),
+            None,
+            None,
+            Uuid::new_v4(),
+        )
+        .unwrap_err();
+        assert!(missing.to_string().contains("direct ownership"));
+
+        let targeted_continue = resolve_loop_control_command(
+            LoopAction::Continue(loop_args(Some("outer"))),
+            None,
+            None,
+            Uuid::new_v4(),
+        )
+        .unwrap_err();
+        assert!(targeted_continue.to_string().contains("targeted continue"));
+
+        let targets = serde_json::to_string(&vec![tc::ActiveLoopTarget {
+            name: "inner".to_owned(),
+            loop_id: Uuid::new_v4().to_string(),
+            activation_id: Uuid::new_v4().to_string(),
+        }])
+        .unwrap();
+        let unknown = resolve_loop_control_command(
+            LoopAction::Fail(loop_args(Some("outer"))),
+            None,
+            Some(&targets),
+            Uuid::new_v4(),
+        )
+        .unwrap_err();
+        assert!(unknown.to_string().contains("unknown Loop target `outer`"));
+
+        assert_ne!(
+            loop_control_output_name("task-a"),
+            loop_control_output_name("task-b")
+        );
+        let conflict = reject_conflicting_loop_control(Some(b"existing"), "task-a").unwrap_err();
+        assert!(conflict.to_string().contains("already submitted"));
     }
 }

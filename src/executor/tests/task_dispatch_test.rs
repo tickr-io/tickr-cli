@@ -42,8 +42,8 @@ use tickr_executor::task_handler::{
 };
 use tickr_executor::task_liveness::ensure_liveness_bucket;
 use tickr_executor::wire::{
-    encode_cancel_ack, encode_task_event, encode_unhealthy_task_event, CancelRequest, EmitKind,
-    KillOutcome,
+    decode_dispatch, encode_cancel_ack, encode_task_event, encode_unhealthy_task_event,
+    CancelRequest, EmitKind, KillOutcome,
 };
 use tickr_proto::coord::all_nats::{
     LivenessArmState, SourceAckState, TaskPickupRecord, TASK_PICKUP_ACTIVE_BUCKET,
@@ -124,6 +124,8 @@ fn fresh_dispatch_item() -> tc::TaskDispatch {
         originating_signal_id: None,
         gate_signal_ids: Default::default(),
         gate_signal_ids_ambient: vec![],
+        active_loop_targets: Vec::new(),
+        loop_execution_context: None,
     }
 }
 
@@ -1002,12 +1004,11 @@ async fn real_process_setup_failure_can_settle_before_started() {
 }
 
 fn cancel_request(dispatch: &tc::TaskDispatch) -> CancelRequest {
+    let task = decode_dispatch(&dispatch.encode_to_vec()).expect("decode cancellation dispatch");
     CancelRequest {
-        task_instance_id: dispatch.task_instance_id.parse().expect("task UUID"),
-        workflow_instance_id: dispatch
-            .workflow_instance_id
-            .parse()
-            .expect("workflow-instance UUID"),
+        task_instance_id: task.task_instance_id,
+        workflow_instance_id: task.workflow_instance_id,
+        loop_execution_context: task.loop_execution_context,
     }
 }
 
@@ -1094,11 +1095,7 @@ async fn real_process_cancellation_restarts_every_durable_boundary_and_replays_o
     .expect("owner-directed process-group kill");
     let _ = child.wait().await.expect("reap killed process group");
 
-    let acknowledgement = encode_cancel_ack(
-        request.task_instance_id,
-        request.workflow_instance_id,
-        KillOutcome::Killed,
-    );
+    let acknowledgement = encode_cancel_ack(&request, KillOutcome::Killed);
     let cancellation = NatsCancellationFence::new(&nats, pickup.clone());
     assert_eq!(
         cancellation
@@ -1205,11 +1202,7 @@ async fn queued_cancellation_and_owner_death_converge_without_launch_or_second_t
         .await
         .expect("commit queued cancellation");
     assert!(queued_fence.owner.is_none());
-    let queued_ack = encode_cancel_ack(
-        queued_request.task_instance_id,
-        queued_request.workflow_instance_id,
-        KillOutcome::NoSuchTask,
-    );
+    let queued_ack = encode_cancel_ack(&queued_request, KillOutcome::NoSuchTask);
     assert_eq!(
         cancellation
             .settle_cancellation(
@@ -1316,11 +1309,7 @@ async fn queued_cancellation_and_owner_death_converge_without_launch_or_second_t
         recovered.terminal_outcome,
         Some(LocalAttemptOutcome::LivenessExpired)
     );
-    let active_ack = encode_cancel_ack(
-        active_request.task_instance_id,
-        active_request.workflow_instance_id,
-        KillOutcome::NoSuchTask,
-    );
+    let active_ack = encode_cancel_ack(&active_request, KillOutcome::NoSuchTask);
     assert_eq!(
         cancellation
             .settle_cancellation(

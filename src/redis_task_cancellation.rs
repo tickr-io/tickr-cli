@@ -1,4 +1,9 @@
-use std::{fmt, num::NonZeroUsize, sync::Arc, time::Duration};
+use std::{
+    fmt,
+    num::{NonZeroU32, NonZeroUsize},
+    sync::Arc,
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -9,7 +14,7 @@ use tickr_executor::{
         CancellationReconciliation, LocalAttemptOutcome, LocalCancellationFence,
         SafeCancellationCoordinator, SafeCancellationFence, SafeCancellationRole, TerminalElection,
     },
-    wire::{encode_cancel_ack, CancelRequest, KillOutcome},
+    wire::{encode_cancel_ack, CancelRequest, KillOutcome, LoopExecutionContext},
 };
 use tickr_proto::coord::{
     TaskCancellationAckConsumer, TaskCancellationAckDelivery, TaskCancellationFuture,
@@ -957,16 +962,8 @@ impl SafeCancellationFence for RedisTaskCancellation {
                 .terminal_outcome
                 .unwrap_or_else(|| cancellation_outcome(reconciliation)),
         };
-        let killed_ack = encode_cancel_ack(
-            fence.request.task_instance_id,
-            fence.request.workflow_instance_id,
-            KillOutcome::Killed,
-        );
-        let no_process_ack = encode_cancel_ack(
-            fence.request.task_instance_id,
-            fence.request.workflow_instance_id,
-            KillOutcome::NoSuchTask,
-        );
+        let killed_ack = encode_cancel_ack(&fence.request, KillOutcome::Killed);
+        let no_process_ack = encode_cancel_ack(&fence.request, KillOutcome::NoSuchTask);
         let ack_units =
             ACK_ACCOUNTED_BYTES.saturating_add(killed_ack.len().max(no_process_ack.len()) as u64);
         let mutation = CancellationMutation::new(
@@ -1517,16 +1514,49 @@ impl fmt::Display for RedisTaskCancellationError {
 impl std::error::Error for RedisTaskCancellationError {}
 
 fn request_task_key(request: CancelRequest) -> String {
-    format!(
-        "{}:{}",
-        request.workflow_instance_id, request.task_instance_id
-    )
+    match request.loop_execution_context {
+        Some(context) => format!(
+            "{}:{}:{}:{}:{}",
+            request.workflow_instance_id,
+            request.task_instance_id,
+            context.loop_id,
+            context.activation_id,
+            context.iteration
+        ),
+        None => format!(
+            "{}:{}",
+            request.workflow_instance_id, request.task_instance_id
+        ),
+    }
 }
 
 fn parse_task_key(task_key: &str) -> Result<CancelRequest, RedisTaskCancellationError> {
-    let (workflow, task) = task_key
-        .split_once(':')
-        .ok_or(RedisTaskCancellationError::Accounting)?;
+    let mut parts = task_key.split(':');
+    let workflow = parts.next().ok_or(RedisTaskCancellationError::Accounting)?;
+    let task = parts.next().ok_or(RedisTaskCancellationError::Accounting)?;
+    let loop_execution_context = match (parts.next(), parts.next(), parts.next()) {
+        (None, None, None) => None,
+        (Some(loop_id), Some(activation_id), Some(iteration)) => {
+            let iteration = iteration
+                .parse()
+                .ok()
+                .and_then(NonZeroU32::new)
+                .ok_or(RedisTaskCancellationError::Accounting)?;
+            Some(LoopExecutionContext {
+                loop_id: loop_id
+                    .parse()
+                    .map_err(|_| RedisTaskCancellationError::Accounting)?,
+                activation_id: activation_id
+                    .parse()
+                    .map_err(|_| RedisTaskCancellationError::Accounting)?,
+                iteration,
+            })
+        }
+        _ => return Err(RedisTaskCancellationError::Accounting),
+    };
+    if parts.next().is_some() {
+        return Err(RedisTaskCancellationError::Accounting);
+    }
     Ok(CancelRequest {
         workflow_instance_id: workflow
             .parse()
@@ -1534,6 +1564,7 @@ fn parse_task_key(task_key: &str) -> Result<CancelRequest, RedisTaskCancellation
         task_instance_id: task
             .parse()
             .map_err(|_| RedisTaskCancellationError::Accounting)?,
+        loop_execution_context,
     })
 }
 
@@ -1662,6 +1693,30 @@ mod tests {
         assert_eq!(
             error.failure(),
             crate::redis_operation_manifest::RedisOperationManifestFailure::UnregisteredOperation
+        );
+    }
+
+    #[test]
+    fn loop_execution_context_round_trips_redis_cancellation_task_key() {
+        let request = CancelRequest {
+            workflow_instance_id: uuid::Uuid::new_v4(),
+            task_instance_id: uuid::Uuid::new_v4(),
+            loop_execution_context: Some(LoopExecutionContext {
+                loop_id: uuid::Uuid::new_v4(),
+                activation_id: uuid::Uuid::new_v4(),
+                iteration: NonZeroU32::new(6).unwrap(),
+            }),
+        };
+        assert_eq!(parse_task_key(&request_task_key(request)).unwrap(), request);
+
+        let ordinary = CancelRequest {
+            workflow_instance_id: uuid::Uuid::new_v4(),
+            task_instance_id: uuid::Uuid::new_v4(),
+            loop_execution_context: None,
+        };
+        assert_eq!(
+            parse_task_key(&request_task_key(ordinary)).unwrap(),
+            ordinary
         );
     }
 }

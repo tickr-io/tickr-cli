@@ -1654,6 +1654,8 @@ async fn all_redis_diagnostics_startup_smoke_has_no_nats_dependency() {
         originating_signal_id: None,
         gate_signal_ids: Default::default(),
         gate_signal_ids_ambient: Default::default(),
+        loop_execution_context: None,
+        active_loop_targets: Vec::new(),
     };
     let dispatch = tc::TaskDispatch {
         task_instance_id: task.task_instance_id.to_string(),
@@ -1671,6 +1673,8 @@ async fn all_redis_diagnostics_startup_smoke_has_no_nats_dependency() {
         originating_signal_id: None,
         gate_signal_ids: Default::default(),
         gate_signal_ids_ambient: Vec::new(),
+        active_loop_targets: Vec::new(),
+        loop_execution_context: None,
     };
     let dispatch_key = format!("dispatch:{}", task.task_instance_id);
     let publisher = bundle
@@ -1922,6 +1926,8 @@ fn recovery_task_dispatch(
         originating_signal_id: Some(workflow_instance_id.to_string()),
         gate_signal_ids: Default::default(),
         gate_signal_ids_ambient: Vec::new(),
+        active_loop_targets: Vec::new(),
+        loop_execution_context: None,
     }
 }
 

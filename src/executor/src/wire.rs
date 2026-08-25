@@ -4,6 +4,7 @@
 //! events and cancellation acknowledgements against the same contract.
 
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroU32;
 
 use anyhow::{anyhow, Result};
 use prost::Message;
@@ -12,6 +13,44 @@ use uuid::Uuid;
 
 fn parse_uuid(s: &str, field: &str) -> Result<Uuid> {
     Uuid::parse_str(s).map_err(|e| anyhow!("{field} `{s}`: {e}"))
+}
+
+/// Immutable coordinate fencing one Loop-owned task execution turn.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LoopExecutionContext {
+    pub loop_id: Uuid,
+    pub activation_id: Uuid,
+    pub iteration: NonZeroU32,
+}
+
+/// Active same-workflow Loop captured when the task was dispatched.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ActiveLoopTarget {
+    pub name: String,
+    pub loop_id: Uuid,
+    pub activation_id: Uuid,
+}
+
+pub(crate) fn execution_context_to_proto(
+    context: &LoopExecutionContext,
+) -> tc::LoopExecutionContext {
+    tc::LoopExecutionContext {
+        loop_id: context.loop_id.to_string(),
+        activation_id: context.activation_id.to_string(),
+        iteration: context.iteration.get(),
+    }
+}
+
+pub(crate) fn execution_context_from_proto(
+    context: tc::LoopExecutionContext,
+    field: &str,
+) -> Result<LoopExecutionContext> {
+    Ok(LoopExecutionContext {
+        loop_id: parse_uuid(&context.loop_id, &format!("{field} loop_id"))?,
+        activation_id: parse_uuid(&context.activation_id, &format!("{field} activation_id"))?,
+        iteration: NonZeroU32::new(context.iteration)
+            .ok_or_else(|| anyhow!("{field} iteration must be positive"))?,
+    })
 }
 
 /// Runtime execution inputs reconstructed from a `TaskDispatch`.
@@ -37,6 +76,10 @@ pub struct DispatchedTask {
     /// Satisfied gate signal ids on every edge incident to this task — the
     /// ambient resolver set (order is never consulted, so a set).
     pub gate_signal_ids_ambient: HashSet<Uuid>,
+    /// Direct owning Loop coordinate, absent for non-Loop tasks.
+    pub loop_execution_context: Option<LoopExecutionContext>,
+    /// Active same-instance targets captured with dispatch.
+    pub active_loop_targets: Vec<ActiveLoopTarget>,
 }
 
 /// Encode the execution slice onto the published dispatch contract.
@@ -66,6 +109,19 @@ pub fn encode_dispatch(task: &DispatchedTask) -> Vec<u8> {
             .iter()
             .map(Uuid::to_string)
             .collect(),
+        active_loop_targets: task
+            .active_loop_targets
+            .iter()
+            .map(|target| tc::ActiveLoopTarget {
+                name: target.name.clone(),
+                loop_id: target.loop_id.to_string(),
+                activation_id: target.activation_id.to_string(),
+            })
+            .collect(),
+        loop_execution_context: task
+            .loop_execution_context
+            .as_ref()
+            .map(execution_context_to_proto),
         ..Default::default()
     }
     .encode_to_vec()
@@ -89,6 +145,40 @@ pub fn decode_dispatch(bytes: &[u8]) -> Result<DispatchedTask> {
         Some(s) => Some(parse_uuid(&s, "TaskDispatch originating_signal_id")?),
         None => None,
     };
+    let loop_execution_context = p
+        .loop_execution_context
+        .map(|context| execution_context_from_proto(context, "TaskDispatch"))
+        .transpose()?;
+    let mut target_names = HashSet::with_capacity(p.active_loop_targets.len());
+    let mut active_loop_targets = Vec::with_capacity(p.active_loop_targets.len());
+    for target in p.active_loop_targets {
+        if target.name.trim().is_empty() {
+            return Err(anyhow!("TaskDispatch active Loop target name is empty"));
+        }
+        if !target_names.insert(target.name.clone()) {
+            return Err(anyhow!(
+                "TaskDispatch active Loop target name `{}` is duplicated",
+                target.name
+            ));
+        }
+        active_loop_targets.push(ActiveLoopTarget {
+            name: target.name,
+            loop_id: parse_uuid(&target.loop_id, "TaskDispatch active target loop_id")?,
+            activation_id: parse_uuid(
+                &target.activation_id,
+                "TaskDispatch active target activation_id",
+            )?,
+        });
+    }
+    if let Some(context) = loop_execution_context {
+        if !active_loop_targets.iter().any(|target| {
+            target.loop_id == context.loop_id && target.activation_id == context.activation_id
+        }) {
+            return Err(anyhow!(
+                "TaskDispatch Loop execution context is absent from its active target snapshot"
+            ));
+        }
+    }
 
     Ok(DispatchedTask {
         task_instance_id: parse_uuid(&p.task_instance_id, "TaskDispatch task_instance_id")?,
@@ -107,6 +197,8 @@ pub fn decode_dispatch(bytes: &[u8]) -> Result<DispatchedTask> {
         originating_signal_id,
         gate_signal_ids,
         gate_signal_ids_ambient,
+        loop_execution_context,
+        active_loop_targets,
     })
 }
 
@@ -135,6 +227,7 @@ pub fn encode_task_event(task: &DispatchedTask, executor_id: Uuid, kind: EmitKin
             routing_variables: HashMap::new(),
             self_patch: None,
             self_patch_stall_ttl: None,
+            loop_control: None,
         }),
         EmitKind::Failed => Kind::Failed(Failed {}),
     };
@@ -144,6 +237,10 @@ pub fn encode_task_event(task: &DispatchedTask, executor_id: Uuid, kind: EmitKin
         workflow_instance_id: task.workflow_instance_id.to_string(),
         workflow_id: task.workflow_id.to_string(),
         executor_id: Some(executor_id.to_string()),
+        loop_execution_context: task
+            .loop_execution_context
+            .as_ref()
+            .map(execution_context_to_proto),
         kind: Some(kind),
     }
     .encode_to_vec()
@@ -158,6 +255,10 @@ pub fn encode_unhealthy_task_event(task: &DispatchedTask) -> Vec<u8> {
         workflow_instance_id: task.workflow_instance_id.to_string(),
         workflow_id: task.workflow_id.to_string(),
         executor_id: None,
+        loop_execution_context: task
+            .loop_execution_context
+            .as_ref()
+            .map(execution_context_to_proto),
         kind: Some(tc::task_event::Kind::Unhealthy(
             tc::task_event::Unhealthy {},
         )),
@@ -172,6 +273,7 @@ pub fn encode_unhealthy_task_event(task: &DispatchedTask) -> Vec<u8> {
 pub struct CancelRequest {
     pub task_instance_id: Uuid,
     pub workflow_instance_id: Uuid,
+    pub loop_execution_context: Option<LoopExecutionContext>,
 }
 
 /// Decode a cancel-request off the published `CancelTaskRequest` contract.
@@ -184,6 +286,10 @@ pub fn decode_cancel_request(bytes: &[u8]) -> Result<CancelRequest> {
             &r.workflow_instance_id,
             "CancelTaskRequest workflow_instance_id",
         )?,
+        loop_execution_context: r
+            .loop_execution_context
+            .map(|context| execution_context_from_proto(context, "CancelTaskRequest"))
+            .transpose()?,
     })
 }
 
@@ -197,20 +303,21 @@ pub enum KillOutcome {
     NoSuchTask,
 }
 
-/// Encode a `CancelTaskAck` the executor emits onto the published contract.
-pub fn encode_cancel_ack(
-    task_instance_id: Uuid,
-    workflow_instance_id: Uuid,
-    outcome: KillOutcome,
-) -> Vec<u8> {
+/// Encode a `CancelTaskAck` executor emits onto the published contract,
+/// preserving the exact request coordinate.
+pub fn encode_cancel_ack(request: &CancelRequest, outcome: KillOutcome) -> Vec<u8> {
     let outcome = match outcome {
         KillOutcome::Killed => tc::KillOutcome::Killed,
         KillOutcome::NoSuchTask => tc::KillOutcome::NoSuchTask,
     };
     tc::CancelTaskAck {
-        task_instance_id: task_instance_id.to_string(),
-        workflow_instance_id: workflow_instance_id.to_string(),
+        task_instance_id: request.task_instance_id.to_string(),
+        workflow_instance_id: request.workflow_instance_id.to_string(),
         outcome: outcome as i32,
+        loop_execution_context: request
+            .loop_execution_context
+            .as_ref()
+            .map(execution_context_to_proto),
     }
     .encode_to_vec()
 }
@@ -250,6 +357,8 @@ mod tests {
             originating_signal_id: Some(sig.to_string()),
             gate_signal_ids,
             gate_signal_ids_ambient: vec![ambient.to_string()],
+            active_loop_targets: Vec::new(),
+            loop_execution_context: None,
         };
 
         let decoded = decode_dispatch(&proto.encode_to_vec()).expect("decode");
@@ -272,12 +381,21 @@ mod tests {
             (KillOutcome::Killed, tc::KillOutcome::Killed),
             (KillOutcome::NoSuchTask, tc::KillOutcome::NoSuchTask),
         ] {
-            let ti = Uuid::new_v4();
-            let wi = Uuid::new_v4();
-            let bytes = encode_cancel_ack(ti, wi, outcome);
+            let request = CancelRequest {
+                task_instance_id: Uuid::new_v4(),
+                workflow_instance_id: Uuid::new_v4(),
+                loop_execution_context: None,
+            };
+            let bytes = encode_cancel_ack(&request, outcome);
             let decoded = tc::CancelTaskAck::decode(&bytes[..]).expect("decode ack");
-            assert_eq!(decoded.task_instance_id, ti.to_string());
-            assert_eq!(decoded.workflow_instance_id, wi.to_string());
+            assert_eq!(
+                decoded.task_instance_id,
+                request.task_instance_id.to_string()
+            );
+            assert_eq!(
+                decoded.workflow_instance_id,
+                request.workflow_instance_id.to_string()
+            );
             assert_eq!(decoded.outcome, want as i32);
         }
     }
@@ -300,6 +418,8 @@ mod tests {
             originating_signal_id: None,
             gate_signal_ids: HashMap::new(),
             gate_signal_ids_ambient: HashSet::new(),
+            loop_execution_context: None,
+            active_loop_targets: Vec::new(),
         };
         let executor_id = Uuid::new_v4();
         let bytes = encode_task_event(&task, executor_id, EmitKind::Completed);
@@ -310,5 +430,75 @@ mod tests {
             decoded.kind,
             Some(tc::task_event::Kind::Completed(_))
         ));
+    }
+
+    #[test]
+    fn loop_execution_context_is_preserved_on_every_executor_event_and_cancel_ack() {
+        let context = LoopExecutionContext {
+            loop_id: Uuid::new_v4(),
+            activation_id: Uuid::new_v4(),
+            iteration: NonZeroU32::new(4).unwrap(),
+        };
+        let task = DispatchedTask {
+            task_instance_id: Uuid::new_v4(),
+            task_id: Uuid::new_v4(),
+            workflow_instance_id: Uuid::new_v4(),
+            workflow_id: Uuid::new_v4(),
+            name: "loop-member".to_owned(),
+            nix_expression_path: "/p".to_owned(),
+            nix_args: Vec::new(),
+            outputs: Vec::new(),
+            inputs: Vec::new(),
+            secrets: Vec::new(),
+            originating_signal_id: None,
+            gate_signal_ids: HashMap::new(),
+            gate_signal_ids_ambient: HashSet::new(),
+            loop_execution_context: Some(context),
+            active_loop_targets: vec![ActiveLoopTarget {
+                name: "review".to_owned(),
+                loop_id: context.loop_id,
+                activation_id: context.activation_id,
+            }],
+        };
+        let decoded_dispatch =
+            decode_dispatch(&encode_dispatch(&task)).expect("decode Loop dispatch");
+        assert_eq!(decoded_dispatch.loop_execution_context, Some(context));
+
+        for kind in [
+            EmitKind::Assigned,
+            EmitKind::Started,
+            EmitKind::Completed,
+            EmitKind::Failed,
+        ] {
+            let event =
+                tc::TaskEvent::decode(encode_task_event(&task, Uuid::new_v4(), kind).as_slice())
+                    .expect("decode lifecycle event");
+            assert_eq!(
+                event.loop_execution_context,
+                Some(execution_context_to_proto(&context))
+            );
+            if let Some(tc::task_event::Kind::Completed(completed)) = event.kind {
+                assert!(completed.loop_control.is_none());
+            }
+        }
+        let unhealthy = tc::TaskEvent::decode(encode_unhealthy_task_event(&task).as_slice())
+            .expect("decode Unhealthy");
+        assert_eq!(
+            unhealthy.loop_execution_context,
+            Some(execution_context_to_proto(&context))
+        );
+
+        let request = CancelRequest {
+            task_instance_id: task.task_instance_id,
+            workflow_instance_id: task.workflow_instance_id,
+            loop_execution_context: Some(context),
+        };
+        let ack =
+            tc::CancelTaskAck::decode(encode_cancel_ack(&request, KillOutcome::Killed).as_slice())
+                .expect("decode cancellation acknowledgement");
+        assert_eq!(
+            ack.loop_execution_context,
+            Some(execution_context_to_proto(&context))
+        );
     }
 }

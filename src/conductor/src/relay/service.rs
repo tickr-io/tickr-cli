@@ -52,9 +52,9 @@ const FORMATION_PROFILE_METADATA: &str = "x-tickr-formation-profile";
 static RELAY_TX: LazyLock<Arc<Mutex<Option<mpsc::Sender<ConductorRelayMessage>>>>> =
     LazyLock::new(|| Arc::new(Mutex::new(None)));
 
-/// Prevent a durable definition-lookup fault from hot-looping its JetStream
-/// message and exhausting local log storage before an Operator can repair it.
-const LOOKUP_INTEGRITY_RETRY_DELAY: Duration = Duration::from_secs(5);
+/// Prevent a durable completion-enrichment fault from hot-looping its
+/// TaskEvent while preserving fail-closed redelivery.
+const ENRICHMENT_RETRY_DELAY: Duration = Duration::from_secs(5);
 const OUTCOME_SWEEP_BATCH: usize = 64;
 const OUTCOME_ELECTION_RETRIES: usize = 8;
 const MESSAGE_ID_HEADER: &str = "Nats-Msg-Id";
@@ -749,7 +749,16 @@ impl TaskEventProjector for NatsTaskEventProjector {
                         "routing-variable enrichment failed for task {:?}: {} (fail closed: not forwarding; delayed redelivery)",
                         task_event.task_instance_id, e
                     );
-                    return TaskEventProjection::Retry(LOOKUP_INTEGRITY_RETRY_DELAY);
+                    return TaskEventProjection::Retry(ENRICHMENT_RETRY_DELAY);
+                }
+                Err(e @ crate::routing_enrichment::EnrichmentError::LoopControl { .. }) => {
+                    tracing::error!(
+                        "Loop control enrichment failed for task {:?}: {} \
+                         (fail closed: not forwarding; delayed redelivery)",
+                        task_event.task_instance_id,
+                        e
+                    );
+                    return TaskEventProjection::Retry(ENRICHMENT_RETRY_DELAY);
                 }
                 Err(e @ crate::routing_enrichment::EnrichmentError::SplitStageDrop { .. }) => {
                     tracing::error!(
@@ -1139,6 +1148,7 @@ pub async fn publish_dispatch_and_deliver(
     task_id: Uuid,
     workflow_instance_id: Uuid,
     workflow_id: Uuid,
+    loop_execution_context: Option<tc::LoopExecutionContext>,
 ) -> Result<()> {
     let identity = format!("dispatch:{task_instance_id}");
     task_dispatch
@@ -1156,6 +1166,7 @@ pub async fn publish_dispatch_and_deliver(
         workflow_instance_id: workflow_instance_id.to_string(),
         workflow_id: workflow_id.to_string(),
         executor_id: None,
+        loop_execution_context,
         kind: Some(tc::task_event::Kind::Delivered(
             tc::task_event::Delivered {},
         )),
@@ -1560,6 +1571,7 @@ fn unhealthy_event(record: &TaskPickupRecord) -> Result<Vec<u8>> {
         workflow_instance_id: task.workflow_instance_id,
         workflow_id: task.workflow_id,
         executor_id: None,
+        loop_execution_context: task.loop_execution_context,
         kind: Some(tc::task_event::Kind::Unhealthy(
             tc::task_event::Unhealthy {},
         )),
@@ -2750,6 +2762,7 @@ async fn try_run_streaming(
                                         Uuid::parse_str(&task_queue_item.task_id)?,
                                         Uuid::parse_str(&task_queue_item.workflow_instance_id)?,
                                         Uuid::parse_str(&task_queue_item.workflow_id)?,
+                            task_queue_item.loop_execution_context,
                                     ).await {
                                         eprintln!("Failed to dispatch task into work queue: {}", e);
                                         continue;
@@ -3158,6 +3171,7 @@ async fn try_run_streaming_lite(
                             workflow_instance_id: dispatch.workflow_instance_id,
                             workflow_id: dispatch.workflow_id,
                             executor_id: None,
+                            loop_execution_context: dispatch.loop_execution_context,
                             kind: Some(tc::task_event::Kind::Delivered(
                                 tc::task_event::Delivered {},
                             )),
@@ -4502,6 +4516,8 @@ mod lite_relay_tests {
             originating_signal_id: Some(signal_id.to_string()),
             gate_signal_ids: Default::default(),
             gate_signal_ids_ambient: vec![],
+            active_loop_targets: Vec::new(),
+            loop_execution_context: None,
         };
         let message = ConductorRelayMessage {
             entity_type: EntityType::TaskQueueItem as i32,
