@@ -8,6 +8,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::{PgPool, SqlitePool};
 use tickr_proto::codec::archive::archive_projection_from_json;
+use tickr_proto::instance as ip;
 use tickr_proto::runnable as rp;
 use tickr_proto::workflow as wf;
 use uuid::Uuid;
@@ -68,6 +69,7 @@ impl ReplayLifecycleStatus {
 pub struct ReplaySource {
     pub workflow_id: Uuid,
     pub projection: rp::RunnableProjection,
+    pub source_loop_history: Option<ip::LoopHistory>,
     pub replay_source: Option<Uuid>,
     pub task_instances: Vec<ReplayArchivedTask>,
     pub ctx_envelope: Value,
@@ -402,7 +404,7 @@ async fn replay_source_postgres(
     .fetch_all(pool)
     .await
     .map_err(repository_sqlx_error)?;
-    let projection =
+    let (projection, source_loop_history) =
         decode_source_projection(source_instance_id, workflow_id, &state, blob.clone())?;
     let definition: Option<Value> =
         sqlx::query_scalar("SELECT definition FROM workflows WHERE id = $1 AND version = $2")
@@ -413,6 +415,7 @@ async fn replay_source_postgres(
             .map_err(repository_sqlx_error)?;
     compose_source(
         projection,
+        source_loop_history,
         workflow_id,
         replay_source_from_blob(&blob),
         tasks
@@ -451,7 +454,7 @@ async fn replay_source_sqlite(
     .fetch_all(pool)
     .await
     .map_err(repository_sqlx_error)?;
-    let projection =
+    let (projection, source_loop_history) =
         decode_source_projection(source_instance_id, workflow_id, &state, blob.clone())?;
     let definition: Option<String> =
         sqlx::query_scalar("SELECT definition FROM workflows WHERE id = ?1 AND version = ?2")
@@ -462,6 +465,7 @@ async fn replay_source_sqlite(
             .map_err(repository_sqlx_error)?;
     compose_source(
         projection,
+        source_loop_history,
         workflow_id,
         replay_source_from_blob(&blob),
         tasks
@@ -489,7 +493,7 @@ fn decode_source_projection(
     workflow_id: Uuid,
     state: &str,
     blob: Value,
-) -> Result<rp::RunnableProjection, RepositoryError> {
+) -> Result<(rp::RunnableProjection, Option<ip::LoopHistory>), RepositoryError> {
     if !TERMINAL_WORKFLOW_STATES.contains(&state) {
         return Err(corrupt_value(CorruptReplay(format!(
             "source {source_instance_id} has non-terminal state `{state}`"
@@ -506,15 +510,17 @@ fn decode_source_projection(
             "archive identity disagrees with source row {source_instance_id}"
         ))));
     }
-    archive.runnable.ok_or_else(|| {
+    let runnable = archive.runnable.ok_or_else(|| {
         corrupt_value(CorruptReplay(
             "archive carries no runnable projection".into(),
         ))
-    })
+    })?;
+    Ok((runnable, archive.loop_history))
 }
 
 fn compose_source(
     projection: rp::RunnableProjection,
+    source_loop_history: Option<ip::LoopHistory>,
     workflow_id: Uuid,
     replay_source: Option<Uuid>,
     task_instances: Vec<ReplayArchivedTask>,
@@ -530,6 +536,7 @@ fn compose_source(
     Ok(ReplaySource {
         workflow_id,
         projection,
+        source_loop_history,
         replay_source,
         task_instances,
         ctx_envelope,

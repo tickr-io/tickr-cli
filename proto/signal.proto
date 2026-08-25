@@ -16,6 +16,7 @@ package tickr.signal;
 
 import "runnable-projection.proto";
 import "workflow-definition.proto";
+import "instance-snapshot.proto";
 
 // The wire envelope. `signal_id` is conductor-minted on every ingress and is the
 // cross-boundary correlation id; `idempotency_key` is the producer-supplied
@@ -159,6 +160,10 @@ message ReplaySeed {
   // Explicit region definitions from the archived runnable projection.
   // Replays preserve definition history without resuming any activation.
   repeated tickr.workflow.LoopRegionDefinition loop_regions = 6;
+  // Immutable Loop evidence from the archived source run. The server carries
+  // this through the replay-seed wire without installing any source activation
+  // as live state on the replay instance.
+  optional tickr.instance.LoopHistory source_loop_history = 7;
 }
 
 // Conductor -> server: a positive gate-predicate outcome. The server's handler

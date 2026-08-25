@@ -187,8 +187,13 @@ fn compile() -> Result<(), Box<dyn std::error::Error>> {
             "tickr.signal.ReplaySeed.loop_regions",
             "#[serde(default, skip_serializing_if = \"Vec::is_empty\")]",
         )
+        .field_attribute(
+            "tickr.signal.ReplaySeed.source_loop_history",
+            "#[serde(default, skip_serializing_if = \"Option::is_none\")]",
+        )
         .extern_path(".tickr.workflow", "crate::workflow")
         .extern_path(".tickr.runnable", "crate::runnable")
+        .extern_path(".tickr.instance", "crate::instance")
         .compile_protos(&["../../proto/signal.proto"], &["../../proto"])?;
 
     println!("cargo:rerun-if-changed=../../proto/conductor-relay.proto");

@@ -29,6 +29,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::replay_pipeline::replay_instance_id;
+use tickr_proto::instance as ip;
 use tickr_proto::runnable as rp;
 use tickr_proto::signal as sp;
 use tickr_proto::workflow as wf;
@@ -287,6 +288,7 @@ pub fn mint_replay_seed(
         graph,
         seeded_tasks,
         Vec::new(),
+        None,
         workflow_version,
         resume_from,
         signal_id,
@@ -299,6 +301,7 @@ pub fn mint_replay_seed_with_loop_regions(
     graph: &rp::RunnableGraph,
     seeded_tasks: Vec<wf::TaskDefinition>,
     loop_regions: Vec<wf::LoopRegionDefinition>,
+    source_loop_history: Option<ip::LoopHistory>,
     workflow_version: i64,
     resume_from: Option<Vec<Uuid>>,
     signal_id: Uuid,
@@ -320,6 +323,7 @@ pub fn mint_replay_seed_with_loop_regions(
         seeded_tasks,
         workflow_version,
         loop_regions,
+        source_loop_history,
     };
     Ok((seed, report))
 }
@@ -964,7 +968,7 @@ mod tests {
         assert!(rehydrated_poll.loop_participant);
     }
     #[test]
-    fn loop_archive_replay_preserves_regions_without_activation_state() {
+    fn loop_archive_replay_preserves_source_history_without_resuming_activation_state() {
         let task = Uuid::new_v4();
         let start = Uuid::new_v4();
         let end = Uuid::new_v4();
@@ -989,6 +993,22 @@ mod tests {
             &graph,
             Vec::new(),
             vec![region.clone()],
+            Some(ip::LoopHistory {
+                command_outcomes: vec![ip::LoopCommandOutcome {
+                    idempotency_key: "source-command".to_owned(),
+                    requested_loop_id: region.loop_id.clone(),
+                    expected_activation_id: Uuid::new_v4().to_string(),
+                    command: "done".to_owned(),
+                    status: "applied".to_owned(),
+                    command_id: Uuid::new_v4().to_string(),
+                    loop_id: region.loop_id.clone(),
+                    activation_id: Uuid::new_v4().to_string(),
+                    activation_state: "Succeeded".to_owned(),
+                    reason: None,
+                }],
+                records_truncated: true,
+                ..Default::default()
+            }),
             7,
             None,
             Uuid::new_v4(),
@@ -998,5 +1018,6 @@ mod tests {
         let encoded = serde_json::to_value(&seed).unwrap();
         let decoded: sp::ReplaySeed = serde_json::from_value(encoded).unwrap();
         assert_eq!(decoded.loop_regions, seed.loop_regions);
+        assert_eq!(decoded.source_loop_history, seed.source_loop_history);
     }
 }
