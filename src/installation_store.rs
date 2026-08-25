@@ -59,6 +59,8 @@ struct StoredGuestLease {
     lease_id: String,
     created_at: String,
     expires_at: String,
+    drain_deadline: String,
+    expiry_operation_id: String,
 }
 
 /// Durable, release-independent configuration for one exact Tenant slug.
@@ -128,6 +130,8 @@ impl Installation {
                         lease_id: lease.lease_id,
                         created_at: lease.created_at,
                         expires_at: lease.expires_at,
+                        drain_deadline: lease.drain_deadline,
+                        expiry_operation_id: lease.expiry_operation_id,
                     }),
                 )
             }
@@ -181,6 +185,24 @@ impl Installation {
         self.credential
             .as_ref()
             .map(|credential| credential.credential_id.as_str())
+    }
+
+    pub fn guest_lease_deadline(&self) -> Option<&str> {
+        self.guest_lease
+            .as_ref()
+            .map(|lease| lease.expires_at.as_str())
+    }
+
+    pub fn guest_drain_deadline(&self) -> Option<&str> {
+        self.guest_lease
+            .as_ref()
+            .map(|lease| lease.drain_deadline.as_str())
+    }
+
+    pub fn guest_expiry_operation_id(&self) -> Option<&str> {
+        self.guest_lease
+            .as_ref()
+            .map(|lease| lease.expiry_operation_id.as_str())
     }
 
     pub fn replacement_from_bootstrap(
@@ -251,11 +273,10 @@ impl Installation {
         ) {
             ("solo" | "enterprise", "required", Some(_), None)
             | ("development", "none", None, None) => {}
-            ("guest", "required", Some(credential), Some(lease))
-                if !lease.lease_id.is_empty()
-                    && credential.expires_at == lease.expires_at
-                    && !lease.created_at.is_empty() => {}
-            _ => bail!("Installation has invalid Tenant tier or authentication mode"),
+            ("guest", "required", Some(credential), Some(lease)) => {
+                validate_stored_guest_lease(credential, lease)?;
+            }
+            _ => bail!("Installation invalid Tenant tier or authentication mode"),
         }
         if !matches!(
             self.formation_profile.as_str(),
@@ -331,6 +352,35 @@ impl Installation {
         }
         Ok(())
     }
+}
+
+fn validate_stored_guest_lease(
+    credential: &StoredCredential,
+    lease: &StoredGuestLease,
+) -> Result<()> {
+    if lease.lease_id.trim().is_empty() || lease.expiry_operation_id.trim().is_empty() {
+        bail!("Installation has invalid Guest lifecycle identity");
+    }
+    if credential.created_at != lease.created_at || credential.expires_at != lease.expires_at {
+        bail!("Installation Guest credential and lease lifecycle differ");
+    }
+
+    let created_at = lease
+        .created_at
+        .parse::<DateTime<Utc>>()
+        .context("Installation has invalid Guest lease issuance time")?;
+    let lease_deadline = lease
+        .expires_at
+        .parse::<DateTime<Utc>>()
+        .context("Installation has invalid Guest lease deadline")?;
+    let drain_deadline = lease
+        .drain_deadline
+        .parse::<DateTime<Utc>>()
+        .context("Installation has invalid Guest drain deadline")?;
+    if created_at >= lease_deadline || lease_deadline >= drain_deadline {
+        bail!("Installation has invalid Guest lifecycle ordering");
+    }
+    Ok(())
 }
 
 pub struct ResolvedInstallation {

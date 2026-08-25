@@ -4,73 +4,99 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
-use clap::Args;
-use tickr_proto::installation::installation_bootstrap::Variant;
+use clap::{ArgGroup, Args};
+use reqwest::Url;
+use serde::Deserialize;
 use tickr_proto::installation::InstallationBootstrap;
 
 use crate::installation_store::{Installation, InstallationStore, ResolvedInstallation};
 use crate::terminal::{TerminalStyle, Tone};
 
 #[derive(Args, Clone, Debug)]
+#[command(group(
+    ArgGroup::new("source")
+        .required(true)
+        .args(["from", "guest"])
+))]
 pub struct SetupArgs {
-    /// Consume an Installation-bootstrap bundle. `invitation.json` is a historical filename.
-    #[arg(long = "from", value_name = "BUNDLE", required = true)]
-    from: PathBuf,
-    /// Fail instead of warning when this Tickr Lite release is outside declared compatibility.
+    /// Consume an Installation-bootstrap bundle. `invitation.json` is the historical filename.
+    #[arg(long = "from", value_name = "BUNDLE")]
+    from: Option<PathBuf>,
+    /// Request a new anonymous Guest Installation from Frontend.
+    #[arg(long, requires = "frontend")]
+    guest: bool,
+    /// Frontend HTTPS origin used for Guest bootstrap.
+    #[arg(long, value_name = "URL", requires = "guest")]
+    frontend: Option<String>,
+    /// Fail instead of warning when Tickr Lite is outside declared compatibility.
     #[arg(long)]
     strict_compatibility: bool,
 }
 
 pub async fn run(args: SetupArgs) -> Result<()> {
-    let bootstrap = load_bootstrap(&args.from)?;
-    if matches!(&bootstrap.variant, Some(Variant::Guest(_))) {
-        bail!("setup does not yet support Guest InstallationBootstrap");
-    }
+    let (bootstrap, validation_context) =
+        match (args.from.as_deref(), args.guest, args.frontend.as_deref()) {
+            (Some(path), false, None) => (
+                load_bootstrap(path)?,
+                format!(
+                    "validating Installation-bootstrap bundle {}",
+                    path.display()
+                ),
+            ),
+            (None, true, Some(frontend)) => (
+                request_guest_bootstrap(frontend).await?,
+                "validating Guest InstallationBootstrap response".to_owned(),
+            ),
+            _ => bail!("setup requires exactly one valid Installation source"),
+        };
     let requirement = Installation::compatibility_requirement(&bootstrap)?.to_owned();
-    let installation = Installation::from_bootstrap(bootstrap, Utc::now()).with_context(|| {
-        format!(
-            "validating Installation-bootstrap bundle {}",
-            args.from.display()
-        )
-    })?;
+    let installation =
+        Installation::from_bootstrap(bootstrap, Utc::now()).with_context(|| validation_context)?;
 
     if !version_requirement_matches(&requirement, env!("CARGO_PKG_VERSION")) {
         if args.strict_compatibility {
             bail!(
-                "Installation-bootstrap bundle requires Tickr Lite `{requirement}`, but this release is `{}`",
+                "Installation-bootstrap bundle requires Tickr Lite `{requirement}`, but release `{}`",
                 env!("CARGO_PKG_VERSION")
             );
         }
         eprintln!(
-            "warning: Installation-bootstrap bundle declares Tickr Lite compatibility `{requirement}`, but this release is `{}`; continuing because compatibility is advisory",
+            "warning: Installation-bootstrap bundle declares Tickr Lite compatibility `{requirement}`, but release `{}`; continuing because compatibility is advisory",
             env!("CARGO_PKG_VERSION")
         );
     }
 
-    // The store is opened only after bootstrap and strict compatibility validation.
     let store = InstallationStore::from_environment()?;
     let persisted = store.create(&installation)?;
 
     let style = TerminalStyle::stdout();
+    let configuration = persisted.config_path().display().to_string();
+    let data_directory = persisted.data_dir().display().to_string();
     println!(
-        "{}",
-        style.paint(Tone::Success, "Tickr Lite Installation setup complete.")
+        "{}\n  Configuration: {}\n  Data directory: {}\n  Selected Installation: {}",
+        style.paint(Tone::Success, "Installation created"),
+        style.paint(Tone::Accent, &configuration),
+        style.paint(Tone::Accent, &data_directory),
+        style.paint(Tone::Accent, installation.tenant_slug()),
     );
-    println!(
-        "  {}: {}",
-        style.paint(Tone::Accent, "configuration"),
-        persisted.config_path().display()
-    );
-    println!(
-        "  {}: {}",
-        style.paint(Tone::Accent, "data"),
-        persisted.data_dir().display()
-    );
-    println!(
-        "  {}: {}",
-        style.paint(Tone::Accent, "Tenant"),
-        installation.tenant_slug()
-    );
+    if let Some(lease_deadline) = installation.guest_lease_deadline() {
+        println!(
+            "  Guest lease expires: {}",
+            style.paint(Tone::Accent, lease_deadline)
+        );
+    }
+    if let Some(drain_deadline) = installation.guest_drain_deadline() {
+        println!(
+            "  Guest drain deadline: {}",
+            style.paint(Tone::Accent, drain_deadline)
+        );
+    }
+    if let Some(expiry_operation_id) = installation.guest_expiry_operation_id() {
+        println!(
+            "  Expiry operation: {}",
+            style.paint(Tone::Accent, expiry_operation_id)
+        );
+    }
     Ok(())
 }
 
@@ -95,6 +121,61 @@ pub fn change_to_release_home() -> Result<Option<PathBuf>> {
         )
     })?;
     Ok(Some(release_home))
+}
+
+#[derive(Deserialize)]
+struct GuestBootstrapError {
+    code: String,
+}
+
+fn guest_bootstrap_endpoint(frontend: &str) -> Result<Url> {
+    let mut endpoint = Url::parse(frontend).context("parsing Guest Frontend origin")?;
+    if endpoint.scheme() != "https"
+        || endpoint.host_str().is_none()
+        || !endpoint.username().is_empty()
+        || endpoint.password().is_some()
+        || endpoint.query().is_some()
+        || endpoint.fragment().is_some()
+        || endpoint.path() != "/"
+    {
+        bail!("Guest Frontend must be a credential-free HTTPS origin");
+    }
+    endpoint.set_path("/api/installations/guest-bootstrap");
+    Ok(endpoint)
+}
+
+async fn request_guest_bootstrap(frontend: &str) -> Result<InstallationBootstrap> {
+    let endpoint = guest_bootstrap_endpoint(frontend)?;
+    let response = reqwest::Client::new()
+        .post(endpoint)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .body(Vec::new())
+        .send()
+        .await
+        .context("requesting Guest InstallationBootstrap")?;
+    let status = response.status();
+    if status != reqwest::StatusCode::CREATED {
+        let error = response.json::<GuestBootstrapError>().await.ok();
+        let safe_code = error
+            .as_ref()
+            .map(|error| error.code.as_str())
+            .filter(|code| {
+                !code.is_empty()
+                    && code.len() <= 64
+                    && code
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+            });
+        if let Some(code) = safe_code {
+            bail!("Guest bootstrap failed with HTTP {status} ({code})");
+        }
+        bail!("Guest bootstrap failed with HTTP {status}");
+    }
+
+    response
+        .json::<InstallationBootstrap>()
+        .await
+        .context("decoding Guest InstallationBootstrap")
 }
 
 fn load_bootstrap(path: &Path) -> Result<InstallationBootstrap> {
@@ -243,5 +324,23 @@ mod tests {
         assert!(version_requirement_matches("0.1.*", "0.1.5"));
         assert!(!version_requirement_matches(">=0.2.0", "0.1.5"));
         assert!(!version_requirement_matches("not-a-version", "0.1.5"));
+    }
+
+    #[test]
+    fn guest_bootstrap_accepts_only_credential_free_https_origins() {
+        assert_eq!(
+            guest_bootstrap_endpoint("https://ctrl.tickr.works")
+                .unwrap()
+                .as_str(),
+            "https://ctrl.tickr.works/api/installations/guest-bootstrap"
+        );
+        for invalid in [
+            "http://ctrl.tickr.works",
+            "https://user@ctrl.tickr.works",
+            "https://ctrl.tickr.works/path",
+            "https://ctrl.tickr.works?tenant=caller-chosen",
+        ] {
+            assert!(guest_bootstrap_endpoint(invalid).is_err(), "{invalid}");
+        }
     }
 }

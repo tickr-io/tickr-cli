@@ -255,6 +255,8 @@ fn guest_bootstrap(
                 lease_id: "guest-lease-01".to_owned(),
                 created_at: "2026-01-01T00:00:00Z".to_owned(),
                 expires_at: "2999-01-01T00:00:00Z".to_owned(),
+                drain_deadline: "2999-01-01T00:05:00Z".to_owned(),
+                expiry_operation_id: "guest-expiry-01".to_owned(),
             }),
         })),
     }

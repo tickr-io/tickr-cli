@@ -74,6 +74,8 @@ fn guest() -> InstallationBootstrap {
                 lease_id: "lease-01".to_owned(),
                 created_at: CREATED_AT.to_owned(),
                 expires_at: CREDENTIAL_EXPIRES_AT.to_owned(),
+                drain_deadline: "2027-01-01T00:05:00Z".to_owned(),
+                expiry_operation_id: "expiry-01".to_owned(),
             }),
         }),
     )
@@ -184,6 +186,26 @@ fn tenant_identity_expiry_and_guest_lease_are_validated() {
     assert_eq!(
         inconsistent_guest.validate_at(now()),
         Err(BootstrapValidationError::GuestCredentialLeaseMismatch)
+    );
+
+    let mut missing_expiry_operation = guest();
+    let Some(Variant::Guest(variant)) = missing_expiry_operation.variant.as_mut() else {
+        unreachable!();
+    };
+    variant.lease.as_mut().unwrap().expiry_operation_id.clear();
+    assert_eq!(
+        missing_expiry_operation.validate_at(now()),
+        Err(BootstrapValidationError::InvalidLease)
+    );
+
+    let mut invalid_drain_deadline = guest();
+    let Some(Variant::Guest(variant)) = invalid_drain_deadline.variant.as_mut() else {
+        unreachable!();
+    };
+    variant.lease.as_mut().unwrap().drain_deadline = CREDENTIAL_EXPIRES_AT.to_owned();
+    assert_eq!(
+        invalid_drain_deadline.validate_at(now()),
+        Err(BootstrapValidationError::InvalidLeaseLifecycle)
     );
 }
 

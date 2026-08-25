@@ -201,12 +201,13 @@ fn validate_lease(
     now: DateTime<Utc>,
 ) -> Result<DateTime<Utc>, BootstrapValidationError> {
     let lease = lease.ok_or(BootstrapValidationError::MissingLease)?;
-    if lease.lease_id.trim().is_empty() {
+    if lease.lease_id.trim().is_empty() || lease.expiry_operation_id.trim().is_empty() {
         return Err(BootstrapValidationError::InvalidLease);
     }
     let created_at = parse_timestamp(&lease.created_at, "lease creation")?;
     let expires_at = parse_timestamp(&lease.expires_at, "lease expiry")?;
-    if created_at >= expires_at {
+    let drain_deadline = parse_timestamp(&lease.drain_deadline, "lease drain deadline")?;
+    if created_at >= expires_at || expires_at >= drain_deadline {
         return Err(BootstrapValidationError::InvalidLeaseLifecycle);
     }
     if expires_at <= now {

@@ -6,13 +6,14 @@ use std::process::{Command, Output};
 use tickr_proto::installation::installation_bootstrap::Variant;
 use tickr_proto::installation::{
     AuthenticatedBootstrap, AuthenticationMode, ControlPlaneEndpoints, DisabledBootstrap,
-    FormationProfile, InstallationBootstrap, InstallationCredential, TenantTier,
-    TickrLiteCompatibility, INSTALLATION_BOOTSTRAP_SCHEMA_VERSION,
+    FormationProfile, GuestBootstrap, GuestLease, InstallationBootstrap, InstallationCredential,
+    TenantTier, TickrLiteCompatibility, INSTALLATION_BOOTSTRAP_SCHEMA_VERSION,
 };
 use tickr_proto::TenantId;
 
 const RAW_CREDENTIAL: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const SECOND_RAW_CREDENTIAL: &str = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+const GUEST_LEASE_ID: &str = "00000000-0000-4000-8000-000000000001";
 
 fn authenticated_bootstrap(tenant_slug: &str) -> InstallationBootstrap {
     authenticated_bootstrap_with_credential(tenant_slug, RAW_CREDENTIAL)
@@ -46,6 +47,25 @@ fn authenticated_bootstrap_with_credential(
             }),
         })),
     }
+}
+
+fn guest_bootstrap(tenant_slug: &str) -> InstallationBootstrap {
+    let mut bootstrap = authenticated_bootstrap(tenant_slug);
+    let Some(Variant::Authenticated(authenticated)) = bootstrap.variant.take() else {
+        unreachable!("authenticated_bootstrap always carries its authenticated variant");
+    };
+    bootstrap.tenant_tier = TenantTier::Guest as i32;
+    bootstrap.variant = Some(Variant::Guest(GuestBootstrap {
+        credential: authenticated.credential,
+        lease: Some(GuestLease {
+            lease_id: GUEST_LEASE_ID.to_owned(),
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+            expires_at: "2999-01-01T00:00:00Z".to_owned(),
+            drain_deadline: "2999-01-01T00:05:00Z".to_owned(),
+            expiry_operation_id: "00000000-0000-4000-8000-000000000002".to_owned(),
+        }),
+    }));
+    bootstrap
 }
 
 fn disabled_bootstrap(tenant_slug: &str) -> InstallationBootstrap {
@@ -233,6 +253,71 @@ fn real_setup_command_persists_exact_slug_installations_outside_releases() {
     assert!(!collision.status.success());
     assert_eq!(fs::read(roots.config_path("Legacy_1.2")).unwrap(), before);
     assert!(!rendered(&collision).contains(RAW_CREDENTIAL));
+}
+
+#[test]
+fn guest_bootstrap_reaches_shared_store_selector_and_startup_path() {
+    let roots = CommandRoots::new();
+    let development = disabled_bootstrap("steady-development");
+    assert!(roots.run(&development, false).status.success());
+
+    let mut guest = guest_bootstrap("gentle-comet");
+    let endpoints = guest.control_plane.as_mut().unwrap();
+    endpoints.http = "http://127.0.0.1:8000".to_owned();
+    endpoints.relay = "http://127.0.0.1:9095".to_owned();
+    let created = roots.run(&guest, false);
+    assert!(created.status.success(), "{}", rendered(&created));
+    assert!(!rendered(&created).contains(RAW_CREDENTIAL));
+    let output = rendered(&created);
+    assert!(output.contains("Guest lease expires: 2999-01-01T00:00:00Z"));
+    assert!(output.contains("Guest drain deadline: 2999-01-01T00:05:00Z"));
+    assert!(output.contains("Expiry operation: 00000000-0000-4000-8000-000000000002"));
+
+    let selected = roots.run_cli(&["installation", "use", "gentle-comet"]);
+    assert!(selected.status.success(), "{}", rendered(&selected));
+    assert_eq!(
+        fs::read_to_string(roots.default_path()).unwrap(),
+        "gentle-comet\n"
+    );
+
+    let configuration: serde_json::Value =
+        serde_json::from_slice(&fs::read(roots.config_path("gentle-comet")).unwrap()).unwrap();
+    assert_eq!(configuration["tenant_slug"], "gentle-comet");
+    assert_eq!(
+        configuration["tenant_id"],
+        TenantId::from_slug("gentle-comet").to_string()
+    );
+    assert_eq!(configuration["tenant_tier"], "guest");
+    assert_eq!(configuration["formation_profile"], "lite-local");
+    assert_eq!(configuration["guest_lease"]["lease_id"], GUEST_LEASE_ID);
+    assert_eq!(
+        configuration["guest_lease"]["created_at"],
+        "2026-01-01T00:00:00Z"
+    );
+    assert_eq!(
+        configuration["guest_lease"]["expires_at"],
+        configuration["credential"]["expires_at"]
+    );
+    assert_eq!(
+        configuration["guest_lease"]["drain_deadline"],
+        "2999-01-01T00:05:00Z"
+    );
+    assert_eq!(
+        configuration["guest_lease"]["expiry_operation_id"],
+        "00000000-0000-4000-8000-000000000002"
+    );
+
+    let startup = roots.run_lite(&[], None);
+    assert!(!startup.status.success());
+    let error = rendered(&startup);
+    assert!(error.contains("verified HTTPS"), "{error}");
+    assert!(!error.contains(RAW_CREDENTIAL));
+    assert_eq!(
+        fs::read_dir(roots.data_dir("gentle-comet"))
+            .unwrap()
+            .count(),
+        0
+    );
 }
 
 #[test]
