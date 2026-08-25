@@ -202,6 +202,7 @@ fn fixture() -> Fixture {
             tasks: tasks.clone(),
             graph: Some(graph),
             workflow_version: 1,
+            loop_regions: Vec::new(),
         }),
         id: source_id.to_string(),
         workflow_id: workflow_id.to_string(),

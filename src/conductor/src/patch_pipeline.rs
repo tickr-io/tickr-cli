@@ -580,6 +580,7 @@ fn lower_patch_task(parsed: &ParsedTask) -> Result<(Uuid, wf::TaskDefinition), P
             })
             .collect(),
         loop_participant: false,
+        direct_loop_id: None,
     };
     Ok((node_id, task))
 }

@@ -26,6 +26,19 @@ use uuid::Uuid;
 
 use crate::parser::Parser;
 
+fn reject_dormant_loop_region_registration(
+    workflow: &tickr_proto::workflow::WorkflowDefinition,
+) -> Result<(), RegisterError> {
+    if workflow.loop_regions.is_empty() {
+        Ok(())
+    } else {
+        Err(RegisterError::Parse(
+            "first-class Loop regions are dormant until the loop-regions-v1 capability cutover"
+                .to_string(),
+        ))
+    }
+}
+
 /// Nickel evaluation budget. A submitted source that doesn't evaluate within
 /// this window surfaces as [`RegisterError::Timeout`] (HTTP 408).
 const NICKEL_EVAL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -133,6 +146,7 @@ async fn process_register_with_notifier(
         Ok(Err(error)) => return Err(RegisterError::Parse(error.to_string())),
         Err(_) => return Err(RegisterError::Timeout),
     };
+    reject_dormant_loop_region_registration(&workflow)?;
 
     let name = workflow.name.clone();
     let incoming_hash = crate::content_hash::content_hash(&workflow);
@@ -233,5 +247,33 @@ async fn publish_build_tasks(nats: &NatsClient, tasks: Vec<DefinitionBuildTask>)
             }
             Err(error) => eprintln!("Failed to serialize TaskBuildJob notification: {}", error),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_loop_regions_are_rejected_before_registration_persistence() {
+        let mut workflow = tickr_proto::workflow::WorkflowDefinition::default();
+        workflow
+            .loop_regions
+            .push(tickr_proto::workflow::LoopRegionDefinition::default());
+
+        let error = reject_dormant_loop_region_registration(&workflow)
+            .expect_err("canonical Loop definitions remain dormant");
+        assert!(
+            error.to_string().contains("loop-regions-v1"),
+            "diagnostic names the capability wall: {error}"
+        );
+    }
+
+    #[test]
+    fn ordinary_definitions_remain_registration_admissible() {
+        reject_dormant_loop_region_registration(
+            &tickr_proto::workflow::WorkflowDefinition::default(),
+        )
+        .expect("ordinary Workflow admission remains unchanged");
     }
 }

@@ -205,12 +205,46 @@ pub struct ParsedTaskGroup {
     pub outputs: Vec<String>,
     #[serde(default)]
     pub edges: Vec<ParsedEdge>,
-    /// `mkLoop`'s loop-iteration cap. Parsed and carried but **not enforced**
-    /// in this slice — the deterministic tracer self-terminates, so there is
-    /// no runaway to bound yet. Present so the surface round-trips; no read
-    /// path consumes it.
+    /// Present only on canonical `mkLoop` output.
     #[serde(default)]
-    pub max_iterations: Option<u64>,
+    pub kind: Option<String>,
+    /// Ordered, discriminated direct membership. Nested region values retain
+    /// their own metadata while `tasks` above carries the flattened leaf set
+    /// used by existing Workflow-integrity validation.
+    #[serde(default)]
+    pub loop_members: Vec<ParsedLoopMember>,
+    #[serde(default)]
+    pub entries: Vec<ParsedLoopEntry>,
+    /// Effective iteration cap. The DSL exports `10` when omitted; the parser
+    /// also supplies that default for absent-field compatibility.
+    #[serde(default)]
+    pub max_iterations: Option<serde_json::Number>,
+    #[serde(default)]
+    pub exit_to: Option<String>,
+    #[serde(default)]
+    pub exhausted_to: Option<String>,
+    /// Accepted compatibility fields. They are diagnostics-only except that
+    /// the legacy producer identity is retained on the definition wire.
+    #[serde(default)]
+    pub legacy_producer: Option<String>,
+    #[serde(default)]
+    pub legacy_exit_from: Vec<String>,
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum ParsedLoopMember {
+    Task { task: String },
+    Loop { region: Box<ParsedTaskGroup> },
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct ParsedLoopEntry {
+    pub from: String,
+    pub to: String,
+    /// Authored source order is authoritative; this projected value is checked
+    /// against it so hand-shaped JSON cannot forge an ordinal.
+    pub ordinal: u32,
 }
 
 #[derive(Deserialize, Debug, Clone)]

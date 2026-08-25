@@ -1,11 +1,7 @@
-# A two-node loop body authored with one `mkLoop` call and no hand-wiring: a
-# `griller` ⇄ `grilly` ring that exits into a downstream `judge`. `mkLoop`
-# auto-wires the `loop_control` routing variable on the head (`griller`), the
-# ring back-edges (`kind = loop`, gated `loop_control == continue`), the entry
-# edge `Start → griller` (the ring is entered at one node), and the whole-body
-# exit fan-in (`{ griller, grilly } → judge`, gated `loop_control == done`).
-# The `judge` is an ordinary downstream task the author defines; `exitTo` points
-# at it. This is the graph the issue-01 runtime tears down to `Completed`.
+# A two-member canonical Loop region authored with one `mkLoop` call.
+# Direct member order is `griller`, `grilly`; successful completion points at
+# ordinary downstream Task `judge`. The dormant definition emits no legacy
+# routing-control declaration or Loop scheduling edges.
 let utils = import "lib.ncl" in
 let griller = utils.mkTask {
   name = "griller",

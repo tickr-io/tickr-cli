@@ -503,264 +503,134 @@ async fn signal_gate_fixture_emits_expected_json_shape() {
     assert_eq!(captures[0]["name"].as_str(), Some("receipt_url"));
 }
 
-/// `mkLoop` end-to-end through the production Nickel path: a workflow authored
-/// with one `mkLoop` call evaluates to the expected group shape and parses
-/// into the runnable self-loop graph — `loop_control` declared on the task, a
-/// `kind = loop` self-edge gated `continue`, a `kind = data` exit edge gated
-/// `done` targeting `End`, and (after the loop-aware seal) `start → looper` so
-/// the loop is reachable. This is the graph the runtime spine is independently
-/// proven to run to `Completed`; the sugar produces it with no hand-wiring.
+/// `mkLoop` end-to-end through the production Nickel path: the constructor
+/// exports one dormant canonical region without legacy control declarations,
+/// Loop scheduling edges, or predicate gates.
 #[tokio::test]
-async fn mkloop_single_task_evaluates_and_parses_into_runnable_self_loop() {
+async fn mkloop_single_task_evaluates_and_parses_dormant_region() {
     if !nickel_available() {
         eprintln!("skipping: `nickel` not on PATH");
         return;
     }
     let json = eval("mkloop_single_task.ncl").await;
-
-    // 1. The evaluated group carries the auto-wired shape: loop_control on the
-    //    task, a kind=loop self-edge gated continue, a kind=data exit gated
-    //    done to End, and the (carried-not-enforced) max_iterations.
     let value: serde_json::Value = serde_json::from_str(&json).expect("mkLoop JSON parses");
     let group = &value["tasks"][0];
-    // The vestigial `command` marker was dropped from the DSL; the group's
-    // real shape (loop_control, edges, max_iterations) is asserted below.
-    assert!(
-        group.is_object(),
-        "the loop expands into a task group object"
-    );
+    assert_eq!(group["kind"].as_str(), Some("loop-region"));
     assert_eq!(group["max_iterations"].as_u64(), Some(5));
-    let task = &group["tasks"][0];
-    let rvs = task["routing_vars"]
-        .as_array()
-        .expect("routing_vars present");
-    assert!(
-        rvs.iter()
-            .any(|rv| rv["name"].as_str() == Some("loop_control")
-                && rv["type"].as_str() == Some("string")),
-        "loop_control declared as a string routing variable: {rvs:?}"
-    );
-    let edges = group["edges"].as_array().expect("edges present");
-    let loop_edge = edges
-        .iter()
-        .find(|e| e["kind"].as_str() == Some("loop"))
-        .expect("a kind=loop self-edge");
-    assert_eq!(loop_edge["sources"][0].as_str(), Some("poll"));
-    assert_eq!(loop_edge["targets"][0].as_str(), Some("poll"));
-    assert_eq!(
-        loop_edge["gate"]["routing_var"].as_str(),
-        Some("loop_control")
-    );
-    assert_eq!(loop_edge["gate"]["value"].as_str(), Some("continue"));
-    let exit_edge = edges
-        .iter()
-        .find(|e| e["kind"].as_str() == Some("data"))
-        .expect("a kind=data exit edge");
-    assert_eq!(exit_edge["targets"][0].as_str(), Some("End"));
-    assert_eq!(exit_edge["gate"]["value"].as_str(), Some("done"));
+    assert_eq!(group["loop_members"][0]["kind"].as_str(), Some("task"));
+    assert_eq!(group["loop_members"][0]["task"].as_str(), Some("poll"));
+    assert_eq!(group["edges"].as_array().map(Vec::len), Some(0));
+    assert!(group["tasks"][0]["routing_vars"].is_null());
 
-    // 2. The sugar parses into the runnable graph the spine executes.
-    let def = Parser::parse_workflow_from_json(&json, "default")
+    let definition = Parser::parse_workflow_from_json(&json, "default")
         .await
-        .expect("mkLoop workflow parses (loop-terminability validator accepts it)");
-    let looper = task_by_name(&def, "poll");
-    assert!(
-        looper.loop_participant,
-        "the source of a kind=loop edge is stamped loop_participant"
+        .expect("canonical Loop-region definition parses through the internal seam");
+    assert_eq!(definition.loop_regions.len(), 1);
+    let region = &definition.loop_regions[0];
+    assert_eq!(region.name, "poll-loop-group");
+    assert_eq!(region.max_iterations, 5);
+    assert!(region.parent_loop_id.is_none());
+    let poll = task_by_name(&definition, "poll");
+    assert_eq!(
+        poll.direct_loop_id.as_deref(),
+        Some(region.loop_id.as_str())
     );
-    let looper_id = looper.id.clone();
-    let pgraph = def
-        .task_graph
-        .as_ref()
-        .expect("definition carries a task graph");
-    // start → looper exists despite the self-loop (loop-aware seal).
-    assert!(
-        pgraph
-            .edges
-            .iter()
-            .any(|edge| edge.sources.contains(&pgraph.start) && edge.targets.contains(&looper_id)),
-        "the loop-aware seal wires start → looper so the loop is reachable"
-    );
-    // The loop self-edge carries kind=loop and a loop_control==continue gate —
-    // asserted on the parsed proto definition (edge `kind` is an i32).
-    let looper_s = looper_id;
-    let end_s = pgraph.end.clone();
-    let self_loop = pgraph
+    assert!(!poll.loop_participant);
+    assert!(poll
+        .routing_vars
+        .iter()
+        .all(|var| var.name != "loop_control"));
+    let graph = definition.task_graph.as_ref().expect("definition graph");
+    assert!(graph
         .edges
         .iter()
-        .find(|e| e.sources.contains(&looper_s) && e.targets.contains(&looper_s))
-        .expect("self-loop edge present");
-    assert_eq!(self_loop.kind, wf::EdgeKind::Loop as i32);
-    assert!(self_loop.gates.iter().any(|g| matches!(
-        &g.kind,
-        Some(wf::gate::Kind::PredicateHolds(ph)) if ph.routing_var == "loop_control"
-    )));
-    // The exit edge targets End, carries kind=data and a loop_control==done gate.
-    let exit = pgraph
+        .all(|edge| edge.kind != wf::EdgeKind::Loop as i32));
+    assert!(graph
         .edges
         .iter()
-        .find(|e| e.sources.contains(&looper_s) && e.targets.contains(&end_s))
-        .expect("exit edge to End present");
-    assert_eq!(exit.kind, wf::EdgeKind::Data as i32);
-    assert!(exit.gates.iter().any(|g| matches!(
-        &g.kind,
-        Some(wf::gate::Kind::PredicateHolds(ph)) if ph.routing_var == "loop_control"
-    )));
+        .flat_map(|edge| &edge.gates)
+        .all(|gate| !matches!(
+            &gate.kind,
+            Some(wf::gate::Kind::PredicateHolds(predicate))
+                if predicate.routing_var == "loop_control"
+        )));
 }
 
-/// Multi-task `mkLoop` end-to-end: a two-node `griller` ⇄ `grilly` ring that
-/// exits into a `judge`, authored with one `mkLoop` call. The sugar evaluates
-/// to the ring (`kind = loop` back-edges gated `continue`), a single
-/// `loop_control` producer (the head), the entry edge into the head, and a
-/// whole-body exit fan-in (sources = every body node) gated `done` → the judge;
-/// and it parses into the graph the issue-01 runtime tears down — entered at the
-/// head only (the sequential ring), not at every body node.
+/// Multi-task `mkLoop` preserves authored direct-member order, defaults the
+/// finite limit to ten, and projects an ordinary successful continuation
+/// without synthesizing the retired SCC/routing-control spine.
 #[tokio::test]
-async fn mkloop_multi_task_ring_evaluates_and_parses_into_runnable_loop_body() {
+async fn mkloop_multi_task_evaluates_and_parses_dormant_region() {
     if !nickel_available() {
         eprintln!("skipping: `nickel` not on PATH");
         return;
     }
     let json = eval("mkloop_multi_task_ring.ncl").await;
-
-    // 1. The evaluated group: a ring, a single producer (head), the entry edge,
-    //    and the whole-body exit fan-in.
     let value: serde_json::Value = serde_json::from_str(&json).expect("mkLoop JSON parses");
     let group = &value["tasks"][0];
-    // The vestigial `command` marker was dropped from the DSL; the group's
-    // real structure (its ring, producer, and edges) is asserted below.
-    assert!(
-        group.is_object(),
-        "the loop expands into a task group object"
-    );
-    let group_tasks = group["tasks"].as_array().expect("body tasks present");
-    // Single producer: only the head (`griller`) declares loop_control.
-    let declares_loop_control = |name: &str| {
-        group_tasks
-            .iter()
-            .find(|t| t["name"].as_str() == Some(name))
-            .and_then(|t| t["routing_vars"].as_array())
-            .is_some_and(|rvs| {
-                rvs.iter()
-                    .any(|rv| rv["name"].as_str() == Some("loop_control"))
-            })
-    };
-    assert!(
-        declares_loop_control("griller"),
-        "the head griller declares loop_control"
-    );
-    assert!(
-        !declares_loop_control("grilly"),
-        "the sibling grilly never declares loop_control (single producer)"
-    );
+    assert_eq!(group["kind"].as_str(), Some("loop-region"));
+    assert_eq!(group["max_iterations"].as_u64(), Some(10));
+    assert_eq!(group["exit_to"].as_str(), Some("judge"));
+    let members = group["loop_members"].as_array().expect("direct members");
+    assert_eq!(members.len(), 2);
+    assert_eq!(members[0]["task"].as_str(), Some("griller"));
+    assert_eq!(members[1]["task"].as_str(), Some("grilly"));
+    assert_eq!(group["edges"].as_array().map(Vec::len), Some(0));
+    assert!(group["tasks"]
+        .as_array()
+        .expect("flattened tasks")
+        .iter()
+        .all(|task| task["routing_vars"].is_null()));
 
-    let edges = group["edges"].as_array().expect("edges present");
-    let find_edge = |srcs: &[&str], tgts: &[&str]| {
-        edges.iter().find(|e| {
-            let s: Vec<&str> = e["sources"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter_map(|v| v.as_str())
-                .collect();
-            let t: Vec<&str> = e["targets"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter_map(|v| v.as_str())
-                .collect();
-            s.len() == srcs.len()
-                && srcs.iter().all(|x| s.contains(x))
-                && t.len() == tgts.len()
-                && tgts.iter().all(|x| t.contains(x))
-        })
-    };
-    // Ring back-edges, both kind=loop gated continue.
-    for (from, to) in [("griller", "grilly"), ("grilly", "griller")] {
-        let e = find_edge(&[from], &[to]).unwrap_or_else(|| panic!("ring edge {from}->{to}"));
-        assert_eq!(
-            e["kind"].as_str(),
-            Some("loop"),
-            "{from}->{to} is kind=loop"
-        );
-        assert_eq!(e["gate"]["value"].as_str(), Some("continue"));
-    }
-    // Entry edge into the head, Start -> griller (no gate, control).
-    let entry = find_edge(&["Start"], &["griller"]).expect("entry edge Start->griller");
-    assert!(
-        entry.get("gate").is_none(),
-        "the entry edge is an un-gated control edge"
-    );
-    // Whole-body exit fan-in: sources = every body node, gated done -> judge.
-    let exit =
-        find_edge(&["griller", "grilly"], &["judge"]).expect("exit fan-in {griller,grilly}->judge");
-    assert_eq!(exit["kind"].as_str(), Some("data"));
-    assert_eq!(exit["gate"]["value"].as_str(), Some("done"));
-
-    // 2. The sugar parses into the runnable graph and is entered once.
-    let def = Parser::parse_workflow_from_json(&json, "default")
+    let definition = Parser::parse_workflow_from_json(&json, "default")
         .await
-        .expect("multi-task mkLoop parses (loop-terminability validator accepts it)");
-    let griller = task_by_name(&def, "griller");
-    let grilly = task_by_name(&def, "grilly");
-    let judge = task_by_name(&def, "judge");
-
-    // Both ring nodes are loop participants; the judge is not.
-    assert!(griller.loop_participant);
-    assert!(grilly.loop_participant);
-    assert!(!judge.loop_participant);
-
-    let pgraph = def
+        .expect("multi-task canonical Loop region parses");
+    assert_eq!(definition.loop_regions.len(), 1);
+    let region = &definition.loop_regions[0];
+    assert_eq!(region.name, "debate-body");
+    assert_eq!(region.max_iterations, 10);
+    let griller = task_by_name(&definition, "griller");
+    let grilly = task_by_name(&definition, "grilly");
+    let judge = task_by_name(&definition, "judge");
+    assert_eq!(
+        griller.direct_loop_id.as_deref(),
+        Some(region.loop_id.as_str())
+    );
+    assert_eq!(
+        grilly.direct_loop_id.as_deref(),
+        Some(region.loop_id.as_str())
+    );
+    assert!(judge.direct_loop_id.is_none());
+    assert!(definition
         .task_graph
         .as_ref()
-        .expect("definition carries a task graph");
-    // Entered at the head ONLY — the loop-aware seal does not start-wire the
-    // sibling (that would dispatch the whole body at once).
-    assert!(
-        pgraph
-            .edges
-            .iter()
-            .any(|edge| edge.sources.contains(&pgraph.start) && edge.targets.contains(&griller.id)),
-        "start → griller (the head)"
-    );
-    assert!(
-        !pgraph
-            .edges
-            .iter()
-            .any(|edge| edge.sources.contains(&pgraph.start) && edge.targets.contains(&grilly.id)),
-        "start does NOT wire to the sibling — the ring is entered once at the head"
-    );
-
-    // The whole-body exit fan-in is a hyperedge from both body nodes to the
-    // judge — asserted on the parsed proto definition (edge `kind` is an i32).
-    let griller_s = griller.id.clone();
-    let grilly_s = grilly.id.clone();
-    let judge_s = judge.id.clone();
-    let fanin = pgraph
+        .expect("definition graph")
         .edges
         .iter()
-        .find(|e| e.targets.contains(&judge_s) && e.sources.contains(&griller_s))
-        .expect("exit fan-in into the judge present");
-    assert_eq!(fanin.kind, wf::EdgeKind::Data as i32);
-    assert!(
-        fanin.sources.contains(&griller_s) && fanin.sources.contains(&grilly_s),
-        "the exit edge fans in from the whole body so the judge runs once the body is done"
-    );
-    assert!(fanin.gates.iter().any(|g| matches!(
-        &g.kind,
-        Some(wf::gate::Kind::PredicateHolds(ph)) if ph.routing_var == "loop_control"
-    )));
+        .all(|edge| edge.kind != wf::EdgeKind::Loop as i32));
+    let member_ids: Vec<_> = region
+        .members
+        .iter()
+        .map(
+            |member| match member.member.as_ref().expect("member discriminant") {
+                wf::loop_member::Member::TaskId(id) => id.as_str(),
+                wf::loop_member::Member::ChildLoopId(_) => panic!("direct members are Tasks"),
+            },
+        )
+        .collect();
+    assert_eq!(member_ids, vec![griller.id.as_str(), grilly.id.as_str()]);
+    let exit = region.exit_to.as_ref().expect("successful continuation");
+    assert!(matches!(
+        exit.member.as_ref(),
+        Some(wf::loop_member::Member::TaskId(id)) if id == &judge.id
+    ));
 }
 
-/// A non-head `mkLoop.producer` controls both continuation and exit. The first
-/// task is reached directly from the entry and therefore cannot be dominated by
-/// the second task on lap one. Its ring edge still carries mkLoop's declarative
-/// `loop_control == continue` gate, but parses because runtime loop advancement
-/// is park-fired from the completing turn rather than predicate-gate-fired from
-/// grounded sources. The default whole-body exit also parses because terminal
-/// SCC teardown grounds the sibling only after the producer's verdict arrives.
+/// The deprecated `producer` field remains accepted and retained as a legacy
+/// identity diagnostic, but it declares no routing variable and grants no
+/// canonical control or teardown authority.
 #[tokio::test]
-async fn mkloop_non_head_producer_controls_continue_and_exit() {
+async fn mkloop_legacy_producer_is_diagnostic_only() {
     if !nickel_available() {
         eprintln!("skipping: `nickel` not on PATH");
         return;
@@ -768,103 +638,96 @@ async fn mkloop_non_head_producer_controls_continue_and_exit() {
     let json = eval("mkloop_non_head_producer.ncl").await;
     let value: serde_json::Value = serde_json::from_str(&json).expect("mkLoop JSON parses");
     let group = &value["tasks"][0];
-    let tasks = group["tasks"].as_array().expect("body tasks present");
-    let declares_loop_control = |name: &str| {
-        tasks
-            .iter()
-            .find(|task| task["name"].as_str() == Some(name))
-            .and_then(|task| task["routing_vars"].as_array())
-            .is_some_and(|vars| {
-                vars.iter()
-                    .any(|var| var["name"].as_str() == Some("loop_control"))
-            })
-    };
-    assert!(
-        !declares_loop_control("inspect"),
-        "the first task is read-only"
-    );
-    assert!(
-        declares_loop_control("decide"),
-        "only the non-head controller declares loop_control"
-    );
-
-    let edges = group["edges"].as_array().expect("loop edges present");
-    let edge = |source: &str, target: &str| {
-        edges.iter().find(|edge| {
-            edge["sources"]
-                .as_array()
-                .is_some_and(|sources| sources.len() == 1 && sources[0].as_str() == Some(source))
-                && edge["targets"].as_array().is_some_and(|targets| {
-                    targets.len() == 1 && targets[0].as_str() == Some(target)
-                })
-        })
-    };
-    let first_to_controller = edge("inspect", "decide").expect("inspect -> decide ring edge");
-    assert_eq!(first_to_controller["kind"].as_str(), Some("loop"));
-    assert_eq!(
-        first_to_controller["gate"]["value"].as_str(),
-        Some("continue")
-    );
-    let controller_to_first = edge("decide", "inspect").expect("decide -> inspect ring edge");
-    assert_eq!(controller_to_first["kind"].as_str(), Some("loop"));
-    assert_eq!(
-        controller_to_first["gate"]["value"].as_str(),
-        Some("continue")
-    );
-    let exit = edges
-        .iter()
-        .find(|edge| {
-            edge["targets"].as_array().is_some_and(|targets| {
-                targets.len() == 1 && targets[0].as_str() == Some("finalize")
-            })
-        })
-        .expect("whole-body exit");
-    assert_eq!(exit["kind"].as_str(), Some("data"));
-    assert_eq!(exit["gate"]["value"].as_str(), Some("done"));
-    let exit_sources: Vec<&str> = exit["sources"]
+    assert_eq!(group["legacy_producer"].as_str(), Some("decide"));
+    assert_eq!(group["edges"].as_array().map(Vec::len), Some(0));
+    assert!(group["tasks"]
         .as_array()
-        .expect("exit sources")
+        .expect("flattened tasks")
         .iter()
-        .map(|source| source.as_str().expect("task name source"))
-        .collect();
-    assert_eq!(exit_sources, ["inspect", "decide"]);
+        .all(|task| task["routing_vars"].is_null()));
 
-    let def = Parser::parse_workflow_from_json(&json, "default")
+    let definition = Parser::parse_workflow_from_json(&json, "default")
         .await
-        .expect("a non-head loop_control producer parses");
-    let inspect = task_by_name(&def, "inspect");
-    let decide = task_by_name(&def, "decide");
-    let finalize = task_by_name(&def, "finalize");
-    assert!(inspect.loop_participant && decide.loop_participant);
-    assert!(!finalize.loop_participant);
-
-    let graph = task_graph(&def);
-    assert!(
-        !graph.edges.iter().any(|edge| {
-            edge.sources == [inspect.id.clone()] && edge.targets == [graph.end.clone()]
-        }),
-        "the authored whole-body exit leaves no synthesized inspect -> End edge"
+        .expect("deprecated producer remains parse-compatible");
+    let region = definition.loop_regions.first().expect("Loop region");
+    let inspect = task_by_name(&definition, "inspect");
+    let decide = task_by_name(&definition, "decide");
+    let finalize = task_by_name(&definition, "finalize");
+    assert_eq!(
+        region.legacy_control_task_id.as_deref(),
+        Some(decide.id.as_str())
     );
-    let first_to_controller = graph
+    assert_eq!(
+        inspect.direct_loop_id.as_deref(),
+        Some(region.loop_id.as_str())
+    );
+    assert_eq!(
+        decide.direct_loop_id.as_deref(),
+        Some(region.loop_id.as_str())
+    );
+    assert!(finalize.direct_loop_id.is_none());
+    assert!(!inspect.loop_participant && !decide.loop_participant);
+    assert!(task_graph(&definition)
         .edges
         .iter()
-        .find(|edge| edge.sources == [inspect.id.clone()] && edge.targets == [decide.id.clone()])
-        .expect("parsed inspect -> decide ring edge");
-    assert_eq!(first_to_controller.kind, wf::EdgeKind::Loop as i32);
-    assert!(first_to_controller.gates.iter().any(|gate| matches!(
-        &gate.kind,
-        Some(wf::gate::Kind::PredicateHolds(predicate))
-            if predicate.routing_var == "loop_control"
-    )));
-    let exit = graph
-        .edges
-        .iter()
-        .find(|edge| {
-            edge.sources == [inspect.id.clone(), decide.id.clone()]
-                && edge.targets == [finalize.id.clone()]
-        })
-        .expect("parsed whole-body exit");
-    assert_eq!(exit.kind, wf::EdgeKind::Data as i32);
+        .all(|edge| edge.kind != wf::EdgeKind::Loop as i32));
+}
+
+#[tokio::test]
+async fn mkloop_disjoint_depth_four_regions_survive_nickel_and_parser() {
+    if !nickel_available() {
+        eprintln!("skipping: `nickel` not on PATH");
+        return;
+    }
+    let json = eval("mkloop_nested_regions.ncl").await;
+    let value: serde_json::Value = serde_json::from_str(&json).expect("nested mkLoop JSON parses");
+    assert_eq!(value["tasks"][1]["kind"].as_str(), Some("loop-region"));
+    assert_eq!(
+        value["tasks"][1]["loop_members"][1]["kind"].as_str(),
+        Some("loop")
+    );
+    assert_eq!(
+        value["tasks"][1]["loop_members"][1]["region"]["loop_members"][1]["region"]["loop_members"]
+            [1]["region"]["name"]
+            .as_str(),
+        Some("depth-4")
+    );
+
+    let first = Parser::parse_workflow_from_json(&json, "default")
+        .await
+        .expect("disjoint nested regions parse");
+    let second = Parser::parse_workflow_from_json(&json, "default")
+        .await
+        .expect("same definition reparses");
+    assert_eq!(
+        first
+            .loop_regions
+            .iter()
+            .map(|region| (region.name.as_str(), region.loop_id.as_str()))
+            .collect::<Vec<_>>(),
+        second
+            .loop_regions
+            .iter()
+            .map(|region| (region.name.as_str(), region.loop_id.as_str()))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        first
+            .loop_regions
+            .iter()
+            .map(|region| region.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["outer", "inner", "depth-3", "depth-4", "other"]
+    );
+    assert_eq!(
+        first
+            .loop_regions
+            .iter()
+            .find(|region| region.name == "other")
+            .expect("disjoint region")
+            .max_iterations,
+        10
+    );
 }
 
 /// The bare-verb `chain` combinator lowers byte-identically to its hand-wired

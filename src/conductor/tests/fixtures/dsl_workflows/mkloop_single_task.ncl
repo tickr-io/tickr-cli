@@ -1,9 +1,6 @@
-# A workflow authored with one `mkLoop` call and no hand-wiring. The single
-# `poll` task loops on its own `loop_control` output: `mkLoop` auto-wires the
-# `loop_control` routing variable, a `kind = loop` self-edge gated
-# `loop_control == continue` (the default — keep turning), and a `kind = data`
-# exit edge gated `loop_control == done` targeting `End`. The sugar produces
-# the same graph the runtime spine is independently proven to run to Completed.
+# One dormant canonical Loop region authored with the historical single-member
+# `task` alias. It carries an explicit finite limit and emits no legacy
+# `loop_control` declaration, predicate gate, or Loop scheduling self-edge.
 let utils = import "lib.ncl" in
 let poll = utils.mkTask {
   name = "poll",

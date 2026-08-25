@@ -215,6 +215,7 @@ fn terminal_fixture(name: &str, workflow_version: i64) -> ArchivedFixture {
             ],
             graph: Some(graph),
             workflow_version,
+            loop_regions: Vec::new(),
         }),
         id: id.to_string(),
         workflow_id: workflow_id.to_string(),

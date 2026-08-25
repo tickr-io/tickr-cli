@@ -127,6 +127,7 @@ fn build_loop_workflow(name: &str, version: i64) -> (wf::WorkflowDefinition, Uui
             var_type: Some("string".to_string()),
         }],
         loop_participant: true,
+        direct_loop_id: None,
     };
 
     let exit_id = Uuid::new_v4();
@@ -146,6 +147,7 @@ fn build_loop_workflow(name: &str, version: i64) -> (wf::WorkflowDefinition, Uui
         emits: Vec::new(),
         routing_vars: Vec::new(),
         loop_participant: false,
+        direct_loop_id: None,
     };
 
     let start = Uuid::new_v4().to_string();
@@ -220,6 +222,7 @@ fn build_loop_workflow(name: &str, version: i64) -> (wf::WorkflowDefinition, Uui
         captures: Vec::new(),
         timeout_secs: None,
         tags: HashMap::new(),
+        loop_regions: Vec::new(),
     };
     (definition, looper_id, exit_id)
 }
@@ -758,6 +761,7 @@ async fn patched_in_task_resolves_from_unified_store_and_gate_evaluates() {
             emits: Vec::new(),
             routing_vars: Vec::new(),
             loop_participant: false,
+            direct_loop_id: None,
         }],
         task_graph: Some(wf::TaskGraph {
             nodes: vec![
@@ -798,6 +802,7 @@ async fn patched_in_task_resolves_from_unified_store_and_gate_evaluates() {
         captures: Vec::new(),
         timeout_secs: None,
         tags: HashMap::new(),
+        loop_regions: Vec::new(),
     };
     insert_workflow(&pool, &wf).await;
 
@@ -1003,6 +1008,7 @@ async fn self_patch_output_is_detected_stamped_and_forked_on_the_drain() {
             emits: Vec::new(),
             routing_vars: Vec::new(),
             loop_participant: false,
+            direct_loop_id: None,
         }],
         task_graph: Some(wf::TaskGraph {
             nodes: vec![
@@ -1043,6 +1049,7 @@ async fn self_patch_output_is_detected_stamped_and_forked_on_the_drain() {
         captures: Vec::new(),
         timeout_secs: None,
         tags: HashMap::new(),
+        loop_regions: Vec::new(),
     };
     insert_workflow(&pool, &wf).await;
 

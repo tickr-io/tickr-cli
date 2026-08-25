@@ -12,6 +12,14 @@ fn compile() -> Result<(), Box<dyn std::error::Error>> {
         .build_server(true)
         .build_client(true)
         .type_attribute(".", "#[derive(serde::Serialize, serde::Deserialize)]")
+        .field_attribute(
+            "tickr.workflow.WorkflowDefinition.loop_regions",
+            "#[serde(default, skip_serializing_if = \"Vec::is_empty\")]",
+        )
+        .field_attribute(
+            "tickr.workflow.TaskDefinition.direct_loop_id",
+            "#[serde(default, skip_serializing_if = \"Option::is_none\")]",
+        )
         // The snapshot's routing value carries its typed value in a oneof for
         // the binary encode/decode, but serde must render it as the bare JSON
         // scalar the UI already consumes (`{"kind":"int","value":85}`), so the
@@ -114,6 +122,10 @@ fn compile() -> Result<(), Box<dyn std::error::Error>> {
         .build_server(true)
         .build_client(true)
         .type_attribute(".", "#[derive(serde::Serialize, serde::Deserialize)]")
+        .field_attribute(
+            "tickr.runnable.RunnableProjection.loop_regions",
+            "#[serde(default, skip_serializing_if = \"Vec::is_empty\")]",
+        )
         .extern_path(".tickr.workflow", "crate::workflow")
         .compile_protos(
             &[

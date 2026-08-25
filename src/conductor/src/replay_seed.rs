@@ -425,6 +425,7 @@ mod tests {
             emits: Vec::new(),
             routing_vars: Vec::new(),
             loop_participant: false,
+            direct_loop_id: None,
         }
     }
 

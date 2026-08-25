@@ -1,11 +1,11 @@
 use crate::definition_graph::{self, ProtoDefinitionGraph, SignalResolutionError};
 use crate::parser::types::{
     ParsedCaptureDeclaration, ParsedCaptureSource, ParsedGate, ParsedInputBinding,
-    ParsedInputSource, ParsedPredicateGate, ParsedSignalEmit, ParsedSignalGate, ParsedTaskGroup,
-    ParsedTimerGate, ParsedTriggerConfig, ParsedWorkflow,
+    ParsedInputSource, ParsedLoopMember, ParsedPredicateGate, ParsedSignalEmit, ParsedSignalGate,
+    ParsedTaskGroup, ParsedTimerGate, ParsedTriggerConfig, ParsedWorkflow,
 };
 use anyhow::{anyhow, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tickr_proto::workflow as wf;
 use tickr_proto::{derive_workflow_id, TenantId};
 use uuid::Uuid;
@@ -45,6 +45,482 @@ fn validate_definition_tags(tags: &HashMap<String, String>) -> Result<()> {
             reserved.join(", ")
         ))
     }
+}
+
+const DEFAULT_LOOP_MAX_ITERATIONS: u64 = 10;
+const MAX_LOOP_DEPTH: usize = 4;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PlannedLoopMember {
+    Task(String),
+    Loop(String),
+}
+
+impl PlannedLoopMember {
+    fn name(&self) -> &str {
+        match self {
+            Self::Task(name) | Self::Loop(name) => name,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PlannedLoopEntry {
+    from_task: String,
+    to: PlannedLoopMember,
+    ordinal: u32,
+}
+
+#[derive(Debug)]
+struct PlannedLoopRegion {
+    order: usize,
+    loop_id: String,
+    name: String,
+    parent_loop: Option<String>,
+    members: Vec<PlannedLoopMember>,
+    entries: Vec<PlannedLoopEntry>,
+    max_iterations: u64,
+    exit_to: Option<PlannedLoopMember>,
+    exhausted_to: Option<PlannedLoopMember>,
+    legacy_producer: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct LoopRegionPlan {
+    regions: Vec<PlannedLoopRegion>,
+    direct_owner_by_task: HashMap<String, String>,
+}
+
+struct LoopRegionPlanner {
+    workflow_id: Uuid,
+    all_task_names: HashSet<String>,
+    regions: Vec<PlannedLoopRegion>,
+    parent_by_loop: HashMap<String, Option<String>>,
+    owner_region_by_task: HashMap<String, String>,
+    direct_owner_by_task: HashMap<String, String>,
+    next_order: usize,
+}
+
+impl LoopRegionPlanner {
+    fn visit(
+        &mut self,
+        group: &ParsedTaskGroup,
+        parent_loop: Option<&str>,
+        parent_members: Option<&HashMap<String, PlannedLoopMember>>,
+        depth: usize,
+        mut ancestry: Vec<String>,
+    ) -> Result<HashSet<String>> {
+        ancestry.push(group.name.clone());
+        if depth > MAX_LOOP_DEPTH {
+            return Err(anyhow!(
+                "Loop region nesting depth exceeds {MAX_LOOP_DEPTH}: {}",
+                ancestry.join(" > ")
+            ));
+        }
+        if group.kind.as_deref() != Some("loop-region") {
+            return Err(anyhow!(
+                "nested Loop region `{}` is missing `kind = loop-region`",
+                group.name
+            ));
+        }
+
+        let requested_parent = parent_loop.map(str::to_owned);
+        if let Some(existing_parent) = self.parent_by_loop.get(&group.name) {
+            if existing_parent != &requested_parent {
+                return Err(anyhow!(
+                    "Loop region `{}` has multiple parents: `{}` and `{}`",
+                    group.name,
+                    existing_parent.as_deref().unwrap_or("<root>"),
+                    parent_loop.unwrap_or("<root>")
+                ));
+            }
+            return Err(anyhow!(
+                "duplicate Loop region name `{}` in one Workflow",
+                group.name
+            ));
+        }
+        self.parent_by_loop
+            .insert(group.name.clone(), requested_parent.clone());
+
+        if group.loop_members.is_empty() {
+            return Err(anyhow!(
+                "Loop region `{}` must contain at least one direct member",
+                group.name
+            ));
+        }
+
+        let loop_id = Uuid::new_v5(
+            &self.workflow_id,
+            format!("loop-region:{}", group.name).as_bytes(),
+        )
+        .to_string();
+        let order = self.next_order;
+        self.next_order += 1;
+
+        let mut members = Vec::with_capacity(group.loop_members.len());
+        let mut member_by_name = HashMap::with_capacity(group.loop_members.len());
+        let mut children = Vec::new();
+        let mut subtree_tasks = HashSet::new();
+
+        for member in &group.loop_members {
+            let planned = match member {
+                ParsedLoopMember::Task { task } => {
+                    if !self.all_task_names.contains(task) {
+                        return Err(anyhow!(
+                            "Loop region `{}` references unknown Task member `{task}`",
+                            group.name
+                        ));
+                    }
+                    if let Some(existing_owner) = self.owner_region_by_task.get(task) {
+                        if existing_owner == &group.name {
+                            return Err(anyhow!(
+                                "Task `{task}` has duplicate direct ownership in Loop region `{}`",
+                                group.name
+                            ));
+                        }
+                        return Err(anyhow!(
+                            "partially overlapping Loop regions: Task `{task}` has direct owners `{existing_owner}` and `{}`",
+                            group.name
+                        ));
+                    }
+                    self.owner_region_by_task
+                        .insert(task.clone(), group.name.clone());
+                    self.direct_owner_by_task
+                        .insert(task.clone(), loop_id.clone());
+                    subtree_tasks.insert(task.clone());
+                    PlannedLoopMember::Task(task.clone())
+                }
+                ParsedLoopMember::Loop { region } => {
+                    children.push(region.as_ref());
+                    PlannedLoopMember::Loop(region.name.clone())
+                }
+            };
+
+            if member_by_name
+                .insert(planned.name().to_owned(), planned.clone())
+                .is_some()
+            {
+                return Err(anyhow!(
+                    "Loop region `{}` has duplicate direct member name `{}`",
+                    group.name,
+                    planned.name()
+                ));
+            }
+            members.push(planned);
+        }
+
+        for child in children {
+            let child_tasks = self.visit(
+                child,
+                Some(&group.name),
+                Some(&member_by_name),
+                depth + 1,
+                ancestry.clone(),
+            )?;
+            for task in child_tasks {
+                if !subtree_tasks.insert(task.clone()) {
+                    return Err(anyhow!(
+                        "partially overlapping Loop regions under `{}` repeat Task `{task}`",
+                        group.name
+                    ));
+                }
+            }
+        }
+
+        let flattened_names: Vec<_> = group.tasks.iter().map(|task| task.name.clone()).collect();
+        let flattened_set: HashSet<_> = flattened_names.iter().cloned().collect();
+        if flattened_names.len() != flattened_set.len() {
+            return Err(anyhow!(
+                "Loop region `{}` flattened Task projection contains duplicate ownership",
+                group.name
+            ));
+        }
+        if flattened_set != subtree_tasks {
+            return Err(anyhow!(
+                "Loop region `{}` flattened Task projection does not match its direct-member tree",
+                group.name
+            ));
+        }
+
+        let max_iterations = match group.max_iterations.as_ref() {
+            None => DEFAULT_LOOP_MAX_ITERATIONS,
+            Some(value) => value.as_u64().filter(|limit| *limit > 0).ok_or_else(|| {
+                anyhow!(
+                    "Loop region `{}` maxIterations must be positive whole number, got {value}",
+                    group.name
+                )
+            })?,
+        };
+
+        let mut entries = Vec::with_capacity(group.entries.len());
+        let mut entry_pairs = HashSet::new();
+        for (source_order, entry) in group.entries.iter().enumerate() {
+            let expected_ordinal = u32::try_from(source_order)
+                .map_err(|_| anyhow!("Loop region `{}` has too many entries", group.name))?;
+            if entry.ordinal != expected_ordinal {
+                return Err(anyhow!(
+                    "Loop region `{}` entry ordinal {} does not match authored position {expected_ordinal}",
+                    group.name,
+                    entry.ordinal
+                ));
+            }
+            if !self.all_task_names.contains(&entry.from) {
+                return Err(anyhow!(
+                    "Loop region `{}` entry references unknown source Task `{}`",
+                    group.name,
+                    entry.from
+                ));
+            }
+            if subtree_tasks.contains(&entry.from) {
+                return Err(anyhow!(
+                    "Loop region `{}` entry source `{}` must be outside the region",
+                    group.name,
+                    entry.from
+                ));
+            }
+            let to = member_by_name.get(&entry.to).cloned().ok_or_else(|| {
+                anyhow!(
+                    "Loop region `{}` entry target `{}` is not a direct member",
+                    group.name,
+                    entry.to
+                )
+            })?;
+            if !entry_pairs.insert((entry.from.clone(), entry.to.clone())) {
+                return Err(anyhow!(
+                    "Loop region `{}` has duplicate entry `{} -> {}`",
+                    group.name,
+                    entry.from,
+                    entry.to
+                ));
+            }
+            entries.push(PlannedLoopEntry {
+                from_task: entry.from.clone(),
+                to,
+                ordinal: expected_ordinal,
+            });
+        }
+
+        let resolve_destination = |raw: &str, outcome: &str| -> Result<PlannedLoopMember> {
+            if let Some(parent_members) = parent_members {
+                if raw == group.name {
+                    return Err(anyhow!(
+                        "Loop region `{}` explicit {outcome} destination cannot target itself",
+                        group.name
+                    ));
+                }
+                return parent_members.get(raw).cloned().ok_or_else(|| {
+                    anyhow!(
+                        "Loop region `{}` {outcome} destination `{raw}` must be a different direct member of its immediate parent",
+                        group.name
+                    )
+                });
+            }
+
+            if subtree_tasks.contains(raw) {
+                return Err(anyhow!(
+                    "root Loop region `{}` {outcome} destination `{raw}` must be outside the region",
+                    group.name
+                ));
+            }
+            if !self.all_task_names.contains(raw) {
+                return Err(anyhow!(
+                    "root Loop region `{}` {outcome} destination references unknown Task `{raw}`",
+                    group.name
+                ));
+            }
+            Ok(PlannedLoopMember::Task(raw.to_owned()))
+        };
+
+        let exit_to = group
+            .exit_to
+            .as_deref()
+            .map(|raw| resolve_destination(raw, "exitTo"))
+            .transpose()?;
+        let exhausted_to = group
+            .exhausted_to
+            .as_deref()
+            .map(|raw| resolve_destination(raw, "exhaustedTo"))
+            .transpose()?;
+
+        if let Some(producer) = group.legacy_producer.as_deref() {
+            if !matches!(
+                member_by_name.get(producer),
+                Some(PlannedLoopMember::Task(_))
+            ) {
+                return Err(anyhow!(
+                    "Loop region `{}` deprecated producer `{producer}` must be a direct Task member",
+                    group.name
+                ));
+            }
+            tracing::warn!(
+                loop_name = %group.name,
+                "`producer` is deprecated; retained only as legacy-control identity"
+            );
+        }
+        if !group.legacy_exit_from.is_empty() {
+            tracing::warn!(
+                loop_name = %group.name,
+                "`exitFrom` is deprecated and grants no canonical teardown authority"
+            );
+        }
+
+        self.regions.push(PlannedLoopRegion {
+            order,
+            loop_id,
+            name: group.name.clone(),
+            parent_loop: requested_parent,
+            members,
+            entries,
+            max_iterations,
+            exit_to,
+            exhausted_to,
+            legacy_producer: group.legacy_producer.clone(),
+        });
+
+        Ok(subtree_tasks)
+    }
+}
+
+fn plan_loop_regions(parsed: &ParsedWorkflow, workflow_id: Uuid) -> Result<LoopRegionPlan> {
+    let all_task_names = parsed
+        .tasks
+        .iter()
+        .flat_map(|group| group.tasks.iter().map(|task| task.name.clone()))
+        .collect();
+    let mut planner = LoopRegionPlanner {
+        workflow_id,
+        all_task_names,
+        regions: Vec::new(),
+        parent_by_loop: HashMap::new(),
+        owner_region_by_task: HashMap::new(),
+        direct_owner_by_task: HashMap::new(),
+        next_order: 0,
+    };
+
+    for group in &parsed.tasks {
+        match group.kind.as_deref() {
+            Some("loop-region") => {
+                planner.visit(group, None, None, 1, Vec::new())?;
+            }
+            Some(other) => {
+                return Err(anyhow!(
+                    "task group `{}` has unknown kind `{other}`",
+                    group.name
+                ));
+            }
+            None => {}
+        }
+    }
+    planner.regions.sort_by_key(|region| region.order);
+    Ok(LoopRegionPlan {
+        regions: planner.regions,
+        direct_owner_by_task: planner.direct_owner_by_task,
+    })
+}
+
+fn loop_member_to_proto(
+    member: &PlannedLoopMember,
+    task_ids: &HashMap<String, Uuid>,
+    loop_ids: &HashMap<String, String>,
+) -> Result<wf::LoopMember> {
+    let member = match member {
+        PlannedLoopMember::Task(name) => wf::loop_member::Member::TaskId(
+            task_ids
+                .get(name)
+                .ok_or_else(|| anyhow!("Loop member references unknown Task `{name}`"))?
+                .to_string(),
+        ),
+        PlannedLoopMember::Loop(name) => wf::loop_member::Member::ChildLoopId(
+            loop_ids
+                .get(name)
+                .ok_or_else(|| anyhow!("Loop member references unknown child Loop `{name}`"))?
+                .clone(),
+        ),
+    };
+    Ok(wf::LoopMember {
+        member: Some(member),
+    })
+}
+
+fn project_loop_regions(
+    plan: &LoopRegionPlan,
+    task_ids: &HashMap<String, Uuid>,
+) -> Result<Vec<wf::LoopRegionDefinition>> {
+    let loop_ids: HashMap<_, _> = plan
+        .regions
+        .iter()
+        .map(|region| (region.name.clone(), region.loop_id.clone()))
+        .collect();
+
+    plan.regions
+        .iter()
+        .map(|region| {
+            let parent_loop_id = region
+                .parent_loop
+                .as_ref()
+                .map(|name| {
+                    loop_ids.get(name).cloned().ok_or_else(|| {
+                        anyhow!("Loop region `{}` has unknown parent `{name}`", region.name)
+                    })
+                })
+                .transpose()?;
+            let members = region
+                .members
+                .iter()
+                .map(|member| loop_member_to_proto(member, task_ids, &loop_ids))
+                .collect::<Result<_>>()?;
+            let entries = region
+                .entries
+                .iter()
+                .map(|entry| {
+                    Ok(wf::LoopEntryDefinition {
+                        from_task_id: task_ids
+                            .get(&entry.from_task)
+                            .ok_or_else(|| {
+                                anyhow!(
+                                    "Loop entry references unknown source Task `{}`",
+                                    entry.from_task
+                                )
+                            })?
+                            .to_string(),
+                        to: Some(loop_member_to_proto(&entry.to, task_ids, &loop_ids)?),
+                        ordinal: entry.ordinal,
+                    })
+                })
+                .collect::<Result<_>>()?;
+            let exit_to = region
+                .exit_to
+                .as_ref()
+                .map(|member| loop_member_to_proto(member, task_ids, &loop_ids))
+                .transpose()?;
+            let exhausted_to = region
+                .exhausted_to
+                .as_ref()
+                .map(|member| loop_member_to_proto(member, task_ids, &loop_ids))
+                .transpose()?;
+            let legacy_control_task_id = region
+                .legacy_producer
+                .as_ref()
+                .map(|name| {
+                    task_ids.get(name).map(Uuid::to_string).ok_or_else(|| {
+                        anyhow!("Loop legacy producer references unknown Task `{name}`")
+                    })
+                })
+                .transpose()?;
+
+            Ok(wf::LoopRegionDefinition {
+                loop_id: region.loop_id.clone(),
+                name: region.name.clone(),
+                parent_loop_id,
+                members,
+                entries,
+                max_iterations: region.max_iterations,
+                exit_to,
+                exhausted_to,
+                legacy_control_task_id,
+            })
+        })
+        .collect()
 }
 
 /// Validate capture declarations against the published definition model. A
@@ -98,6 +574,7 @@ const DEFAULT_MAX_ATTEMPTS: u32 = 3;
 fn group_to_proto_tasks(
     group: &ParsedTaskGroup,
     workflow_id: Uuid,
+    direct_owner_by_task: &HashMap<String, String>,
 ) -> Result<Vec<wf::TaskDefinition>> {
     group
         .tasks
@@ -197,24 +674,24 @@ fn group_to_proto_tasks(
                 })
                 .collect();
 
-            Ok(wf::TaskDefinition {
-                id: Uuid::new_v4().to_string(),
-                workflow_id: workflow_id.to_string(),
-                name: task.name.clone(),
-                // A DSL-authored task is always a RegularTask.
-                task_type: wf::TaskType::Regular as i32,
-                nix_expression_path: nix_expression_path.to_string(),
-                nix_args: task.args.clone(),
-                outputs: task.outputs.clone(),
-                inputs,
-                secrets: task.secrets.clone(),
-                max_attempts: task.max_attempts.unwrap_or(DEFAULT_MAX_ATTEMPTS),
-                input_sources,
-                timeout_secs: None,
-                emits,
-                routing_vars,
-                loop_participant: false,
-            })
+            Ok(wf::TaskDefinition { id: Uuid::new_v4().to_string(),
+            workflow_id: workflow_id.to_string(),
+            name: task.name.clone(),
+            // A DSL-authored task is always a RegularTask.
+            task_type: wf::TaskType::Regular as i32,
+            nix_expression_path: nix_expression_path.to_string(),
+            nix_args: task.args.clone(),
+            outputs: task.outputs.clone(),
+            inputs,
+            secrets: task.secrets.clone(),
+            max_attempts: task.max_attempts.unwrap_or(DEFAULT_MAX_ATTEMPTS),
+            input_sources,
+            timeout_secs: None,
+            emits,
+            routing_vars,
+            loop_participant: false,
+            direct_loop_id: direct_owner_by_task.get(&task.name).cloned(),
+        })
         })
         .collect()
 }
@@ -280,6 +757,9 @@ pub async fn parse_workflow_from_json_for_tenant(
     // check (`derive_workflow_id`), so the stamp and the admission recompute can
     // never drift apart.
     let workflow_uuid_v5 = derive_workflow_id(tenant, namespace, &parsed_workflow.slug);
+    // Canonical Loop-region identity and structural validation happens before
+    // generic task-group flattening can erase parentage or direct membership.
+    let loop_region_plan = plan_loop_regions(&parsed_workflow, workflow_uuid_v5)?;
 
     // Project the workflow-level `timeout` string onto `timeout_secs`. Malformed
     // durations fail registration before the deadline reaches the scheduler.
@@ -298,10 +778,9 @@ pub async fn parse_workflow_from_json_for_tenant(
         None => None,
     };
 
-    // Two-phase ingestion so an edge in one group can reference a task in
-    // another (e.g. a `mkLoop` body's whole-body exit fan-in into a downstream
-    // `judge` group): (1) build every group's tasks, then (2) resolve every
-    // group's edges against the now-complete task set, then (3) seal **once**.
+    // Two-phase generic edge ingestion lets an ordinary edge in one group
+    // reference a Task in another: (1) build every group's Tasks, (2) resolve
+    // group edges against the complete Task set, then (3) seal exactly once.
     //
     // Phase 1: build all proto tasks across all groups. `name_to_id` maps a task
     // name to its freshly-minted id for edge resolution; `group_task_ids` keeps
@@ -310,7 +789,11 @@ pub async fn parse_workflow_from_json_for_tenant(
     let mut name_to_id: HashMap<String, Uuid> = HashMap::new();
     let mut group_task_ids: Vec<Vec<Uuid>> = Vec::with_capacity(parsed_workflow.tasks.len());
     for parsed_task_group in &parsed_workflow.tasks {
-        let mut tasks = group_to_proto_tasks(parsed_task_group, workflow_uuid_v5)?;
+        let mut tasks = group_to_proto_tasks(
+            parsed_task_group,
+            workflow_uuid_v5,
+            &loop_region_plan.direct_owner_by_task,
+        )?;
         // Per-task `timeout` strings (1:1 with the parsed task list by index).
         for (i, parsed_task) in parsed_task_group.tasks.iter().enumerate() {
             if let Some(raw) = parsed_task.timeout.as_ref() {
@@ -326,9 +809,9 @@ pub async fn parse_workflow_from_json_for_tenant(
             }
         }
 
-        // Stamp `loop_participant` on every task that is a source of a
-        // `kind = loop` edge — the graph-less task-manager reads loop-ness
-        // task-locally on a park turn.
+        // Legacy hand-authored `kind = loop` edges continue stamping
+        // `loop_participant`. Canonical Loop regions emit no such edges and
+        // carry direct ownership separately.
         let loop_source_names: std::collections::HashSet<&str> = parsed_task_group
             .edges
             .iter()
@@ -352,6 +835,7 @@ pub async fn parse_workflow_from_json_for_tenant(
         group_task_ids.push(task_ids);
         proto_tasks.extend(tasks);
     }
+    let loop_regions = project_loop_regions(&loop_region_plan, &name_to_id)?;
 
     // Sentinel start/end node ids and the graph node set.
     let start_id = Uuid::new_v4();
@@ -456,6 +940,7 @@ pub async fn parse_workflow_from_json_for_tenant(
         captures: Vec::new(),
         timeout_secs,
         tags: parsed_workflow.tags.clone(),
+        loop_regions,
     };
 
     // Phase 3: seal once over the proto model — close orphans against start/end.
@@ -469,17 +954,13 @@ pub async fn parse_workflow_from_json_for_tenant(
     //     invariant that makes the enqueue-time stamping total.
     apply_signal_resolution(&mut def)?;
 
-    // (5) Predicate-gate dominator check: every `PredicateHolds` gate references
-    //     a routing variable; ordinarily the producing task must dominate every
-    //     source of the consuming edge. The reserved loop-control path instead
-    //     relies on park-fire and SCC teardown for sources in the producer's
-    //     loop body.
+    // (5) Predicate-gate dominator check. Ordinary routing gates require their
+    // producer to dominate the consuming edge. The legacy SCC/ring
+    // compatibility path retains its reserved `loop_control` exception.
     validate_predicate_gate_dominators_proto(&parsed_workflow, &def, &name_to_id)?;
 
-    // (6) Loop-terminability check: every loop body (the `kind = loop` SCC) must
-    //     be exitable via a `loop_control`-gated edge. This asserts a loop is
-    //     *terminable*; it does not reject cycles (the deliberate
-    //     no-load-time-cycle-rejection stance is preserved).
+    // (6) Legacy ring terminability. Canonical Loop regions have no
+    // `kind = loop` edges and therefore do not enter this compatibility check.
     if let Err(v) =
         definition_graph::validate_loop_terminability(def.task_graph.as_ref().expect("graph"))
     {

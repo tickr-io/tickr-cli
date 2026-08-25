@@ -9,6 +9,7 @@
 //! and every input-source shape at once, so the aggregate round-trips whole.
 
 use prost::Message;
+use tickr_proto::runnable as rp;
 use tickr_proto::workflow as wf;
 
 /// Encode a message and decode the bytes back into a fresh value of the same
@@ -231,6 +232,7 @@ fn task_definition_round_trips_with_every_field_populated() {
             var_type: Some("string".to_string()),
         }],
         loop_participant: true,
+        direct_loop_id: None,
     };
     assert_eq!(original, round_trip(&original));
 }
@@ -341,6 +343,7 @@ fn full_workflow_definition_round_trips_including_loop_gate_capture_routing() {
             var_type: Some("string".to_string()),
         }],
         loop_participant: true,
+        direct_loop_id: None,
     };
 
     let mut tags = std::collections::HashMap::new();
@@ -461,7 +464,100 @@ fn full_workflow_definition_round_trips_including_loop_gate_capture_routing() {
         }],
         timeout_secs: Some(3600),
         tags,
+        loop_regions: Vec::new(),
     };
 
     assert_eq!(original, round_trip(&original));
+}
+
+#[test]
+fn canonical_loop_regions_round_trip_and_decode_absent_fields() {
+    let workflow_id = uuid();
+    let loop_id = uuid();
+    let child_loop_id = uuid();
+    let task_id = uuid();
+    let task = wf::TaskDefinition {
+        id: task_id.clone(),
+        workflow_id: workflow_id.clone(),
+        name: "inspect".to_string(),
+        direct_loop_id: Some(loop_id.clone()),
+        ..Default::default()
+    };
+    let child = wf::LoopRegionDefinition {
+        loop_id: child_loop_id.clone(),
+        name: "child".to_string(),
+        parent_loop_id: Some(loop_id.clone()),
+        members: vec![wf::LoopMember {
+            member: Some(wf::loop_member::Member::TaskId(task_id.clone())),
+        }],
+        entries: Vec::new(),
+        max_iterations: 5,
+        exit_to: None,
+        exhausted_to: None,
+        legacy_control_task_id: None,
+    };
+    let root = wf::LoopRegionDefinition {
+        loop_id: loop_id.clone(),
+        name: "root".to_string(),
+        parent_loop_id: None,
+        members: vec![
+            wf::LoopMember {
+                member: Some(wf::loop_member::Member::TaskId(task_id.clone())),
+            },
+            wf::LoopMember {
+                member: Some(wf::loop_member::Member::ChildLoopId(child_loop_id)),
+            },
+        ],
+        entries: vec![wf::LoopEntryDefinition {
+            from_task_id: uuid(),
+            to: Some(wf::LoopMember {
+                member: Some(wf::loop_member::Member::TaskId(task_id)),
+            }),
+            ordinal: 0,
+        }],
+        max_iterations: 10,
+        exit_to: Some(wf::LoopMember {
+            member: Some(wf::loop_member::Member::TaskId(uuid())),
+        }),
+        exhausted_to: None,
+        legacy_control_task_id: None,
+    };
+    let definition = wf::WorkflowDefinition {
+        id: workflow_id,
+        tasks: vec![task.clone()],
+        loop_regions: vec![root.clone(), child.clone()],
+        ..Default::default()
+    };
+    assert_eq!(definition, round_trip(&definition));
+
+    let runnable = rp::RunnableProjection {
+        tasks: vec![task],
+        graph: None,
+        workflow_version: 7,
+        loop_regions: vec![root, child],
+    };
+    assert_eq!(runnable, round_trip(&runnable));
+
+    let mut legacy_definition = serde_json::to_value(&definition).expect("definition JSON");
+    legacy_definition
+        .as_object_mut()
+        .expect("definition object")
+        .remove("loop_regions");
+    legacy_definition["tasks"][0]
+        .as_object_mut()
+        .expect("Task object")
+        .remove("direct_loop_id");
+    let decoded_definition: wf::WorkflowDefinition =
+        serde_json::from_value(legacy_definition).expect("legacy definition JSON decodes");
+    assert!(decoded_definition.loop_regions.is_empty());
+    assert!(decoded_definition.tasks[0].direct_loop_id.is_none());
+
+    let mut legacy_runnable = serde_json::to_value(&runnable).expect("runnable JSON");
+    legacy_runnable
+        .as_object_mut()
+        .expect("runnable object")
+        .remove("loop_regions");
+    let decoded_runnable: rp::RunnableProjection =
+        serde_json::from_value(legacy_runnable).expect("legacy runnable JSON decodes");
+    assert!(decoded_runnable.loop_regions.is_empty());
 }
