@@ -2178,6 +2178,40 @@ mod tests {
     }
 
     #[test]
+    fn stale_loop_execution_cancellation_does_not_kill_replacement_turn() {
+        let mut state = CancelState::default();
+        let task_instance_id = Uuid::new_v4();
+        let activation_id = Uuid::new_v4();
+
+        let mut stale_claim = cancellation_claim("executor-a");
+        stale_claim.dispatch_key = format!("dispatch.{task_instance_id}.{activation_id}.1");
+        let mut replacement_claim = stale_claim.clone();
+        replacement_claim.dispatch_key = format!("dispatch.{task_instance_id}.{activation_id}.2");
+
+        let replacement_token = CancellationToken::new();
+        let (_completion, receiver) = watch::channel(None);
+        assert!(!state.register_or_skip(&replacement_claim, replacement_token.clone(), receiver,));
+
+        assert!(
+            state
+                .notify_owner(&cancellation_fence(&stale_claim))
+                .is_none(),
+            "a stale iteration has no matching process registration"
+        );
+        assert!(
+            !replacement_token.is_cancelled(),
+            "stale cleanup cannot kill the replacement iteration"
+        );
+        assert!(
+            state
+                .notify_owner(&cancellation_fence(&replacement_claim))
+                .is_some(),
+            "the exact replacement coordinate still resolves"
+        );
+        assert!(replacement_token.is_cancelled());
+    }
+
+    #[test]
     fn committed_fence_catches_a_claim_before_spawn() {
         let mut state = CancelState::default();
         let claim = cancellation_claim("executor-a");

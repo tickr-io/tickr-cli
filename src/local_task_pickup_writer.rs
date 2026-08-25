@@ -241,6 +241,9 @@ impl LocalTaskPickupWriter {
                 let workflow_instance_id = task
                     .as_ref()
                     .map(|task| task.workflow_instance_id.to_string());
+                let execution_coordinate = task
+                    .as_ref()
+                    .map(|task| loop_execution_coordinate(task.loop_execution_context.as_ref()));
                 let result = self
                     .repository
                     .stage_task_dispatch(
@@ -248,6 +251,7 @@ impl LocalTaskPickupWriter {
                         &payload,
                         task_instance_id.as_deref(),
                         workflow_instance_id.as_deref(),
+                        execution_coordinate.as_deref(),
                         pickup_now(),
                     )
                     .await
@@ -455,12 +459,15 @@ impl LocalTaskPickupWriter {
                 now,
                 response,
             } => {
+                let execution_coordinate =
+                    loop_execution_coordinate(request.loop_execution_context.as_ref());
                 let result = self
                     .repository
                     .commit_task_cancellation_fence(
                         &acknowledgement_identity,
                         &request.task_instance_id.to_string(),
                         &request.workflow_instance_id.to_string(),
+                        &execution_coordinate,
                         now,
                     )
                     .await
@@ -907,6 +914,15 @@ fn dispatch_key(payload: &[u8]) -> String {
     format!("task-dispatch-v1:{:x}", Sha256::digest(payload))
 }
 
+fn loop_execution_coordinate(context: Option<&LoopExecutionContext>) -> String {
+    context.map_or_else(String::new, |context| {
+        format!(
+            "{}:{}:{}",
+            context.loop_id, context.activation_id, context.iteration
+        )
+    })
+}
+
 fn local_claim(claim: TaskPickupClaim) -> LocalPickupClaim {
     LocalPickupClaim {
         dispatch_key: claim.dispatch_key,
@@ -993,6 +1009,9 @@ fn repository_cancellation_fence(fence: &LocalCancellationFence) -> TaskCancella
         acknowledgement_identity: fence.acknowledgement_identity.clone(),
         task_instance_id: fence.request.task_instance_id.to_string(),
         workflow_instance_id: fence.request.workflow_instance_id.to_string(),
+        execution_coordinate: loop_execution_coordinate(
+            fence.request.loop_execution_context.as_ref(),
+        ),
         dispatch_key: fence.dispatch_key.clone(),
         pickup_generation: fence.pickup_generation,
         owner: fence.owner.clone(),
@@ -1049,6 +1068,11 @@ fn cancellation_request(fence: &TaskCancellationFence) -> WriterResult<CancelReq
     };
     if parts.next().is_some() {
         return Err("stored cancellation acknowledgement identity is invalid".to_owned());
+    }
+    if fence.execution_coordinate != loop_execution_coordinate(loop_execution_context.as_ref()) {
+        return Err(
+            "stored cancellation execution coordinate conflicts with acknowledgement".to_owned(),
+        );
     }
     Ok(CancelRequest {
         task_instance_id,
@@ -2168,6 +2192,70 @@ mod tests {
         );
         assert_eq!(launch_count(&launch_log), 1);
         restart.stop().await;
+    }
+
+    #[tokio::test]
+    async fn stale_loop_execution_local_cancellation_fences_only_received_coordinate() {
+        let temp = TempDir::new().unwrap();
+        let repository = open_repository(&temp).await;
+        let runtime = WriterRuntime::normal(repository.clone());
+        let mut stale = valid_task();
+        let loop_id = new_pickup_identity();
+        let activation_id = new_pickup_identity();
+        stale.loop_execution_context = Some(LoopExecutionContext {
+            loop_id,
+            activation_id,
+            iteration: NonZeroU32::new(1).unwrap(),
+        });
+        stale.active_loop_targets = vec![tickr_executor::wire::ActiveLoopTarget {
+            name: "review".to_owned(),
+            loop_id,
+            activation_id,
+        }];
+        let mut replacement = stale.clone();
+        replacement.loop_execution_context = Some(LoopExecutionContext {
+            loop_id,
+            activation_id,
+            iteration: NonZeroU32::new(2).unwrap(),
+        });
+
+        let (stale_dispatch_key, stale_inserted) = runtime
+            .client
+            .stage_dispatch(&encode_dispatch(&stale))
+            .await
+            .unwrap();
+        let (replacement_dispatch_key, replacement_inserted) = runtime
+            .client
+            .stage_dispatch(&encode_dispatch(&replacement))
+            .await
+            .unwrap();
+        assert!(stale_inserted && replacement_inserted);
+        assert_ne!(stale_dispatch_key, replacement_dispatch_key);
+
+        let stale_request = cancel_request(&stale);
+        let stale_context = stale_request.loop_execution_context.unwrap();
+        let acknowledgement_identity = format!(
+            "cancel-task-ack-v1:{}:{}:{}:{}:{}",
+            stale_request.workflow_instance_id,
+            stale_request.task_instance_id,
+            stale_context.loop_id,
+            stale_context.activation_id,
+            stale_context.iteration
+        );
+        let fence = runtime
+            .client
+            .commit_cancellation_fence(&acknowledgement_identity, stale_request, pickup_now())
+            .await
+            .unwrap();
+        assert_eq!(
+            fence.dispatch_key.as_deref(),
+            Some(stale_dispatch_key.as_str())
+        );
+
+        let (replacement_claim, _) = claim_without_spawn(&runtime.client, &replacement).await;
+        assert_eq!(replacement_claim.dispatch_key, replacement_dispatch_key);
+
+        runtime.stop().await;
     }
 
     #[tokio::test]

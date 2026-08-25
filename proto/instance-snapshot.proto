@@ -14,6 +14,8 @@ syntax = "proto3";
 // identical across the live and archived read paths by construction.
 package tickr.instance;
 
+import "workflow-definition.proto";
+
 // The instance snapshot — see the file header. `storage` names which store
 // answered (`live` / `archived`); everything else is identical across the two
 // read paths.
@@ -66,6 +68,9 @@ message InstanceSnapshot {
   // `available` for instances materialized with lifetime retention;
   // `not_retained` for legacy instances whose boundaries cannot be proven.
   string lifetime_evidence_availability = 26;
+  // Bounded first-class Loop facts. Live and archived detail responses carry
+  // this exact shape; terminal archive storage retains the unbounded form.
+  LoopHistory loop_history = 27;
 }
 
 // One recorded transition, flattened for the wire: state names verbatim (Rust
@@ -307,6 +312,90 @@ message PatchOpView {
   repeated string targets = 5;
 }
 
+// First-class Loop facts shared by live snapshots, archived snapshots, and
+// cursor-paginated history pages. Definitions retain authored ordering;
+// history records are newest-first when projected for read.
+message LoopHistory {
+  repeated tickr.workflow.LoopRegionDefinition definitions = 1;
+  repeated LoopActivationSummary activations = 2;
+  repeated LoopTurnRecord turns = 3;
+  repeated IgnoredLoopExecutionEvent ignored_events = 4;
+  repeated LoopCommandOutcome command_outcomes = 5;
+  bool activations_truncated = 6;
+  bool records_truncated = 7;
+}
+
+message LoopActivationSummary {
+  string loop_id = 1;
+  string name = 2;
+  string activation_id = 3;
+  optional string parent_activation_id = 4;
+  optional string replaces_activation_id = 5;
+  optional string replaced_by_activation_id = 6;
+  string entry_member_id = 7;
+  string current_member_id = 8;
+  uint32 iteration = 9;
+  uint32 max_iterations = 10;
+  string state = 11;
+  optional string failure_reason = 12;
+  optional string terminal_provenance = 13;
+  optional string current_child_activation_id = 14;
+  string started_at = 15;
+  optional string ended_at = 16;
+}
+
+message LoopTurnRecord {
+  string turn_id = 1;
+  string completion_id = 2;
+  string loop_id = 3;
+  string activation_id = 4;
+  optional string parent_activation_id = 5;
+  uint32 iteration = 6;
+  string member_id = 7;
+  string member_kind = 8;
+  string task_instance_id = 9;
+  uint32 attempt = 10;
+  string started_at = 11;
+  string ended_at = 12;
+  string outcome = 13;
+  string emitted_control = 14;
+}
+
+message LoopExecutionCoordinate {
+  string loop_id = 1;
+  string activation_id = 2;
+  uint32 iteration = 3;
+}
+
+message IgnoredLoopExecutionEvent {
+  string audit_id = 1;
+  string task_instance_id = 2;
+  string event_kind = 3;
+  LoopExecutionCoordinate received = 4;
+  LoopExecutionCoordinate current = 5;
+  string reason = 6;
+  string received_at = 7;
+}
+
+message LoopCommandOutcome {
+  string idempotency_key = 1;
+  string requested_loop_id = 2;
+  string expected_activation_id = 3;
+  string command = 4;
+  string status = 5;
+  string command_id = 6;
+  string loop_id = 7;
+  string activation_id = 8;
+  string activation_state = 9;
+  optional string reason = 10;
+}
+
+message LoopHistoryPage {
+  LoopHistory history = 1;
+  string storage = 2;
+  optional string next_cursor = 3;
+}
+
 // The archive-grade projection: the deliberate allowlist projection of a
 // **terminal** workflow instance, persisted to the tenant's own store. It is
 // the InstanceSnapshot's content mold minus the read-time `storage` indicator —
@@ -345,6 +434,7 @@ message ArchivedInstance {
   string workflow_instance_code = 23;
   map<uint32, InstanceVersionClosure> version_closures = 24;
   string lifetime_evidence_availability = 25;
+  LoopHistory loop_history = 26;
 }
 
 // The slim archive read row for the instances list — the fields the list view

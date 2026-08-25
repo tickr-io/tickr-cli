@@ -281,18 +281,37 @@ pub fn mint_replay_seed(
     resume_from: Option<Vec<Uuid>>,
     signal_id: Uuid,
 ) -> Result<(sp::ReplaySeed, FireabilityReport), ReplayReject> {
-    // The default frontier (omitted `resume_from`) is every `Grounded(Failed)`
-    // HyperNode.
+    mint_replay_seed_with_loop_regions(
+        workflow_id,
+        source_instance_id,
+        graph,
+        seeded_tasks,
+        Vec::new(),
+        workflow_version,
+        resume_from,
+        signal_id,
+    )
+}
+
+pub fn mint_replay_seed_with_loop_regions(
+    workflow_id: Uuid,
+    source_instance_id: Uuid,
+    graph: &rp::RunnableGraph,
+    seeded_tasks: Vec<wf::TaskDefinition>,
+    loop_regions: Vec<wf::LoopRegionDefinition>,
+    workflow_version: i64,
+    resume_from: Option<Vec<Uuid>>,
+    signal_id: Uuid,
+) -> Result<(sp::ReplaySeed, FireabilityReport), ReplayReject> {
+    // The default frontier for an omitted `resume_from` is every
+    // `Grounded(Failed)` HyperNode.
     let resume_from = match resume_from {
-        Some(rf) if !rf.is_empty() => rf,
+        Some(frontier) if !frontier.is_empty() => frontier,
         _ => default_resume_from(graph),
     };
 
     let report = validate_fireability(graph, &resume_from)?;
     let (seeded_graph, pre_grounded) = build_seeded_graph(graph, &resume_from);
-
-    // The seed uses the published Signal contract and shared runnable graph and
-    // task-spec messages.
     let seed = sp::ReplaySeed {
         replay_instance_id: replay_instance_id(workflow_id, source_instance_id, signal_id)
             .to_string(),
@@ -300,6 +319,7 @@ pub fn mint_replay_seed(
         seeded_graph: Some(seeded_graph),
         seeded_tasks,
         workflow_version,
+        loop_regions,
     };
     Ok((seed, report))
 }
@@ -942,5 +962,41 @@ mod tests {
         // (3) The replayed loop task retains the participant marker consumed
         // by the loop scheduler.
         assert!(rehydrated_poll.loop_participant);
+    }
+    #[test]
+    fn loop_archive_replay_preserves_regions_without_activation_state() {
+        let task = Uuid::new_v4();
+        let start = Uuid::new_v4();
+        let end = Uuid::new_v4();
+        let graph = runnable_graph(
+            &[(task, FAILED)],
+            &[(vec![start], vec![task]), (vec![task], vec![end])],
+            start,
+            end,
+        );
+        let region = wf::LoopRegionDefinition {
+            loop_id: Uuid::new_v4().to_string(),
+            name: "review".to_owned(),
+            members: vec![wf::LoopMember {
+                member: Some(wf::loop_member::Member::TaskId(task.to_string())),
+            }],
+            max_iterations: 10,
+            ..Default::default()
+        };
+        let (seed, _) = mint_replay_seed_with_loop_regions(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            &graph,
+            Vec::new(),
+            vec![region.clone()],
+            7,
+            None,
+            Uuid::new_v4(),
+        )
+        .unwrap();
+        assert_eq!(seed.loop_regions, vec![region]);
+        let encoded = serde_json::to_value(&seed).unwrap();
+        let decoded: sp::ReplaySeed = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.loop_regions, seed.loop_regions);
     }
 }

@@ -1837,6 +1837,33 @@ components:
       - id
       - code
       type: object
+    IgnoredLoopExecutionEventDoc:
+      properties:
+        audit_id:
+          type: string
+        current:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/LoopExecutionCoordinateDoc'
+        event_kind:
+          type: string
+        reason:
+          type: string
+        received:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/LoopExecutionCoordinateDoc'
+        received_at:
+          type: string
+        task_instance_id:
+          type: string
+      required:
+      - audit_id
+      - task_instance_id
+      - event_kind
+      - reason
+      - received_at
+      type: object
     InputSourceViewDoc:
       properties:
         gate_edge_id:
@@ -1903,6 +1930,10 @@ components:
           type:
           - string
           - 'null'
+        loop_history:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/LoopHistory'
         name:
           type: string
         routing_variables:
@@ -2032,6 +2063,355 @@ components:
       - resulting_version
       - applied_at
       - task_transition_boundaries
+      type: object
+    LoopActivationSummaryDoc:
+      properties:
+        activation_id:
+          type: string
+        current_child_activation_id:
+          type:
+          - string
+          - 'null'
+        current_member_id:
+          type: string
+        ended_at:
+          type:
+          - string
+          - 'null'
+        entry_member_id:
+          type: string
+        failure_reason:
+          type:
+          - string
+          - 'null'
+        iteration:
+          format: int32
+          minimum: 0
+          type: integer
+        loop_id:
+          type: string
+        max_iterations:
+          format: int32
+          minimum: 0
+          type: integer
+        name:
+          type: string
+        parent_activation_id:
+          type:
+          - string
+          - 'null'
+        replaced_by_activation_id:
+          type:
+          - string
+          - 'null'
+        replaces_activation_id:
+          type:
+          - string
+          - 'null'
+        started_at:
+          type: string
+        state:
+          type: string
+        terminal_provenance:
+          type:
+          - string
+          - 'null'
+      required:
+      - loop_id
+      - name
+      - activation_id
+      - entry_member_id
+      - current_member_id
+      - iteration
+      - max_iterations
+      - state
+      - started_at
+      type: object
+    LoopCommandOutcomeDoc:
+      properties:
+        activation_id:
+          type: string
+        activation_state:
+          type: string
+        command:
+          type: string
+        command_id:
+          type: string
+        expected_activation_id:
+          type: string
+        idempotency_key:
+          type: string
+        loop_id:
+          type: string
+        reason:
+          type:
+          - string
+          - 'null'
+        requested_loop_id:
+          type: string
+        status:
+          type: string
+      required:
+      - idempotency_key
+      - requested_loop_id
+      - expected_activation_id
+      - command
+      - status
+      - command_id
+      - loop_id
+      - activation_id
+      - activation_state
+      type: object
+    LoopControlActivationState:
+      enum:
+      - running
+      - succeeded
+      - failed
+      - exhausted
+      - cancelled
+      type: string
+    LoopControlBody:
+      additionalProperties: false
+      properties:
+        command:
+          $ref: '#/components/schemas/LoopControlCommandBody'
+        expected_activation_id:
+          format: uuid
+          type: string
+      required:
+      - expected_activation_id
+      - command
+      type: object
+    LoopControlCommandBody:
+      enum:
+      - done
+      - fail
+      - cancel
+      type: string
+    LoopControlErrorCode:
+      enum:
+      - invalid_request
+      - loop_not_found
+      - stale_activation
+      - idempotency_conflict
+      type: string
+    LoopControlErrorResponse:
+      properties:
+        error:
+          $ref: '#/components/schemas/LoopControlErrorCode'
+        message:
+          type: string
+      required:
+      - error
+      - message
+      type: object
+    LoopControlResponseStatus:
+      enum:
+      - applied
+      - deduplicated
+      - ignored
+      type: string
+    LoopControlResult:
+      properties:
+        activation_id:
+          format: uuid
+          type: string
+        activation_state:
+          $ref: '#/components/schemas/LoopControlActivationState'
+        command_id:
+          format: uuid
+          type: string
+        loop_id:
+          format: uuid
+          type: string
+        reason:
+          type:
+          - string
+          - 'null'
+        status:
+          $ref: '#/components/schemas/LoopControlResponseStatus'
+      required:
+      - status
+      - command_id
+      - loop_id
+      - activation_id
+      - activation_state
+      type: object
+    LoopEntryDefinitionDoc:
+      properties:
+        from_task_id:
+          type: string
+        ordinal:
+          format: int32
+          minimum: 0
+          type: integer
+        to:
+          $ref: '#/components/schemas/LoopMemberDoc'
+      required:
+      - from_task_id
+      - to
+      - ordinal
+      type: object
+    LoopExecutionCoordinateDoc:
+      properties:
+        activation_id:
+          type: string
+        iteration:
+          format: int32
+          minimum: 0
+          type: integer
+        loop_id:
+          type: string
+      required:
+      - loop_id
+      - activation_id
+      - iteration
+      type: object
+    LoopHistory:
+      properties:
+        activations:
+          items:
+            $ref: '#/components/schemas/LoopActivationSummaryDoc'
+          type: array
+        activations_truncated:
+          type: boolean
+        command_outcomes:
+          items:
+            $ref: '#/components/schemas/LoopCommandOutcomeDoc'
+          type: array
+        definitions:
+          items:
+            $ref: '#/components/schemas/LoopRegionDefinitionDoc'
+          type: array
+        ignored_events:
+          items:
+            $ref: '#/components/schemas/IgnoredLoopExecutionEventDoc'
+          type: array
+        records_truncated:
+          type: boolean
+        turns:
+          items:
+            $ref: '#/components/schemas/LoopTurnRecordDoc'
+          type: array
+      required:
+      - definitions
+      - activations
+      - turns
+      - ignored_events
+      - command_outcomes
+      - activations_truncated
+      - records_truncated
+      type: object
+    LoopHistoryPage:
+      properties:
+        history:
+          $ref: '#/components/schemas/LoopHistory'
+        next_cursor:
+          type:
+          - string
+          - 'null'
+        storage:
+          type: string
+      required:
+      - history
+      - storage
+      type: object
+    LoopMemberDoc:
+      properties:
+        member: {}
+      required:
+      - member
+      type: object
+    LoopRegionDefinitionDoc:
+      properties:
+        entries:
+          items:
+            $ref: '#/components/schemas/LoopEntryDefinitionDoc'
+          type: array
+        exhausted_to:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/LoopMemberDoc'
+        exit_to:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/LoopMemberDoc'
+        legacy_control_task_id:
+          type: string
+        loop_id:
+          type: string
+        max_iterations:
+          format: int64
+          minimum: 0
+          type: integer
+        members:
+          items:
+            $ref: '#/components/schemas/LoopMemberDoc'
+          type: array
+        name:
+          type: string
+        parent_loop_id:
+          type:
+          - string
+          - 'null'
+      required:
+      - loop_id
+      - name
+      - members
+      - entries
+      - max_iterations
+      - legacy_control_task_id
+      type: object
+    LoopTurnRecordDoc:
+      properties:
+        activation_id:
+          type: string
+        attempt:
+          format: int32
+          minimum: 0
+          type: integer
+        completion_id:
+          type: string
+        emitted_control:
+          type: string
+        ended_at:
+          type: string
+        iteration:
+          format: int32
+          minimum: 0
+          type: integer
+        loop_id:
+          type: string
+        member_id:
+          type: string
+        member_kind:
+          type: string
+        outcome:
+          type: string
+        parent_activation_id:
+          type:
+          - string
+          - 'null'
+        started_at:
+          type: string
+        task_instance_id:
+          type: string
+        turn_id:
+          type: string
+      required:
+      - turn_id
+      - completion_id
+      - loop_id
+      - activation_id
+      - iteration
+      - member_id
+      - member_kind
+      - task_instance_id
+      - attempt
+      - started_at
+      - ended_at
+      - outcome
+      - emitted_control
       type: object
     NormalizedEvent:
       properties:
@@ -3953,6 +4333,47 @@ paths:
         '503':
           description: Public API contract.
       summary: List Workflow-instance Event history
+  /api/workflows/instances/{id}/loops/history:
+    get:
+      operationId: get_loop_history_handler
+      parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          format: uuid
+          type: string
+      - description: Public API contract.
+        in: query
+        name: cursor
+        required: false
+        schema:
+          format: uuid
+          type: string
+      - description: Public API contract.
+        in: query
+        name: limit
+        required: false
+        schema:
+          format: int32
+          minimum: 0
+          type: integer
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoopHistoryPage'
+          description: Public API contract.
+        '400':
+          description: Public API contract.
+        '404':
+          description: Public API contract.
+        '500':
+          description: Public API contract.
+        '503':
+          description: Public API contract.
+      summary: List Loop history
   /api/workflows/instances/{id}/patch:
     post:
       description: Public API contract.
@@ -4221,6 +4642,69 @@ paths:
         '503':
           description: Public API contract.
       summary: List Task-instance Event history
+  /api/workflows/instances/{instance}/loops/{name}/control:
+    post:
+      description: Public API contract.
+      operationId: loop_control_handler
+      parameters:
+      - description: Public API contract.
+        in: path
+        name: instance
+        required: true
+        schema:
+          format: uuid
+          type: string
+      - description: Public API contract.
+        in: path
+        name: name
+        required: true
+        schema:
+          type: string
+      - description: Public API contract.
+        in: header
+        name: Idempotency-Key
+        required: true
+        schema:
+          format: uuid
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoopControlBody'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoopControlResult'
+          description: Public API contract.
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoopControlErrorResponse'
+          description: Public API contract.
+        '404':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoopControlErrorResponse'
+          description: Public API contract.
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoopControlErrorResponse'
+          description: Public API contract.
+        '502':
+          description: Public API contract.
+        '503':
+          description: Public API contract.
+        '504':
+          description: Public API contract.
+      summary: Control a live Loop activation
   /api/workflows/register:
     post:
       description: Public API contract.

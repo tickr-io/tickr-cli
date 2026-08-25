@@ -154,6 +154,11 @@ pub fn archived_instance_from_projection(
             &union.lifetime_evidence_availability,
         ),
         workflow_instance_code: typed_operator_code("WI", &union.id)?,
+        loop_history: union
+            .loop_history
+            .as_ref()
+            .map(super::loop_history::bounded)
+            .transpose()?,
     })
 }
 
@@ -596,6 +601,7 @@ pub fn snapshot_from_archived(a: ip::ArchivedInstance, storage: &str) -> ip::Ins
             &a.lifetime_evidence_availability,
         ),
         workflow_instance_code: a.workflow_instance_code,
+        loop_history: a.loop_history,
     }
 }
 
@@ -673,5 +679,6 @@ pub fn assemble_union(
         lifetime_evidence_availability: normalized_lifetime_availability(
             &snap.lifetime_evidence_availability,
         ),
+        loop_history: snap.loop_history.clone(),
     }
 }

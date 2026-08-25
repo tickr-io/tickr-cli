@@ -1020,6 +1020,16 @@ impl TaskCancellationAckConsumer for NatsTaskCancellationAckConsumer {
     }
 }
 
+fn cancellation_ack_relay_message(payload: &[u8]) -> Option<ConductorRelayMessage> {
+    tc::CancelTaskAck::decode(payload).ok()?;
+    Some(ConductorRelayMessage {
+        entity_type: EntityType::CancelTaskAck as i32,
+        payload: payload.to_vec(),
+        tenant_id: None,
+        tenant_slug: None,
+    })
+}
+
 /// Drain executor cancel-acks off the durable queue and forward each onto the
 /// relay as a `CANCEL_TASK_ACK` envelope, **acking on forward** (the durability
 /// boundary is the conductor, same as `drain_task_events`). A relay blip leaves
@@ -1054,18 +1064,12 @@ pub async fn drain_cancel_acks(
                 None => break,
             },
         };
-        // Validate it decodes (as the published contract) before forwarding; a
-        // poison message is acked-and-dropped rather than redelivered forever.
-        if tc::CancelTaskAck::decode(&msg.payload[..]).is_err() {
+        // Validate before forwarding; poison messages are acknowledged and
+        // dropped rather than redelivered forever.
+        let Some(conductor_msg) = cancellation_ack_relay_message(&msg.payload) else {
             eprintln!("dropping undeserializable cancel-ack");
             let _ = msg.ack().await;
             continue;
-        }
-        let conductor_msg = ConductorRelayMessage {
-            entity_type: EntityType::CancelTaskAck as i32,
-            payload: msg.payload.to_vec(),
-            tenant_id: None,
-            tenant_slug: None,
         };
         match relay_tx.send(conductor_msg).await {
             Ok(()) => {
@@ -1105,18 +1109,12 @@ pub async fn drain_cancellation_ack_source(
                 }
             },
         };
-        if tc::CancelTaskAck::decode(delivery.payload()).is_err() {
+        let Some(conductor_msg) = cancellation_ack_relay_message(delivery.payload()) else {
             eprintln!("dropping undeserializable cancellation acknowledgement");
             if let Err(error) = delivery.complete().await {
                 eprintln!("failed to complete poison cancellation acknowledgement: {error}");
             }
             continue;
-        }
-        let conductor_msg = ConductorRelayMessage {
-            entity_type: EntityType::CancelTaskAck as i32,
-            payload: delivery.payload().to_vec(),
-            tenant_id: None,
-            tenant_slug: None,
         };
         if let Err(error) = relay_tx.send(conductor_msg).await {
             eprintln!(
@@ -4598,5 +4596,31 @@ mod lite_relay_tests {
 
         outage.cancel();
         server.abort();
+    }
+    #[test]
+    fn stale_loop_execution_ack_relay_preserves_exact_coordinate() {
+        let loop_execution_context = tc::LoopExecutionContext {
+            loop_id: Uuid::new_v4().to_string(),
+            activation_id: Uuid::new_v4().to_string(),
+            iteration: 1,
+        };
+        let acknowledgement = tc::CancelTaskAck {
+            task_instance_id: Uuid::new_v4().to_string(),
+            workflow_instance_id: Uuid::new_v4().to_string(),
+            outcome: tc::KillOutcome::Killed as i32,
+            loop_execution_context: Some(loop_execution_context.clone()),
+        }
+        .encode_to_vec();
+
+        let relayed = cancellation_ack_relay_message(&acknowledgement)
+            .expect("valid acknowledgement must relay");
+        assert_eq!(relayed.payload, acknowledgement);
+        let decoded = tc::CancelTaskAck::decode(relayed.payload.as_slice())
+            .expect("relayed acknowledgement decodes");
+        assert_eq!(
+            decoded.loop_execution_context,
+            Some(loop_execution_context),
+            "the relay must not infer or replace a stale execution coordinate"
+        );
     }
 }

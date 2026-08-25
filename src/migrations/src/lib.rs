@@ -98,6 +98,10 @@ pub const LOGICAL_MIGRATIONS: &[LogicalMigrationIdentity] = &[
         version: 15,
         name: "complete_activity_coverage",
     },
+    LogicalMigrationIdentity {
+        version: 16,
+        name: "loop_execution_cancellation_fences",
+    },
 ];
 
 struct PairedMigrationSet {

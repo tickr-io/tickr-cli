@@ -157,6 +157,7 @@ fn sample_archived_instance() -> ip::ArchivedInstance {
             },
         )]),
         lifetime_evidence_availability: "available".to_string(),
+        loop_history: None,
     }
 }
 

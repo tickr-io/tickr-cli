@@ -156,6 +156,9 @@ message ReplaySeed {
   // The pinned definition version, a birth-time identity/display fact — not
   // used to reconstruct the graph (the graph is carried whole above).
   int64 workflow_version = 5;
+  // Explicit region definitions from the archived runnable projection.
+  // Replays preserve definition history without resuming any activation.
+  repeated tickr.workflow.LoopRegionDefinition loop_regions = 6;
 }
 
 // Conductor -> server: a positive gate-predicate outcome. The server's handler

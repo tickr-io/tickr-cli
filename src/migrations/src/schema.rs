@@ -323,6 +323,12 @@ const COLUMNS: &[ColumnSpec] = &[
         Text,
         false
     ),
+    column!(
+        "local_task_cancellation_fences",
+        "execution_coordinate",
+        Text,
+        false
+    ),
     column!("local_task_cancellation_fences", "dispatch_key", Text, true),
     column!(
         "local_task_cancellation_fences",
@@ -361,6 +367,7 @@ const COLUMNS: &[ColumnSpec] = &[
     column!("local_task_dispatches", "pickup_generation", Integer, false),
     column!("local_task_dispatches", "task_instance_id", Text, true),
     column!("local_task_dispatches", "workflow_instance_id", Text, true),
+    column!("local_task_dispatches", "execution_coordinate", Text, false),
     column!("local_task_dispatches", "owner", Text, true),
     column!(
         "local_task_dispatches",
@@ -747,11 +754,19 @@ const UNIQUE_KEYS: &[KeySpec] = &[
     },
     KeySpec {
         table: "local_task_dispatches",
-        columns: &["task_instance_id", "workflow_instance_id"],
+        columns: &[
+            "task_instance_id",
+            "workflow_instance_id",
+            "execution_coordinate",
+        ],
     },
     KeySpec {
         table: "local_task_cancellation_fences",
-        columns: &["task_instance_id", "workflow_instance_id"],
+        columns: &[
+            "task_instance_id",
+            "workflow_instance_id",
+            "execution_coordinate",
+        ],
     },
     KeySpec {
         table: "local_task_event_outbox",

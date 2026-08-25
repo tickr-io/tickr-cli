@@ -19,7 +19,7 @@ use tickr_executor::{
         PendingLocalDispatch, SafeAttemptOutcomeHandoff, SafeLivenessDeadlineSource,
         SafePickupWriter, TerminalElection,
     },
-    wire::{decode_dispatch, encode_unhealthy_task_event, CancelRequest},
+    wire::{decode_dispatch, encode_unhealthy_task_event, CancelRequest, LoopExecutionContext},
 };
 use tickr_proto::{
     coord::{TaskDispatchFuture, TaskDispatchPublisher},
@@ -61,6 +61,24 @@ const DEFAULT_HARD_BYTES: u64 = 56 * 1024 * 1024;
 const DISPATCH_ACCOUNTED_BYTES: u64 = 192;
 const CLAIM_ACCOUNTED_BYTES: u64 = 384;
 const EVENT_ACCOUNTED_BYTES: u64 = 128;
+
+fn task_execution_key(
+    workflow_instance_id: uuid::Uuid,
+    task_instance_id: uuid::Uuid,
+    context: Option<&LoopExecutionContext>,
+) -> String {
+    match context {
+        Some(context) => format!(
+            "{}:{}:{}:{}:{}",
+            workflow_instance_id,
+            task_instance_id,
+            context.loop_id,
+            context.activation_id,
+            context.iteration
+        ),
+        None => format!("{workflow_instance_id}:{task_instance_id}"),
+    }
+}
 
 const REDIS_TASK_DISPATCH_COMMANDS: &[&str] = &[
     "EVAL",
@@ -769,7 +787,13 @@ impl RedisTaskDispatch {
         }
         let task_key = decode_dispatch(&encoded_dispatch)
             .ok()
-            .map(|task| format!("{}:{}", task.workflow_instance_id, task.task_instance_id))
+            .map(|task| {
+                task_execution_key(
+                    task.workflow_instance_id,
+                    task.task_instance_id,
+                    task.loop_execution_context.as_ref(),
+                )
+            })
             .unwrap_or_default();
         let generation = self.capability.guard_admission()?;
         let digest = digest_hex(&encoded_dispatch);
@@ -809,9 +833,10 @@ impl RedisTaskDispatch {
             return Err(RedisTaskDispatchError::InvalidOperation);
         }
         let generation = self.capability.guard_admission()?;
-        let task_key = format!(
-            "{}:{}",
-            request.workflow_instance_id, request.task_instance_id
+        let task_key = task_execution_key(
+            request.workflow_instance_id,
+            request.task_instance_id,
+            request.loop_execution_context.as_ref(),
         );
         let mutation = ScriptMutation::bind_cancellation(
             &self.keys,
@@ -2767,6 +2792,33 @@ mod tests {
         assert_eq!(
             digest_hex(TASK_DISPATCH_SCRIPT.as_bytes()),
             TASK_DISPATCH_SCRIPT_SHA256
+        );
+    }
+    #[test]
+    fn stale_loop_execution_uses_distinct_redis_task_keys() {
+        let workflow_instance_id = uuid::Uuid::new_v4();
+        let task_instance_id = uuid::Uuid::new_v4();
+        let loop_id = uuid::Uuid::new_v4();
+        let activation_id = uuid::Uuid::new_v4();
+        let stale = LoopExecutionContext {
+            loop_id,
+            activation_id,
+            iteration: std::num::NonZeroU32::new(1).unwrap(),
+        };
+        let replacement = LoopExecutionContext {
+            iteration: std::num::NonZeroU32::new(2).unwrap(),
+            ..stale
+        };
+
+        assert_ne!(
+            task_execution_key(workflow_instance_id, task_instance_id, Some(&stale)),
+            task_execution_key(workflow_instance_id, task_instance_id, Some(&replacement)),
+            "a stale cancellation must not resolve the replacement iteration"
+        );
+        assert_eq!(
+            task_execution_key(workflow_instance_id, task_instance_id, None),
+            format!("{workflow_instance_id}:{task_instance_id}"),
+            "non-Loop dispatch identities remain compatible"
         );
     }
 }

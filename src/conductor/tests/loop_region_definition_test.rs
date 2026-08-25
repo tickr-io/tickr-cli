@@ -288,6 +288,99 @@ async fn disjoint_depth_four_regions_lower_deterministically() {
     }));
 }
 
+#[tokio::test]
+async fn two_disjoint_loop_definition_registers_through_internal_seam() {
+    let review = region(
+        "review-loop",
+        &["review", "repair"],
+        vec![task_member("review"), task_member("repair")],
+        &[("draft", "review")],
+        Some(4),
+        Some("publish_review"),
+        None,
+    );
+    let issues = region(
+        "issues-loop",
+        &["inspect_issues", "repair_issues"],
+        vec![task_member("inspect_issues"), task_member("repair_issues")],
+        &[("plan", "inspect_issues")],
+        Some(3),
+        Some("publish_issues"),
+        None,
+    );
+    let definition = Parser::parse_workflow_from_json(
+        &workflow(
+            vec![review, issues],
+            &["draft", "plan", "publish_review", "publish_issues"],
+        ),
+        "default",
+    )
+    .await
+    .expect("two canonical Loop regions parse through the dormant internal seam");
+
+    assert_eq!(definition.loop_regions.len(), 2);
+    let review = definition
+        .loop_regions
+        .iter()
+        .find(|region| region.name == "review-loop")
+        .expect("review Loop region");
+    let issues = definition
+        .loop_regions
+        .iter()
+        .find(|region| region.name == "issues-loop")
+        .expect("issues Loop region");
+    assert_ne!(review.loop_id, issues.loop_id);
+    assert!(review.parent_loop_id.is_none());
+    assert!(issues.parent_loop_id.is_none());
+    assert_eq!(
+        review
+            .members
+            .iter()
+            .map(|member| member_name(&definition, member))
+            .collect::<Vec<_>>(),
+        ["review", "repair"]
+    );
+    assert_eq!(
+        issues
+            .members
+            .iter()
+            .map(|member| member_name(&definition, member))
+            .collect::<Vec<_>>(),
+        ["inspect_issues", "repair_issues"]
+    );
+
+    for (task_name, owner) in [
+        ("review", review),
+        ("repair", review),
+        ("inspect_issues", issues),
+        ("repair_issues", issues),
+    ] {
+        let task = definition
+            .tasks
+            .iter()
+            .find(|task| task.name == task_name)
+            .expect("direct Loop Task");
+        assert_eq!(task.direct_loop_id.as_deref(), Some(owner.loop_id.as_str()));
+        assert!(!task.loop_participant);
+        assert!(task
+            .routing_vars
+            .iter()
+            .all(|variable| variable.name != "loop_control"));
+    }
+    let graph = definition.task_graph.as_ref().expect("definition graph");
+    assert!(graph
+        .edges
+        .iter()
+        .all(|edge| edge.kind != wf::EdgeKind::Loop as i32));
+    assert!(graph.edges.iter().flat_map(|edge| &edge.gates).all(|gate| {
+        !matches!(
+            &gate.kind,
+            Some(wf::gate::Kind::PredicateHolds(predicate))
+                if predicate.routing_var == "loop_control"
+        )
+    }));
+}
+
 fn nested_chain(depth: usize, max_depth: usize) -> (Value, Vec<String>) {
     let name = format!("level-{depth}");
     if depth == max_depth {

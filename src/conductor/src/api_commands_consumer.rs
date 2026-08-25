@@ -493,6 +493,7 @@ async fn handle(state: &impl ApiCommandDispatchState, payload: &[u8]) -> api::Ap
         Some(api::api_command_request::Body::Patch(req)) => dispatch_patch(state, req).await,
         Some(api::api_command_request::Body::Replay(req)) => dispatch_replay(state, req).await,
         Some(api::api_command_request::Body::Ping(_)) => dispatch_ping(),
+        Some(api::api_command_request::Body::LoopControl(req)) => dispatch_loop_control(req),
         Some(api::api_command_request::Body::CompactionRedrive(req)) => {
             dispatch_compaction_redrive(state, req).await
         }
@@ -505,6 +506,53 @@ async fn handle(state: &impl ApiCommandDispatchState, payload: &[u8]) -> api::Ap
 /// distributed subscriber above calls the same path before publishing to NATS.
 pub async fn handle_local_request(state: &impl ApiCommandDispatchState, payload: &[u8]) -> Vec<u8> {
     handle(state, payload).await.encode_to_vec()
+}
+
+/// Validate the dormant Loop-control command family at the Conductor writer
+/// boundary. The production relay arm remains closed until the integrated
+/// Loop-region capability cutover; recognizing the typed command here proves
+/// every Formation-selected Command Bus carries the same envelope.
+fn dispatch_loop_control(request: api::LoopControlRequest) -> api::ApiCommandResponse {
+    let invalid = |message: &str| {
+        loop_control_response(
+            400,
+            api::loop_control_payload::Outcome::Invalid(api::loop_control_payload::Invalid {
+                message: message.to_owned(),
+            }),
+        )
+    };
+
+    match request.tenant_id.parse::<tickr_proto::TenantId>() {
+        Ok(tenant_id) if tenant_id == tickr_proto::TenantId::from_env() => {}
+        Ok(_) => return invalid("Tenant scope does not match this Data plane"),
+        Err(_) => return invalid("invalid Tenant id"),
+    }
+    if Uuid::parse_str(&request.workflow_instance_id).is_err() {
+        return invalid("invalid Workflow-instance id");
+    }
+    if request.loop_name.trim().is_empty() {
+        return invalid("Loop name must not be empty");
+    }
+    if Uuid::parse_str(&request.expected_activation_id).is_err() {
+        return invalid("invalid expected activation id");
+    }
+    if Uuid::parse_str(&request.idempotency_key).is_err() {
+        return invalid("invalid Idempotency-Key");
+    }
+    if !matches!(
+        api::LoopControlCommand::try_from(request.command),
+        Ok(api::LoopControlCommand::Done
+            | api::LoopControlCommand::Fail
+            | api::LoopControlCommand::Cancel)
+    ) {
+        return invalid("command must be done, fail, or cancel");
+    }
+
+    error_response(
+        503,
+        api::CommandErrorCode::Unavailable,
+        "Loop control admission is not enabled".to_owned(),
+    )
 }
 
 /// Record one tenant-scoped, idempotent operator redrive request through the
@@ -1363,6 +1411,21 @@ fn cancel_response(
     }
 }
 
+/// Wrap a Loop-control logical or validation outcome in its typed envelope.
+fn loop_control_response(
+    status_code: u32,
+    outcome: api::loop_control_payload::Outcome,
+) -> api::ApiCommandResponse {
+    api::ApiCommandResponse {
+        status_code,
+        payload: Some(api::api_command_response::Payload::LoopControl(
+            api::LoopControlPayload {
+                outcome: Some(outcome),
+            },
+        )),
+    }
+}
+
 /// Wrap a wakeup outcome in the response envelope.
 fn wakeup_response(
     status_code: u32,
@@ -1435,4 +1498,59 @@ fn unsupported_response() -> api::ApiCommandResponse {
         api::CommandErrorCode::UnsupportedCommand,
         "command not supported by this conductor".to_string(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_loop_control_request() -> api::LoopControlRequest {
+        api::LoopControlRequest {
+            tenant_id: tickr_proto::TenantId::from_env().to_string(),
+            workflow_instance_id: Uuid::new_v4().to_string(),
+            loop_name: "review".to_owned(),
+            expected_activation_id: Uuid::new_v4().to_string(),
+            command: api::LoopControlCommand::Done as i32,
+            idempotency_key: Uuid::new_v4().to_string(),
+        }
+    }
+
+    #[test]
+    fn loop_control_command_is_validated_before_dormant_admission() {
+        let valid = dispatch_loop_control(valid_loop_control_request());
+        assert_eq!(valid.status_code, 503);
+        assert!(matches!(
+            valid.payload,
+            Some(api::api_command_response::Payload::Error(api::ErrorPayload {
+                code,
+                ..
+            })) if code == api::CommandErrorCode::Unavailable as i32
+        ));
+
+        let mut invalid = valid_loop_control_request();
+        invalid.command = api::LoopControlCommand::Unspecified as i32;
+        let invalid = dispatch_loop_control(invalid);
+        assert_eq!(invalid.status_code, 400);
+        assert!(matches!(
+            invalid.payload,
+            Some(api::api_command_response::Payload::LoopControl(
+                api::LoopControlPayload {
+                    outcome: Some(api::loop_control_payload::Outcome::Invalid(_)),
+                }
+            ))
+        ));
+
+        let mut foreign = valid_loop_control_request();
+        foreign.tenant_id = tickr_proto::TenantId::from_slug("foreign-tenant").to_string();
+        let foreign = dispatch_loop_control(foreign);
+        assert_eq!(foreign.status_code, 400);
+        assert!(matches!(
+            foreign.payload,
+            Some(api::api_command_response::Payload::LoopControl(
+                api::LoopControlPayload {
+                    outcome: Some(api::loop_control_payload::Outcome::Invalid(_)),
+                }
+            ))
+        ));
+    }
 }

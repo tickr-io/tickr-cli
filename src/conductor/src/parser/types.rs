@@ -223,9 +223,9 @@ pub struct ParsedTaskGroup {
     pub exit_to: Option<String>,
     #[serde(default)]
     pub exhausted_to: Option<String>,
-    /// Accepted compatibility fields. They are diagnostics-only except that
-    /// the legacy producer identity is retained on the definition wire.
-    #[serde(default)]
+    /// Accepted compatibility fields. Diagnostics-only except for the
+    /// resolved legacy producer identity retained on the definition wire.
+    #[serde(default, alias = "producer")]
     pub legacy_producer: Option<String>,
     #[serde(default)]
     pub legacy_exit_from: Vec<String>,

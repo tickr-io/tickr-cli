@@ -99,6 +99,18 @@ fn compile() -> Result<(), Box<dyn std::error::Error>> {
             "#[serde(default)]",
         )
         .field_attribute(
+            "tickr.instance.InstanceSnapshot.loop_history",
+            "#[serde(default)]",
+        )
+        .field_attribute(
+            "tickr.instance.ArchivedInstance.loop_history",
+            "#[serde(default)]",
+        )
+        .field_attribute(
+            "tickr.instance.LoopHistoryPage.next_cursor",
+            "#[serde(default, skip_serializing_if = \"Option::is_none\")]",
+        )
+        .field_attribute(
             "tickr.installation.InstallationBootstrap.tenant_tier",
             "#[serde(with = \"crate::installation::serde_tenant_tier\")]",
         )
@@ -156,6 +168,10 @@ fn compile() -> Result<(), Box<dyn std::error::Error>> {
             "tickr.archive.ArchiveProjection.lifetime_evidence_availability",
             "#[serde(default)]",
         )
+        .field_attribute(
+            "tickr.archive.ArchiveProjection.loop_history",
+            "#[serde(default)]",
+        )
         .compile_protos(&["../../proto/archive-union.proto"], &["../../proto"])?;
 
     // The Signal family (`tickr.signal`) — the conductor-authored live-run
@@ -167,6 +183,10 @@ fn compile() -> Result<(), Box<dyn std::error::Error>> {
         .build_server(true)
         .build_client(true)
         .type_attribute(".", "#[derive(serde::Serialize, serde::Deserialize)]")
+        .field_attribute(
+            "tickr.signal.ReplaySeed.loop_regions",
+            "#[serde(default, skip_serializing_if = \"Vec::is_empty\")]",
+        )
         .extern_path(".tickr.workflow", "crate::workflow")
         .extern_path(".tickr.runnable", "crate::runnable")
         .compile_protos(&["../../proto/signal.proto"], &["../../proto"])?;

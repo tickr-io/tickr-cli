@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::{PgPool, SqlitePool};
-use tickr_proto::{archive as ap, instance as ip};
+use tickr_proto::{archive as ap, codec::loop_history, instance as ip};
 use uuid::Uuid;
 
 use crate::backend::{
@@ -245,6 +245,40 @@ impl ReadOnlyRepositoryBundle {
             BackendPool::Postgres(pool) => detail_postgres(pool, workflow_instance_id).await,
             BackendPool::Sqlite(pool) => detail_sqlite(pool, workflow_instance_id).await,
         }
+    }
+
+    /// Read one immutable archived Loop-history page. The archive blob retains
+    /// the unbounded published history; pagination never consults live state.
+    pub async fn archived_loop_history_page(
+        &self,
+        workflow_instance_id: Uuid,
+        after: Option<Uuid>,
+        limit: u32,
+    ) -> Result<Option<ip::LoopHistoryPage>, RepositoryError> {
+        let projection = match &self.pool {
+            BackendPool::Postgres(pool) => {
+                loop_history_projection_postgres(pool, workflow_instance_id).await?
+            }
+            BackendPool::Sqlite(pool) => {
+                loop_history_projection_sqlite(pool, workflow_instance_id).await?
+            }
+        };
+        let Some(projection) = projection else {
+            return Ok(None);
+        };
+        let history = projection.loop_history.unwrap_or_default();
+        loop_history::page(&history, workflow_instance_id, after, limit, "archived")
+            .map(Some)
+            .map_err(|error| match error {
+                loop_history::LoopHistoryPageError::InvalidLimit
+                | loop_history::LoopHistoryPageError::InvalidCursor => RepositoryError::new(
+                    RepositoryErrorKind::ConstraintConflict,
+                    CorruptArchive(error.to_string()),
+                ),
+                loop_history::LoopHistoryPageError::CorruptHistory(_) => {
+                    corrupt_value(CorruptArchive(error.to_string()))
+                }
+            })
     }
 
     /// Read terminal Task-instance details in stable completion/UUID order.
@@ -1345,6 +1379,46 @@ async fn complete_staged_local_compaction(
     tx.commit().await.map_err(repository_sqlx_error)
 }
 
+async fn loop_history_projection_postgres(
+    pool: &PgPool,
+    workflow_instance_id: Uuid,
+) -> Result<Option<ap::ArchiveProjection>, RepositoryError> {
+    let instance: Option<Value> =
+        sqlx::query_scalar("SELECT instance FROM workflow_instances WHERE id = $1")
+            .bind(workflow_instance_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(repository_sqlx_error)?;
+    instance
+        .map(|value| {
+            tickr_proto::codec::archive::archive_projection_from_json(value)
+                .map_err(|error| corrupt_value(CorruptArchive(error.to_string())))
+        })
+        .transpose()
+}
+
+async fn loop_history_projection_sqlite(
+    pool: &SqlitePool,
+    workflow_instance_id: Uuid,
+) -> Result<Option<ap::ArchiveProjection>, RepositoryError> {
+    let instance: Option<String> =
+        sqlx::query_scalar("SELECT instance FROM workflow_instances WHERE id = ?1")
+            .bind(encode_uuid(workflow_instance_id))
+            .fetch_optional(pool)
+            .await
+            .map_err(repository_sqlx_error)?;
+    instance
+        .map(|value| {
+            decode_json(&value)
+                .map_err(corrupt_value)
+                .and_then(|value| {
+                    tickr_proto::codec::archive::archive_projection_from_json(value)
+                        .map_err(|error| corrupt_value(CorruptArchive(error.to_string())))
+                })
+        })
+        .transpose()
+}
+
 async fn detail_postgres(
     pool: &PgPool,
     workflow_instance_id: Uuid,
@@ -2306,5 +2380,92 @@ mod tests {
             .unwrap();
         migration_pool.close().await;
         run_laws(DataPlaneSql::Sqlite { url }).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn loop_history_repository_pages_immutable_archive_records() {
+        let directory = TempDir::new().unwrap();
+        let url = sqlite_url(&directory.path().join("loop-history.db"));
+        let migration_pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(sqlite_writer_options(&url, true).unwrap())
+            .await
+            .unwrap();
+        apply_sqlite(MigrationTarget::Conductor, &migration_pool)
+            .await
+            .unwrap();
+        migration_pool.close().await;
+
+        let factory = RepositoryFactory::new(DataPlaneSql::Sqlite { url });
+        let writer = factory.open_writer().await.unwrap();
+        let reader = factory.open_read_only().await.unwrap();
+        let mut archive = fixture("Completed");
+        let activation_id = Uuid::from_u128(101);
+        let turn_id = Uuid::from_u128(102);
+        let audit_id = Uuid::from_u128(103);
+        archive.projection.loop_history = Some(ip::LoopHistory {
+            definitions: Vec::new(),
+            activations: vec![ip::LoopActivationSummary {
+                activation_id: activation_id.to_string(),
+                state: "Succeeded".to_owned(),
+                started_at: "2026-07-20T03:00:00Z".to_owned(),
+                ended_at: Some("2026-07-20T03:00:00Z".to_owned()),
+                ..Default::default()
+            }],
+            turns: vec![ip::LoopTurnRecord {
+                turn_id: turn_id.to_string(),
+                ended_at: "2026-07-20T02:00:00Z".to_owned(),
+                started_at: "2026-07-20T01:59:00Z".to_owned(),
+                ..Default::default()
+            }],
+            ignored_events: vec![ip::IgnoredLoopExecutionEvent {
+                audit_id: audit_id.to_string(),
+                received_at: "2026-07-20T01:00:00Z".to_owned(),
+                ..Default::default()
+            }],
+            command_outcomes: vec![ip::LoopCommandOutcome {
+                idempotency_key: Uuid::from_u128(104).to_string(),
+                status: "applied".to_owned(),
+                ..Default::default()
+            }],
+            activations_truncated: false,
+            records_truncated: false,
+        });
+        let instance_id = archive.instance_id();
+        writer
+            .archive_terminal_workflow(archive.input())
+            .await
+            .unwrap();
+
+        let first = reader
+            .archived_loop_history_page(instance_id, None, 2)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.storage, "archived");
+        let first_history = first.history.unwrap();
+        assert_eq!(
+            first_history.activations.len()
+                + first_history.turns.len()
+                + first_history.ignored_events.len(),
+            2
+        );
+        assert_eq!(first_history.command_outcomes.len(), 1);
+        let cursor = Uuid::parse_str(first.next_cursor.as_deref().unwrap()).unwrap();
+
+        let second = reader
+            .archived_loop_history_page(instance_id, Some(cursor), 2)
+            .await
+            .unwrap()
+            .unwrap();
+        let second_history = second.history.unwrap();
+        assert!(second.next_cursor.is_none());
+        assert_eq!(
+            second_history.ignored_events[0].audit_id,
+            audit_id.to_string()
+        );
+
+        reader.close().await;
+        writer.close().await;
     }
 }

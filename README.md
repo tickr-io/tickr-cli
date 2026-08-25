@@ -122,6 +122,38 @@ Checkout-local overrides belong in ignored `.env.local`. The tracked `.envrc`
 contains loopback-only development defaults and is sourced by formation recipes,
 so prior `direnv allow` is optional.
 
+## First-class Loop-region development reset
+
+First-class Loop activation records are not in-place compatible with the
+control plane's positional-bincode sled state. To verify the development
+cutover, wipe both checkout-local formations and register definitions again
+from Nickel source:
+
+```sh
+# In the separately operated Control-plane checkout: wipes its local PostgreSQL,
+# then starts a clean control-plane formation.
+just fresh
+just verify
+
+# In this tickr-cli checkout: wipes local Data-plane state, then starts it.
+just fresh
+just verify
+
+# Re-register each authored definition; repeat for every source file.
+jq -Rs '{nickel_source: ., namespace: "default"}' path/to/workflow.ncl |
+  curl --fail-with-body \
+    -H 'content-type: application/json' \
+    --data-binary @- \
+    http://127.0.0.1:6000/api/workflows/register
+```
+
+This is a destructive **development-only** procedure. A normal restart
+preserves incompatible state and does not verify the cutover. Production must
+never run this wipe or convert a live legacy instance in place: drain or
+explicitly cancel legacy Loop instances before enabling the common
+`loop-regions-v1` capability, then re-register definitions through the normal
+API.
+
 ## Data-plane SQL storage
 
 The Conductor writes Data-plane SQL state and the API reads the same selected

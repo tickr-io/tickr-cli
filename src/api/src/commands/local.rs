@@ -147,6 +147,7 @@ mod tests {
             api_command_request::Body::Replay(ReplayRequest::default()),
             api_command_request::Body::Ping(PingRequest {}),
             api_command_request::Body::CompactionRedrive(CompactionRedriveRequest::default()),
+            api_command_request::Body::LoopControl(api::LoopControlRequest::default()),
         ]
     }
 
@@ -160,6 +161,7 @@ mod tests {
             api_command_request::Body::Replay(_) => 6,
             api_command_request::Body::Ping(_) => 7,
             api_command_request::Body::CompactionRedrive(_) => 9,
+            api_command_request::Body::LoopControl(_) => 10,
         }
     }
 
@@ -174,6 +176,7 @@ mod tests {
             api_command_response::Payload::Ping(_) => 7,
             api_command_response::Payload::Error(_) => 8,
             api_command_response::Payload::CompactionRedrive(_) => 9,
+            api_command_response::Payload::LoopControl(_) => 10,
         }
     }
 
@@ -221,6 +224,11 @@ mod tests {
                                 CompactionRedrivePayload::default(),
                             )
                         }
+                        api_command_request::Body::LoopControl(_) => {
+                            api_command_response::Payload::LoopControl(
+                                api::LoopControlPayload::default(),
+                            )
+                        }
                     };
                     let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
                     peak.fetch_max(current, Ordering::SeqCst);
@@ -258,7 +266,7 @@ mod tests {
                 expected_tag
             );
         }
-        assert_eq!(observed.load(Ordering::SeqCst), 8);
+        assert_eq!(observed.load(Ordering::SeqCst), 9);
         assert_eq!(peak.load(Ordering::SeqCst), 1);
         cancel.cancel();
         task.await.unwrap();

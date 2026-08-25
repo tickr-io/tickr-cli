@@ -255,11 +255,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn canonical_loop_regions_are_rejected_before_registration_persistence() {
+    fn two_disjoint_loop_definition_remains_dormant_before_registration_persistence() {
         let mut workflow = tickr_proto::workflow::WorkflowDefinition::default();
-        workflow
-            .loop_regions
-            .push(tickr_proto::workflow::LoopRegionDefinition::default());
+        workflow.loop_regions.extend([
+            tickr_proto::workflow::LoopRegionDefinition::default(),
+            tickr_proto::workflow::LoopRegionDefinition::default(),
+        ]);
 
         let error = reject_dormant_loop_region_registration(&workflow)
             .expect_err("canonical Loop definitions remain dormant");

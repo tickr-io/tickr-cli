@@ -156,27 +156,13 @@ pub async fn enrich_completed_task_event(
         return Ok(());
     }
 
-    // Identity rides the wire as UUID strings; parse the ids the enrichment
-    // looks up. A malformed id is a conductor-internal fault — surface it
-    // loudly and forward un-enriched rather than dropping the completion.
+    // Identity rides wire as UUID strings; parse only the ids enrichment
+    // looks up. A malformed id is a conductor-internal fault.
     let task_id = Uuid::parse_str(&event.task_id).context("task event task_id")?;
     let workflow_instance_id =
         Uuid::parse_str(&event.workflow_instance_id).context("task event workflow_instance_id")?;
     let task_instance_id =
         Uuid::parse_str(&event.task_instance_id).context("task event task_instance_id")?;
-
-    let declared = load_declared_specs(repositories, task_id).await?;
-    if !declared.is_empty() {
-        let emitted = read_emitted_outputs(nats, workflow_instance_id, task_instance_id).await?;
-        if let Some(Kind::Completed(completed)) = &mut event.kind {
-            // Stamp on the conductor's scalar routing value, then project onto
-            // the published proto value model the wire event carries.
-            let mut routing_variables = BTreeMap::new();
-            stamp_routing_variables(&declared, emitted, &mut routing_variables)
-                .map_err(|fault| EnrichmentError::SplitStageDrop { task_id, fault })?;
-            completed.routing_variables = routing_variables.into_iter().collect();
-        }
-    }
 
     if let Some(Kind::Completed(completed)) = &event.kind {
         if completed.loop_control.is_some() {
@@ -186,14 +172,76 @@ pub async fn enrich_completed_task_event(
             });
         }
     }
-    let loop_control = read_loop_control_output(nats, workflow_instance_id, task_instance_id)
+
+    let declared = load_declared_specs(repositories, task_id).await?;
+    let legacy_loop_id = if event.loop_execution_context.is_some() {
+        let workflow_id = Uuid::parse_str(&event.workflow_id).context("task event workflow_id")?;
+        load_legacy_control_loop_id(repositories, workflow_id, task_id).await?
+    } else {
+        None
+    };
+    let needs_emitted_bag = !declared.is_empty() || legacy_loop_id.is_some();
+    let mut emitted = if needs_emitted_bag {
+        read_emitted_outputs(nats, workflow_instance_id, task_instance_id).await?
+    } else {
+        BTreeMap::new()
+    };
+
+    let legacy_control = if let Some(loop_id) = legacy_loop_id.as_deref() {
+        let command = translate_legacy_loop_control(
+            &mut emitted,
+            task_instance_id,
+            loop_id,
+            event.loop_execution_context.as_ref(),
+        )
+        .map_err(|error| EnrichmentError::LoopControl {
+            task_id,
+            message: format!("{error:#}"),
+        })?;
+        if command.is_some() {
+            tracing::warn!(
+                workflow_instance_id = %workflow_instance_id,
+                task_id = %task_id,
+                loop_id,
+                "legacy `loop_control` output translated to typed Loop control; output is deprecated"
+            );
+        }
+        command
+    } else {
+        None
+    };
+
+    let declared_for_routing: Vec<RoutingVarDecl> = if legacy_loop_id.is_some() {
+        declared
+            .into_iter()
+            .filter(|variable| variable.name != "loop_control")
+            .collect()
+    } else {
+        declared
+    };
+    if !declared_for_routing.is_empty() {
+        if let Some(Kind::Completed(completed)) = &mut event.kind {
+            let mut routing_variables = BTreeMap::new();
+            stamp_routing_variables(&declared_for_routing, emitted, &mut routing_variables)
+                .map_err(|fault| EnrichmentError::SplitStageDrop { task_id, fault })?;
+            completed.routing_variables = routing_variables.into_iter().collect();
+        }
+    }
+
+    let typed_control = read_loop_control_output(nats, workflow_instance_id, task_instance_id)
         .await
         .map_err(|error| EnrichmentError::LoopControl {
             task_id,
             message: format!("{error:#}"),
         })?;
+    if typed_control.is_some() && legacy_control.is_some() {
+        return Err(EnrichmentError::LoopControl {
+            task_id,
+            message: "task emitted both typed and deprecated legacy Loop control".to_owned(),
+        });
+    }
     if let Some(Kind::Completed(completed)) = &mut event.kind {
-        completed.loop_control = loop_control;
+        completed.loop_control = typed_control.or(legacy_control);
     }
     Ok(())
 }
@@ -223,6 +271,81 @@ async fn load_declared_specs(
         Some(specs) => Ok(specs),
         None => Err(EnrichmentError::LookupIntegrity { task_id, rows: 0 }),
     }
+}
+
+async fn load_legacy_control_loop_id(
+    repositories: &WriterRepositoryBundle,
+    workflow_id: Uuid,
+    task_id: Uuid,
+) -> Result<Option<String>, EnrichmentError> {
+    let definition = repositories
+        .live_workflow_definition(workflow_id)
+        .await
+        .map_err(|error| EnrichmentError::LoopControl {
+            task_id,
+            message: format!("read compatibility Workflow definition: {error}"),
+        })?;
+    let Some(definition) = definition else {
+        return Ok(None);
+    };
+
+    let task_id = task_id.to_string();
+    let mut matches = definition
+        .loop_regions
+        .iter()
+        .filter(|region| region.legacy_control_task_id.as_deref() == Some(task_id.as_str()));
+    let Some(region) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.next().is_some() {
+        return Err(EnrichmentError::LoopControl {
+            task_id: Uuid::parse_str(&task_id).expect("task id was a UUID"),
+            message: "compatibility Task resolves to more than one Loop region".to_owned(),
+        });
+    }
+    Ok(Some(region.loop_id.clone()))
+}
+
+fn translate_legacy_loop_control(
+    emitted: &mut BTreeMap<String, Value>,
+    task_instance_id: Uuid,
+    loop_id: &str,
+    execution_context: Option<&tc::LoopExecutionContext>,
+) -> Result<Option<tc::LoopControlCommand>> {
+    let Some(value) = emitted.remove("loop_control") else {
+        return Ok(None);
+    };
+    let value = value
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("legacy `loop_control` output must be a string"))?;
+    let outcome = match value {
+        "continue" => tc::LoopControlOutcome::Continue,
+        "done" => tc::LoopControlOutcome::Done,
+        "fail" => tc::LoopControlOutcome::Fail,
+        other => {
+            return Err(anyhow::anyhow!(
+                "legacy `loop_control` output `{other}` is not continue, done, or fail"
+            ));
+        }
+    };
+    let context = execution_context.ok_or_else(|| {
+        anyhow::anyhow!("legacy Loop control requires the completing turn's execution context")
+    })?;
+    if context.loop_id != loop_id {
+        return Err(anyhow::anyhow!(
+            "legacy control Task expected Loop `{loop_id}` but turn belongs to `{}`",
+            context.loop_id
+        ));
+    }
+    Uuid::parse_str(loop_id).context("legacy Loop id")?;
+    Uuid::parse_str(&context.activation_id).context("legacy Loop activation id")?;
+
+    Ok(Some(tc::LoopControlCommand {
+        command_id: Uuid::new_v5(&task_instance_id, b"legacy-loop-control").to_string(),
+        outcome: outcome as i32,
+        loop_id: loop_id.to_owned(),
+        expected_activation_id: context.activation_id.clone(),
+    }))
 }
 
 fn decode_loop_control_output(
@@ -591,5 +714,74 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("outcome is unspecified"));
+    }
+
+    #[test]
+    fn legacy_loop_control_translation_maps_only_resolved_output_and_removes_routing_value() {
+        let task_instance_id = Uuid::new_v4();
+        let loop_id = Uuid::new_v4().to_string();
+        let activation_id = Uuid::new_v4().to_string();
+        let context = tc::LoopExecutionContext {
+            loop_id: loop_id.clone(),
+            activation_id: activation_id.clone(),
+            iteration: 2,
+        };
+        let mut emitted = bag(&[
+            ("loop_control", Value::String("done".to_owned())),
+            ("decision", Value::String("approved".to_owned())),
+        ]);
+
+        let command =
+            translate_legacy_loop_control(&mut emitted, task_instance_id, &loop_id, Some(&context))
+                .unwrap()
+                .expect("legacy output translates");
+
+        assert_eq!(command.outcome, tc::LoopControlOutcome::Done as i32);
+        assert_eq!(command.loop_id, loop_id);
+        assert_eq!(command.expected_activation_id, activation_id);
+        assert_eq!(
+            command.command_id,
+            Uuid::new_v5(&task_instance_id, b"legacy-loop-control").to_string()
+        );
+        assert!(!emitted.contains_key("loop_control"));
+        assert_eq!(
+            emitted.get("decision"),
+            Some(&Value::String("approved".to_owned()))
+        );
+    }
+
+    #[test]
+    fn legacy_loop_control_translation_rejects_wrong_loop_and_unconvertible_value() {
+        let task_instance_id = Uuid::new_v4();
+        let loop_id = Uuid::new_v4().to_string();
+        let context = tc::LoopExecutionContext {
+            loop_id: Uuid::new_v4().to_string(),
+            activation_id: Uuid::new_v4().to_string(),
+            iteration: 1,
+        };
+        let mut wrong_loop = bag(&[("loop_control", Value::String("continue".to_owned()))]);
+        let error = translate_legacy_loop_control(
+            &mut wrong_loop,
+            task_instance_id,
+            &loop_id,
+            Some(&context),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("turn belongs"));
+
+        let mut invalid = bag(&[("loop_control", Value::String("cancel".to_owned()))]);
+        let matching_context = tc::LoopExecutionContext {
+            loop_id: loop_id.clone(),
+            activation_id: Uuid::new_v4().to_string(),
+            iteration: 1,
+        };
+        let error = translate_legacy_loop_control(
+            &mut invalid,
+            task_instance_id,
+            &loop_id,
+            Some(&matching_context),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("not continue, done, or fail"));
     }
 }

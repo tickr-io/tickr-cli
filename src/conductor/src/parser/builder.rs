@@ -1,6 +1,6 @@
 use crate::definition_graph::{self, ProtoDefinitionGraph, SignalResolutionError};
 use crate::parser::types::{
-    ParsedCaptureDeclaration, ParsedCaptureSource, ParsedGate, ParsedInputBinding,
+    ParsedCaptureDeclaration, ParsedCaptureSource, ParsedEdge, ParsedGate, ParsedInputBinding,
     ParsedInputSource, ParsedLoopMember, ParsedPredicateGate, ParsedSignalEmit, ParsedSignalGate,
     ParsedTaskGroup, ParsedTimerGate, ParsedTriggerConfig, ParsedWorkflow,
 };
@@ -381,6 +381,467 @@ impl LoopRegionPlanner {
     }
 }
 
+fn legacy_loop_control_value(edge: &ParsedEdge) -> Result<Option<&str>> {
+    let Some(ParsedGate::PredicateGate(gate)) = &edge.gate else {
+        return Ok(None);
+    };
+    if gate.routing_var != "loop_control" {
+        return Ok(None);
+    }
+    if gate.op != "Eq" {
+        return Err(anyhow!(
+            "`loop_control` predicate uses unsupported operator `{}`",
+            gate.op
+        ));
+    }
+    gate.value
+        .as_str()
+        .map(Some)
+        .ok_or_else(|| anyhow!("`loop_control` predicate value must be a string"))
+}
+
+fn legacy_loop_conversion_error(group: &str, reason: impl std::fmt::Display) -> anyhow::Error {
+    anyhow!("legacy Loop `{group}` cannot convert to an explicit region: {reason}")
+}
+
+fn convert_legacy_simple_rings(
+    parsed: &mut ParsedWorkflow,
+    workflow_id: Uuid,
+) -> Result<LoopRegionPlan> {
+    let all_task_names: HashSet<String> = parsed
+        .tasks
+        .iter()
+        .flat_map(|group| group.tasks.iter().map(|task| task.name.clone()))
+        .collect();
+    let mut plan = LoopRegionPlan::default();
+    let mut region_names = HashSet::new();
+
+    for (group_order, group) in parsed.tasks.iter_mut().enumerate() {
+        if group.kind.as_deref() == Some("loop-region") {
+            continue;
+        }
+
+        let has_loop_edge = group
+            .edges
+            .iter()
+            .any(|edge| edge.kind.as_deref() == Some("loop"));
+        let has_loop_control_gate = group.edges.iter().any(|edge| {
+            matches!(
+                &edge.gate,
+                Some(ParsedGate::PredicateGate(gate))
+                    if gate.routing_var == "loop_control"
+            )
+        });
+        let has_loop_control_declaration = group.tasks.iter().any(|task| {
+            task.routing_vars
+                .iter()
+                .any(|variable| variable.name == "loop_control")
+        });
+        if !has_loop_edge && !has_loop_control_gate && !has_loop_control_declaration {
+            continue;
+        }
+
+        if !matches!(group.kind.as_deref(), None | Some("loop")) {
+            return Err(legacy_loop_conversion_error(
+                &group.name,
+                format!(
+                    "legacy ring data appears on unsupported group kind `{}`",
+                    group.kind.as_deref().unwrap_or_default()
+                ),
+            ));
+        }
+        if !has_loop_edge {
+            return Err(legacy_loop_conversion_error(
+                &group.name,
+                "`loop_control` is declared or gated but no `kind = loop` ring exists",
+            ));
+        }
+        if !region_names.insert(group.name.clone()) {
+            return Err(legacy_loop_conversion_error(
+                &group.name,
+                "the Workflow repeats this legacy Loop name",
+            ));
+        }
+
+        let group_task_names: HashSet<String> =
+            group.tasks.iter().map(|task| task.name.clone()).collect();
+        let mut successor: HashMap<String, String> = HashMap::new();
+        let mut predecessor: HashMap<String, String> = HashMap::new();
+
+        for edge in &group.edges {
+            if edge.kind.as_deref() != Some("loop") {
+                continue;
+            }
+            let control = legacy_loop_control_value(edge)
+                .map_err(|error| legacy_loop_conversion_error(&group.name, error))?;
+            if control != Some("continue") {
+                return Err(legacy_loop_conversion_error(
+                    &group.name,
+                    "every `kind = loop` edge must be gated by `loop_control == continue`",
+                ));
+            }
+            if edge.sources.len() != 1 || edge.targets.len() != 1 {
+                return Err(legacy_loop_conversion_error(
+                    &group.name,
+                    "a simple ring requires exactly one source and one target per Loop edge",
+                ));
+            }
+            let source = &edge.sources[0];
+            let target = &edge.targets[0];
+            if !group_task_names.contains(source) || !group_task_names.contains(target) {
+                return Err(legacy_loop_conversion_error(
+                    &group.name,
+                    format!("Loop edge `{source}` → `{target}` must stay inside one Task group"),
+                ));
+            }
+            if successor.insert(source.clone(), target.clone()).is_some() {
+                return Err(legacy_loop_conversion_error(
+                    &group.name,
+                    format!("Task `{source}` has more than one Loop successor"),
+                ));
+            }
+            if predecessor.insert(target.clone(), source.clone()).is_some() {
+                return Err(legacy_loop_conversion_error(
+                    &group.name,
+                    format!("Task `{target}` has more than one Loop predecessor"),
+                ));
+            }
+        }
+
+        let participants: HashSet<String> = successor
+            .keys()
+            .chain(successor.values())
+            .cloned()
+            .collect();
+        if participants.is_empty()
+            || participants
+                .iter()
+                .any(|member| !successor.contains_key(member) || !predecessor.contains_key(member))
+        {
+            return Err(legacy_loop_conversion_error(
+                &group.name,
+                "Loop edges do not form one closed simple ring",
+            ));
+        }
+
+        let head = group
+            .tasks
+            .iter()
+            .map(|task| &task.name)
+            .find(|name| participants.contains(*name))
+            .cloned()
+            .ok_or_else(|| {
+                legacy_loop_conversion_error(&group.name, "ring has no declared Task member")
+            })?;
+        let mut member_order = Vec::with_capacity(participants.len());
+        let mut current = head.clone();
+        for _ in 0..participants.len() {
+            if member_order.contains(&current) {
+                return Err(legacy_loop_conversion_error(
+                    &group.name,
+                    "Loop edges close before visiting every ring member",
+                ));
+            }
+            member_order.push(current.clone());
+            current = successor.get(&current).cloned().ok_or_else(|| {
+                legacy_loop_conversion_error(
+                    &group.name,
+                    format!("Task `{current}` has no Loop successor"),
+                )
+            })?;
+        }
+        if current != head || member_order.len() != participants.len() {
+            return Err(legacy_loop_conversion_error(
+                &group.name,
+                "Loop edges contain more than one cycle",
+            ));
+        }
+
+        let mut entries = Vec::new();
+        let mut done_destination: Option<Option<String>> = None;
+        for edge in &group.edges {
+            let control = legacy_loop_control_value(edge)
+                .map_err(|error| legacy_loop_conversion_error(&group.name, error))?;
+            if edge.kind.as_deref() == Some("loop") {
+                continue;
+            }
+
+            match control {
+                Some("done") => {
+                    if edge.sources.is_empty()
+                        || edge
+                            .sources
+                            .iter()
+                            .any(|source| !participants.contains(source))
+                        || edge.targets.len() != 1
+                        || participants.contains(&edge.targets[0])
+                    {
+                        return Err(legacy_loop_conversion_error(
+                            &group.name,
+                            "`loop_control == done` must leave the ring for exactly one destination",
+                        ));
+                    }
+                    let target = &edge.targets[0];
+                    let destination = if target == "End" {
+                        None
+                    } else {
+                        if !all_task_names.contains(target) {
+                            return Err(legacy_loop_conversion_error(
+                                &group.name,
+                                format!("done destination `{target}` is not a Workflow Task"),
+                            ));
+                        }
+                        Some(target.clone())
+                    };
+                    if let Some(existing) = &done_destination {
+                        if existing != &destination {
+                            return Err(legacy_loop_conversion_error(
+                                &group.name,
+                                "done exits disagree on the successful continuation",
+                            ));
+                        }
+                    } else {
+                        done_destination = Some(destination);
+                    }
+                }
+                Some("fail") => {
+                    if edge.sources.is_empty()
+                        || edge
+                            .sources
+                            .iter()
+                            .any(|source| !participants.contains(source))
+                        || edge
+                            .targets
+                            .iter()
+                            .any(|target| participants.contains(target))
+                    {
+                        return Err(legacy_loop_conversion_error(
+                            &group.name,
+                            "`loop_control == fail` must leave the ring",
+                        ));
+                    }
+                }
+                Some("continue") => {
+                    return Err(legacy_loop_conversion_error(
+                        &group.name,
+                        "`loop_control == continue` may gate only `kind = loop` edges",
+                    ));
+                }
+                Some(other) => {
+                    return Err(legacy_loop_conversion_error(
+                        &group.name,
+                        format!("unsupported legacy `loop_control` value `{other}`"),
+                    ));
+                }
+                None => {
+                    let inside_targets: Vec<&String> = edge
+                        .targets
+                        .iter()
+                        .filter(|target| participants.contains(*target))
+                        .collect();
+                    if !inside_targets.is_empty() {
+                        if edge.sources.len() != 1
+                            || edge.targets.len() != 1
+                            || participants.contains(&edge.sources[0])
+                        {
+                            return Err(legacy_loop_conversion_error(
+                                &group.name,
+                                "a boundary entry must have one outside Task source and one ring target",
+                            ));
+                        }
+                        let source = &edge.sources[0];
+                        let target = &edge.targets[0];
+                        if source == "Start" {
+                            if target != &head {
+                                return Err(legacy_loop_conversion_error(
+                                    &group.name,
+                                    "an implicit Start entry must target the first ring member",
+                                ));
+                            }
+                        } else {
+                            if !all_task_names.contains(source) {
+                                return Err(legacy_loop_conversion_error(
+                                    &group.name,
+                                    format!("entry source `{source}` is not a Workflow Task"),
+                                ));
+                            }
+                            let ordinal = u32::try_from(entries.len()).map_err(|_| {
+                                legacy_loop_conversion_error(
+                                    &group.name,
+                                    "too many legacy boundary entries",
+                                )
+                            })?;
+                            entries.push(PlannedLoopEntry {
+                                from_task: source.clone(),
+                                to: PlannedLoopMember::Task(target.clone()),
+                                ordinal,
+                            });
+                        }
+                    } else if edge
+                        .sources
+                        .iter()
+                        .any(|source| participants.contains(source))
+                    {
+                        return Err(legacy_loop_conversion_error(
+                            &group.name,
+                            "an ungated edge leaves the legacy ring",
+                        ));
+                    }
+                }
+            }
+        }
+        let Some(done_destination) = done_destination else {
+            return Err(legacy_loop_conversion_error(
+                &group.name,
+                "no `loop_control == done` exit proves the ring terminable",
+            ));
+        };
+
+        let declared_producers: HashSet<String> = group
+            .tasks
+            .iter()
+            .filter(|task| {
+                task.routing_vars
+                    .iter()
+                    .any(|variable| variable.name == "loop_control")
+            })
+            .map(|task| task.name.clone())
+            .collect();
+        if declared_producers
+            .iter()
+            .any(|producer| !participants.contains(producer))
+        {
+            return Err(legacy_loop_conversion_error(
+                &group.name,
+                "`loop_control` producer must be a ring member",
+            ));
+        }
+        let producer = if let Some(explicit) = group.legacy_producer.as_ref() {
+            if !participants.contains(explicit)
+                || declared_producers
+                    .iter()
+                    .any(|declared| declared != explicit)
+            {
+                return Err(legacy_loop_conversion_error(
+                    &group.name,
+                    format!("declared producer `{explicit}` is not the sole ring control Task"),
+                ));
+            }
+            explicit.clone()
+        } else {
+            match declared_producers.len() {
+                0 => member_order[0].clone(),
+                1 => declared_producers
+                    .iter()
+                    .next()
+                    .cloned()
+                    .expect("one declared producer"),
+                _ => {
+                    return Err(legacy_loop_conversion_error(
+                        &group.name,
+                        "`loop_control` is declared by more than one ring Task",
+                    ));
+                }
+            }
+        };
+
+        let max_iterations = match group.max_iterations.as_ref() {
+            None => DEFAULT_LOOP_MAX_ITERATIONS,
+            Some(value) => value.as_u64().filter(|limit| *limit > 0).ok_or_else(|| {
+                legacy_loop_conversion_error(
+                    &group.name,
+                    format!("maxIterations must be a positive whole number, got {value}"),
+                )
+            })?,
+        };
+        let loop_id = Uuid::new_v5(
+            &workflow_id,
+            format!("loop-region:{}", group.name).as_bytes(),
+        )
+        .to_string();
+
+        for member in &participants {
+            if let Some(existing) = plan
+                .direct_owner_by_task
+                .insert(member.clone(), loop_id.clone())
+            {
+                return Err(legacy_loop_conversion_error(
+                    &group.name,
+                    format!("Task `{member}` already belongs to Loop `{existing}`"),
+                ));
+            }
+        }
+        for task in &mut group.tasks {
+            if participants.contains(&task.name) {
+                task.routing_vars
+                    .retain(|variable| variable.name != "loop_control");
+            }
+        }
+        group.edges.retain(|edge| {
+            edge.kind.as_deref() != Some("loop")
+                && !matches!(
+                    &edge.gate,
+                    Some(ParsedGate::PredicateGate(gate))
+                        if gate.routing_var == "loop_control"
+                )
+        });
+        if group.kind.as_deref() == Some("loop") {
+            group.kind = None;
+        }
+
+        tracing::warn!(
+            loop_name = %group.name,
+            legacy_control_task = %producer,
+            "legacy Loop ring converted to explicit region; legacy control output is deprecated"
+        );
+        plan.regions.push(PlannedLoopRegion {
+            order: group_order,
+            loop_id,
+            name: group.name.clone(),
+            parent_loop: None,
+            members: member_order
+                .into_iter()
+                .map(PlannedLoopMember::Task)
+                .collect(),
+            entries,
+            max_iterations,
+            exit_to: done_destination.map(PlannedLoopMember::Task),
+            exhausted_to: None,
+            legacy_producer: Some(producer),
+        });
+    }
+
+    Ok(plan)
+}
+
+fn merge_loop_region_plans(
+    mut canonical: LoopRegionPlan,
+    legacy: LoopRegionPlan,
+) -> Result<LoopRegionPlan> {
+    let mut names: HashSet<String> = canonical
+        .regions
+        .iter()
+        .map(|region| region.name.clone())
+        .collect();
+    for region in legacy.regions {
+        if !names.insert(region.name.clone()) {
+            return Err(anyhow!(
+                "Workflow repeats Loop region name `{}` across canonical and legacy definitions",
+                region.name
+            ));
+        }
+        canonical.regions.push(region);
+    }
+    for (task, owner) in legacy.direct_owner_by_task {
+        if let Some(existing) = canonical.direct_owner_by_task.insert(task.clone(), owner) {
+            return Err(anyhow!(
+                "Task `{task}` belongs to both canonical Loop `{existing}` and a converted legacy Loop"
+            ));
+        }
+    }
+    Ok(canonical)
+}
+
 fn plan_loop_regions(parsed: &ParsedWorkflow, workflow_id: Uuid) -> Result<LoopRegionPlan> {
     let all_task_names = parsed
         .tasks
@@ -725,13 +1186,13 @@ pub async fn parse_workflow_from_json_for_tenant(
     tenant: TenantId,
     namespace: &str,
 ) -> Result<wf::WorkflowDefinition> {
-    let parsed_workflow: ParsedWorkflow = serde_json::from_str(json_str)?;
+    let mut parsed_workflow: ParsedWorkflow = serde_json::from_str(json_str)?;
     // Reject `tickr/`-namespaced user tags at the registration ingress before
     // they can shadow the system tags materialized on every instance.
     validate_definition_tags(&parsed_workflow.tags)?;
-    // Routing variables must be single-producer; the validator
-    // walks every task's `mkRoutingVar` declarations and rejects
-    // multi-task ownership before any edge / gate processing.
+    // Ordinary routing variables remain single-producer. The reserved
+    // `loop_control` name is resolved per legacy ring by the one-shot
+    // compatibility converter below.
     validate_single_producer(&parsed_workflow)?;
     // Producer-side `mkSignalEmit` declarations must reference a
     // routing variable owned by the same task. Cross-task references
@@ -757,9 +1218,14 @@ pub async fn parse_workflow_from_json_for_tenant(
     // check (`derive_workflow_id`), so the stamp and the admission recompute can
     // never drift apart.
     let workflow_uuid_v5 = derive_workflow_id(tenant, namespace, &parsed_workflow.slug);
-    // Canonical Loop-region identity and structural validation happens before
-    // generic task-group flattening can erase parentage or direct membership.
-    let loop_region_plan = plan_loop_regions(&parsed_workflow, workflow_uuid_v5)?;
+    // Legacy rings are recognized and stripped before generic task-group
+    // flattening can retain SCC authority in the canonical definition.
+    let legacy_loop_region_plan =
+        convert_legacy_simple_rings(&mut parsed_workflow, workflow_uuid_v5)?;
+    let loop_region_plan = merge_loop_region_plans(
+        plan_loop_regions(&parsed_workflow, workflow_uuid_v5)?,
+        legacy_loop_region_plan,
+    )?;
 
     // Project the workflow-level `timeout` string onto `timeout_secs`. Malformed
     // durations fail registration before the deadline reaches the scheduler.
@@ -1108,28 +1574,31 @@ pub(crate) fn validate_emit_co_location(parsed: &ParsedWorkflow) -> Result<()> {
 pub(crate) fn validate_single_producer(parsed: &ParsedWorkflow) -> Result<()> {
     use std::collections::HashMap;
     let mut owners: HashMap<String, Vec<String>> = HashMap::new();
-    for tg in &parsed.tasks {
-        for task in &tg.tasks {
-            for rv in &task.routing_vars {
+    for group in &parsed.tasks {
+        for task in &group.tasks {
+            for variable in &task.routing_vars {
                 owners
-                    .entry(rv.name.clone())
+                    .entry(variable.name.clone())
                     .or_default()
                     .push(task.name.clone());
             }
         }
     }
-    let mut duplicates: Vec<(String, Vec<String>)> =
-        owners.into_iter().filter(|(_, ts)| ts.len() > 1).collect();
+
+    let mut duplicates: Vec<(String, Vec<String>)> = owners
+        .into_iter()
+        .filter(|(name, tasks)| name != "loop_control" && tasks.len() > 1)
+        .collect();
     if duplicates.is_empty() {
         return Ok(());
     }
     duplicates.sort_by(|a, b| a.0.cmp(&b.0));
     let parts: Vec<String> = duplicates
         .iter()
-        .map(|(name, tasks)| format!("`{}` declared by tasks {:?}", name, tasks))
+        .map(|(name, tasks)| format!("`{name}` declared by tasks {tasks:?}"))
         .collect();
     Err(anyhow!(
-        "routing variables must be single-producer; the workflow declared duplicate ownership: {}",
+        "routing variables must be single-producer; workflow declared duplicate ownership: {}",
         parts.join("; ")
     ))
 }
@@ -2528,67 +2997,89 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn non_head_loop_control_producer_is_accepted_for_ring_and_body_exit() {
+    async fn legacy_non_head_control_producer_converts_without_scc_authority() {
         let json = r#"{
-            "command": "AddWorkflow", "slug": "non-head-loop-producer",
-            "name": "non_head_loop_producer",
-            "args": [],
-            "outputs": [],
-            "tasks": [
+          "command": "AddWorkflow", "slug": "non-head-loop-producer",
+          "name": "non_head_loop_producer",
+          "args": [], "outputs": [],
+          "tasks": [
+            {
+              "command": "AddTaskGroup", "name": "loop",
+              "args": [], "outputs": [],
+              "tasks": [
+                { "command": "AddTask", "name": "inspect", "args": [], "outputs": [], "nix_expression_path": "x" },
                 {
-                    "command": "AddTaskGroup",
-                    "name": "loop",
-                    "args": [],
-                    "outputs": [],
-                    "tasks": [
-                        { "command": "AddTask", "name": "inspect", "args": [], "outputs": [], "nix_expression_path": "x" },
-                        {
-                            "command": "AddTask", "name": "decide", "args": [], "outputs": [], "nix_expression_path": "x",
-                            "routing_vars": [{ "name": "loop_control", "kind": "routing-var", "type": "string" }]
-                        },
-                        { "command": "AddTask", "name": "finalize", "args": [], "outputs": [], "nix_expression_path": "x" }
-                    ],
-                    "edges": [
-                        { "sources": ["Start"], "targets": ["inspect"] },
-                        {
-                            "sources": ["inspect"], "targets": ["decide"], "kind": "loop",
-                            "gate": { "kind": "predicate-gate", "routing_var": "loop_control", "op": "Eq", "value": "continue" }
-                        },
-                        {
-                            "sources": ["decide"], "targets": ["inspect"], "kind": "loop",
-                            "gate": { "kind": "predicate-gate", "routing_var": "loop_control", "op": "Eq", "value": "continue" }
-                        },
-                        {
-                            "sources": ["inspect", "decide"], "targets": ["finalize"], "kind": "data",
-                            "gate": { "kind": "predicate-gate", "routing_var": "loop_control", "op": "Eq", "value": "done" }
-                        }
-                    ]
+                  "command": "AddTask", "name": "decide", "args": [], "outputs": [], "nix_expression_path": "x",
+                  "routing_vars": [{ "name": "loop_control", "kind": "routing-var", "type": "string" }]
+                },
+                { "command": "AddTask", "name": "finalize", "args": [], "outputs": [], "nix_expression_path": "x" }
+              ],
+              "edges": [
+                { "sources": ["Start"], "targets": ["inspect"] },
+                {
+                  "sources": ["inspect"], "targets": ["decide"], "kind": "loop",
+                  "gate": { "kind": "predicate-gate", "routing_var": "loop_control", "op": "Eq", "value": "continue" }
+                },
+                {
+                  "sources": ["decide"], "targets": ["inspect"], "kind": "loop",
+                  "gate": { "kind": "predicate-gate", "routing_var": "loop_control", "op": "Eq", "value": "continue" }
+                },
+                {
+                  "sources": ["inspect", "decide"], "targets": ["finalize"], "kind": "data",
+                  "gate": { "kind": "predicate-gate", "routing_var": "loop_control", "op": "Eq", "value": "done" }
                 }
-            ]
+              ]
+            }
+          ]
         }"#;
 
-        let def = parse_workflow_from_json(json, "default")
+        let definition = parse_workflow_from_json(json, "default")
             .await
-            .expect("same-SCC loop_control sources do not require ordinary dominance");
-        let inspect = task_id_by_name(&def, "inspect");
-        let decide = task_id_by_name(&def, "decide");
-        let finalize = task_id_by_name(&def, "finalize");
-        let graph = graph_of(&def);
+            .expect("valid legacy ring converts before generic flattening");
+        let inspect = task_id_by_name(&definition, "inspect");
+        let decide = task_id_by_name(&definition, "decide");
+        let finalize = task_id_by_name(&definition, "finalize");
+        let region = definition.loop_regions.first().expect("converted region");
+
         assert_eq!(
-            edge_between(graph, inspect, decide).kind,
-            wf::EdgeKind::Loop as i32
+            region
+                .members
+                .iter()
+                .map(|member| member.member.clone().expect("member"))
+                .collect::<Vec<_>>(),
+            vec![
+                wf::loop_member::Member::TaskId(inspect.to_string()),
+                wf::loop_member::Member::TaskId(decide.to_string())
+            ]
         );
-        let exit = edge_between(graph, inspect, finalize);
-        assert_eq!(exit.kind, wf::EdgeKind::Data as i32);
+        let decide_id = decide.to_string();
         assert_eq!(
-            exit.sources,
-            [inspect.to_string(), decide.to_string()],
-            "the default whole-body exit remains intact"
+            region.legacy_control_task_id.as_deref(),
+            Some(decide_id.as_str())
         );
+        assert_eq!(
+            region
+                .exit_to
+                .as_ref()
+                .and_then(|member| member.member.as_ref()),
+            Some(&wf::loop_member::Member::TaskId(finalize.to_string()))
+        );
+        let graph = graph_of(&definition);
+        assert!(graph
+            .edges
+            .iter()
+            .all(|edge| edge.kind != wf::EdgeKind::Loop as i32));
+        assert!(definition.tasks.iter().all(|task| {
+            !task.loop_participant
+                && task
+                    .routing_vars
+                    .iter()
+                    .all(|variable| variable.name != "loop_control")
+        }));
     }
 
     #[tokio::test]
-    async fn ordinary_predicate_on_loop_edge_still_requires_dominance() {
+    async fn ordinary_predicate_on_loop_edge_is_not_convertible_legacy_shape() {
         let json = r#"{
             "command": "AddWorkflow", "slug": "ordinary-loop-predicate",
             "name": "ordinary_loop_predicate",
@@ -2631,13 +3122,12 @@ mod tests {
 
         let err = parse_workflow_from_json(json, "default")
             .await
-            .expect_err("non-loop routing variables retain ordinary dominance checks");
+            .expect_err("ordinary routing predicates cannot provide legacy ring control");
         let message = err.to_string();
         assert!(
-            message.contains("decision")
-                && message.contains("decide")
-                && message.contains("dominate"),
-            "error names the ordinary variable, producer, and dominance rule: {message}"
+            message.contains("legacy Loop `loop` cannot convert")
+                && message.contains("`loop_control == continue`"),
+            "error names the unconvertible legacy ring rule: {message}"
         );
     }
 
