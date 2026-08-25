@@ -7,6 +7,7 @@ export const api = createClient<paths>({
 
 export type Workflow = components['schemas']['Workflow'];
 export type WorkflowDetail = components['schemas']['WorkflowDetail'];
+export type WorkflowStatusResponse = components['schemas']['WorkflowStatusResponse'];
 export type AvailableVersion = components['schemas']['AvailableVersion'];
 export type Trigger = components['schemas']['Trigger'];
 export type WorkflowInstance = components['schemas']['WorkflowInstance'];
@@ -70,10 +71,20 @@ export class ApiError extends Error {
   }
 }
 
+function responseErrorMessage(error: unknown, response: Response): string {
+  if (typeof error === 'string') return error;
+  if (typeof error === 'object' && error !== null) {
+    const payload = error as { error?: unknown; message?: unknown };
+    if (typeof payload.message === 'string') return payload.message;
+    if (typeof payload.error === 'string') return payload.error;
+  }
+  return `HTTP ${response.status} ${response.statusText}`;
+}
+
 export async function unwrap<T>(p: Promise<{ data?: T; error?: unknown; response: Response }>): Promise<T> {
   const { data, error, response } = await p;
   if (error !== undefined || !response.ok) {
-    const msg = typeof error === 'string' ? error : `HTTP ${response.status} ${response.statusText}`;
+    const msg = responseErrorMessage(error, response);
     throw new ApiError(response.status, msg);
   }
   return data as T;

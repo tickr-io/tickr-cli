@@ -12,15 +12,18 @@ use serde::{Deserialize, Serialize};
 use tickr_proto::installation::installation_bootstrap::Variant;
 use tickr_proto::installation::{
     is_safe_tenant_slug, AuthenticationMode, FormationProfile, InstallationBootstrap, TenantTier,
-    FORMATION_PROFILE_ENV,
+    FORMATION_PROFILE_ENV, GUEST_DRAIN_DEADLINE_ENV, GUEST_EXPIRY_OPERATION_ID_ENV,
+    GUEST_LEASE_DEADLINE_ENV, GUEST_LEASE_ID_ENV,
 };
 use tickr_proto::TenantId;
+use uuid::{Uuid, Variant as UuidVariant, Version as UuidVersion};
 
 use crate::formation::{FormationProfile as RuntimeFormationProfile, FormationSelection};
 
 const INSTALLATION_CONFIG_SCHEMA_VERSION: u32 = 1;
 const DEFAULT_INSTALLATION_FILE: &str = "default-installation";
 const TOKEN_ENV: &str = "TICKR_CONTROL_PLANE_BEARER_TOKEN";
+const PENDING_GUEST_BOOTSTRAP_RECEIPT_FILE: &str = "pending-guest-bootstrap-receipt";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InstallationAuthenticationMode {
@@ -330,6 +333,21 @@ impl Installation {
             env::set_var(name, value);
         }
 
+        for name in [
+            GUEST_LEASE_ID_ENV,
+            GUEST_LEASE_DEADLINE_ENV,
+            GUEST_DRAIN_DEADLINE_ENV,
+            GUEST_EXPIRY_OPERATION_ID_ENV,
+        ] {
+            env::remove_var(name);
+        }
+        if let Some(lease) = self.guest_lease.as_ref() {
+            env::set_var(GUEST_LEASE_ID_ENV, &lease.lease_id);
+            env::set_var(GUEST_LEASE_DEADLINE_ENV, &lease.expires_at);
+            env::set_var(GUEST_DRAIN_DEADLINE_ENV, &lease.drain_deadline);
+            env::set_var(GUEST_EXPIRY_OPERATION_ID_ENV, &lease.expiry_operation_id);
+        }
+
         // Only the HTTP and relay client constructors consume this secret-bearing variable.
         env::remove_var(TOKEN_ENV);
         if let Some(credential) = self.credential.as_ref() {
@@ -445,6 +463,40 @@ impl InstallationStore {
             config_root: xdg_home("XDG_CONFIG_HOME", ".config")?.join("tickr"),
             data_root: xdg_home("XDG_DATA_HOME", ".local/share")?.join("tickr"),
         })
+    }
+
+    pub(crate) fn pending_guest_bootstrap_receipt(&self) -> Result<String> {
+        let path = self.config_root.join(PENDING_GUEST_BOOTSTRAP_RECEIPT_FILE);
+        if let Some(receipt) = read_pending_guest_receipt(&path)? {
+            return Ok(receipt);
+        }
+
+        ensure_private_directory(&self.config_root)?;
+        let receipt = Uuid::new_v4().hyphenated().to_string();
+        match write_new_bytes(&path, format!("{receipt}\n").as_bytes()) {
+            Ok(()) => {
+                sync_directory(&self.config_root)?;
+                Ok(receipt)
+            }
+            Err(error) if path_exists(&path)? => read_pending_guest_receipt(&path)?.ok_or(error),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn clear_pending_guest_bootstrap_receipt(&self, expected: &str) -> Result<()> {
+        let path = self.config_root.join(PENDING_GUEST_BOOTSTRAP_RECEIPT_FILE);
+        let stored = read_pending_guest_receipt(&path)?
+            .context("pending Guest bootstrap receipt disappeared before local commit")?;
+        if stored != expected {
+            bail!("pending Guest bootstrap receipt changed before local commit");
+        }
+        fs::remove_file(&path).with_context(|| {
+            format!(
+                "removing pending Guest bootstrap receipt {}",
+                path.display()
+            )
+        })?;
+        sync_directory(&self.config_root)
     }
 
     pub fn create(&self, installation: &Installation) -> Result<ResolvedInstallation> {
@@ -839,6 +891,25 @@ fn write_new_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
         .with_context(|| format!("syncing private file {}", path.display()))
 }
 
+fn read_pending_guest_receipt(path: &Path) -> Result<Option<String>> {
+    let Some(value) = read_private_text(path)? else {
+        return Ok(None);
+    };
+    let Some(receipt) = value.strip_suffix('\n') else {
+        bail!("pending Guest bootstrap receipt is malformed");
+    };
+    let parsed =
+        Uuid::parse_str(receipt).context("pending Guest bootstrap receipt is malformed")?;
+    if receipt.contains('\n')
+        || parsed.get_version() != Some(UuidVersion::Random)
+        || parsed.get_variant() != UuidVariant::RFC4122
+        || parsed.hyphenated().to_string() != receipt
+    {
+        bail!("pending Guest bootstrap receipt is malformed");
+    }
+    Ok(Some(receipt.to_owned()))
+}
+
 fn read_private_text(path: &Path) -> Result<Option<String>> {
     read_private(path, |file| {
         let mut value = String::new();
@@ -920,4 +991,55 @@ fn rename_directory_without_replacement(_source: &Path, _destination: &Path) -> 
         io::ErrorKind::Unsupported,
         "atomic no-replace directory installation is unsupported on this platform",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn store(root: &Path) -> InstallationStore {
+        InstallationStore {
+            config_root: root.join("config"),
+            data_root: root.join("data"),
+        }
+    }
+
+    #[test]
+    fn pending_guest_receipt_is_private_stable_and_removed_only_after_matching_commit() {
+        let temporary = tempdir().unwrap();
+        let store = store(temporary.path());
+        let first = store.pending_guest_bootstrap_receipt().unwrap();
+        let second = store.pending_guest_bootstrap_receipt().unwrap();
+        assert_eq!(first, second);
+        assert_eq!(
+            Uuid::parse_str(&first).unwrap().get_version(),
+            Some(UuidVersion::Random)
+        );
+
+        let path = store.config_root.join(PENDING_GUEST_BOOTSTRAP_RECEIPT_FILE);
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+        assert!(store
+            .clear_pending_guest_bootstrap_receipt(&Uuid::new_v4().to_string())
+            .is_err());
+        assert!(path.exists());
+        store.clear_pending_guest_bootstrap_receipt(&first).unwrap();
+        assert!(!path.exists());
+
+        let replacement = store.pending_guest_bootstrap_receipt().unwrap();
+        assert_ne!(replacement, first);
+    }
+
+    #[test]
+    fn malformed_pending_receipt_fails_closed() {
+        let temporary = tempdir().unwrap();
+        let store = store(temporary.path());
+        ensure_private_directory(&store.config_root).unwrap();
+        write_new_bytes(
+            &store.config_root.join(PENDING_GUEST_BOOTSTRAP_RECEIPT_FILE),
+            b"not-a-receipt\n",
+        )
+        .unwrap();
+        assert!(store.pending_guest_bootstrap_receipt().is_err());
+    }
 }

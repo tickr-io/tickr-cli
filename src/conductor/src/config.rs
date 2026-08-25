@@ -3,6 +3,7 @@ use reqwest::header::{HeaderName, HeaderValue, AUTHORIZATION};
 use reqwest::{RequestBuilder, Url};
 use std::fmt;
 use std::net::IpAddr;
+use std::time::Duration;
 use tickr_proto::installation::{is_safe_tenant_slug, FORMATION_PROFILE_ENV};
 use tickr_proto::TenantId;
 use tonic::metadata::{Ascii, MetadataValue};
@@ -13,6 +14,60 @@ pub const ALLOW_INSECURE_CONTROL_PLANE_LOOPBACK_ENV: &str =
 const TENANT_ID_ENV: &str = "TICKR_TENANT_ID";
 const TENANT_SLUG_HEADER: HeaderName = HeaderName::from_static("x-tickr-tenant-slug");
 const TENANT_ID_HEADER: HeaderName = HeaderName::from_static("x-tickr-tenant-id");
+pub const RELAY_KEEPALIVE_INTERVAL_SECONDS_ENV: &str = "TICKR_RELAY_KEEPALIVE_INTERVAL_SECONDS";
+pub const RELAY_KEEPALIVE_TIMEOUT_SECONDS_ENV: &str = "TICKR_RELAY_KEEPALIVE_TIMEOUT_SECONDS";
+pub const RELAY_MAX_HALF_OPEN_SECONDS_ENV: &str = "TICKR_RELAY_MAX_HALF_OPEN_SECONDS";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RelayKeepaliveConfig {
+    interval: Duration,
+    timeout: Duration,
+    maximum_half_open: Duration,
+}
+
+impl RelayKeepaliveConfig {
+    fn from_values(
+        interval: Option<&str>,
+        timeout: Option<&str>,
+        maximum_half_open: Option<&str>,
+    ) -> Result<Self, ControlPlaneConfigError> {
+        fn positive(value: Option<&str>) -> Result<u64, ControlPlaneConfigError> {
+            value
+                .ok_or(ControlPlaneConfigError::InvalidRelayKeepaliveConfiguration)?
+                .parse::<u64>()
+                .ok()
+                .filter(|value| *value > 0)
+                .ok_or(ControlPlaneConfigError::InvalidRelayKeepaliveConfiguration)
+        }
+
+        let interval = positive(interval)?;
+        let timeout = positive(timeout)?;
+        let maximum_half_open = positive(maximum_half_open)?;
+        let derived = interval
+            .checked_add(timeout)
+            .ok_or(ControlPlaneConfigError::InvalidRelayKeepaliveConfiguration)?;
+        if timeout > interval || maximum_half_open != derived {
+            return Err(ControlPlaneConfigError::InvalidRelayKeepaliveConfiguration);
+        }
+        Ok(Self {
+            interval: Duration::from_secs(interval),
+            timeout: Duration::from_secs(timeout),
+            maximum_half_open: Duration::from_secs(maximum_half_open),
+        })
+    }
+
+    pub(crate) const fn interval(self) -> Duration {
+        self.interval
+    }
+
+    pub(crate) const fn timeout(self) -> Duration {
+        self.timeout
+    }
+
+    pub(crate) const fn maximum_half_open(self) -> Duration {
+        self.maximum_half_open
+    }
+}
 
 #[derive(Debug, thiserror::Error, Clone, Copy, PartialEq, Eq)]
 pub enum ControlPlaneConfigError {
@@ -36,6 +91,8 @@ pub enum ControlPlaneConfigError {
         "Control-plane endpoint must use verified HTTPS, except explicitly enabled loopback HTTP"
     )]
     InsecureEndpoint,
+    #[error("relay keepalive requires explicit positive interval/timeout and maximum half-open equal to their sum, with timeout no greater than interval")]
+    InvalidRelayKeepaliveConfiguration,
 }
 
 /// Shared protected transport policy for Conductor HTTP subqueries.
@@ -221,6 +278,7 @@ pub struct ControlPlaneRelayConfig {
     tenant_slug: String,
     tenant_id: String,
     formation_profile: String,
+    keepalive: RelayKeepaliveConfig,
 }
 
 impl fmt::Debug for ControlPlaneRelayConfig {
@@ -242,14 +300,27 @@ impl ControlPlaneRelayConfig {
         let tenant_slug = std::env::var(tickr_proto::tenant::TENANT_SLUG_ENV).ok();
         let tenant_id = std::env::var(TENANT_ID_ENV).ok();
         let formation_profile = std::env::var(FORMATION_PROFILE_ENV).ok();
-        Self::from_values(
+        let keepalive = RelayKeepaliveConfig::from_values(
+            std::env::var(RELAY_KEEPALIVE_INTERVAL_SECONDS_ENV)
+                .ok()
+                .as_deref(),
+            std::env::var(RELAY_KEEPALIVE_TIMEOUT_SECONDS_ENV)
+                .ok()
+                .as_deref(),
+            std::env::var(RELAY_MAX_HALF_OPEN_SECONDS_ENV)
+                .ok()
+                .as_deref(),
+        )?;
+        let mut config = Self::from_values(
             &endpoint,
             token.as_deref(),
             allow_insecure_loopback.as_deref(),
             tenant_slug.as_deref(),
             tenant_id.as_deref(),
             formation_profile.as_deref(),
-        )
+        )?;
+        config.keepalive = keepalive;
+        Ok(config)
     }
 
     #[cfg(test)]
@@ -304,6 +375,8 @@ impl ControlPlaneRelayConfig {
                 .map_err(|_| ControlPlaneConfigError::InvalidTenantIdentity)?
                 .to_owned(),
             formation_profile: formation_profile.to_owned(),
+            keepalive: RelayKeepaliveConfig::from_values(Some("1"), Some("1"), Some("2"))
+                .expect("test keepalive values are valid"),
         })
     }
 
@@ -324,6 +397,9 @@ impl ControlPlaneRelayConfig {
     }
     pub(crate) fn formation_profile(&self) -> &str {
         &self.formation_profile
+    }
+    pub(crate) const fn keepalive(&self) -> RelayKeepaliveConfig {
+        self.keepalive
     }
 
     pub(crate) fn uses_tls(&self) -> bool {
@@ -686,5 +762,31 @@ mod tests {
             .unwrap_err(),
             ControlPlaneConfigError::InvalidFormationProfile
         );
+    }
+
+    #[test]
+    fn relay_keepalive_is_explicit_positive_and_exactly_bounded() {
+        for (interval, timeout, maximum) in [("30", "10", "40"), ("1", "1", "2")] {
+            let config =
+                RelayKeepaliveConfig::from_values(Some(interval), Some(timeout), Some(maximum))
+                    .unwrap();
+            assert_eq!(
+                config.maximum_half_open(),
+                config.interval() + config.timeout()
+            );
+        }
+
+        for values in [
+            (None, Some("1"), Some("2")),
+            (Some("0"), Some("1"), Some("1")),
+            (Some("1"), Some("2"), Some("3")),
+            (Some("30"), Some("10"), Some("39")),
+            (Some("not-a-number"), Some("1"), Some("2")),
+        ] {
+            assert_eq!(
+                RelayKeepaliveConfig::from_values(values.0, values.1, values.2).unwrap_err(),
+                ControlPlaneConfigError::InvalidRelayKeepaliveConfiguration
+            );
+        }
     }
 }

@@ -505,6 +505,7 @@ async fn list_workflows_handler(
                             &row.build_status,
                         ),
                         build_version: Some(row.build_version),
+                        status: super::dto::WorkflowDefinitionStatus::from_proto(w.status),
                         latest_run_state,
                         completed_runs: completed_counts.get(&id).copied().unwrap_or(0),
                     }
@@ -2166,6 +2167,122 @@ fn render_register(resp: api::ApiCommandResponse) -> Response {
     }
 }
 
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(tag = "kind")]
+enum WorkflowStatusApplication {
+    Applied,
+    Superseded { current_version: i64 },
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+struct WorkflowStatusResponse {
+    application: WorkflowStatusApplication,
+    created: bool,
+    effect_id: String,
+    status: super::dto::WorkflowDefinitionStatus,
+    workflow_id: String,
+    workflow_version: i64,
+}
+
+#[utoipa::path(summary = "Activate Workflow", description = "Mints an immutable Active Workflow version and returns only after Server application acknowledgement.", post, path = "/api/workflows/{workflow_id}/activate", responses((status = 200, body = WorkflowStatusResponse), (status = 400), (status = 404), (status = 409), (status = 500), (status = 503)))]
+async fn activate_workflow_handler(
+    Path(workflow_id): Path<String>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    set_workflow_status(
+        state,
+        workflow_id,
+        tickr_proto::workflow::WorkflowStatus::Active,
+    )
+    .await
+}
+
+#[utoipa::path(summary = "Deactivate Workflow", description = "Mints an immutable Inactive Workflow version and returns only after Server application acknowledgement.", post, path = "/api/workflows/{workflow_id}/deactivate", responses((status = 200, body = WorkflowStatusResponse), (status = 400), (status = 404), (status = 409), (status = 500), (status = 503)))]
+async fn deactivate_workflow_handler(
+    Path(workflow_id): Path<String>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    set_workflow_status(
+        state,
+        workflow_id,
+        tickr_proto::workflow::WorkflowStatus::Inactive,
+    )
+    .await
+}
+
+async fn set_workflow_status(
+    state: Arc<AppState>,
+    workflow_id: String,
+    target: tickr_proto::workflow::WorkflowStatus,
+) -> Response {
+    let request = api::ApiCommandRequest {
+        body: Some(api::api_command_request::Body::SetWorkflowStatus(
+            api::SetWorkflowStatusRequest {
+                workflow_id,
+                target: target as i32,
+            },
+        )),
+    };
+    match state
+        .command_bus
+        .send(request, state.deadlines.workflow_status)
+        .await
+    {
+        Ok(response) => render_workflow_status(response),
+        Err(error) => bus_error_response(error),
+    }
+}
+
+fn render_workflow_status(response: api::ApiCommandResponse) -> Response {
+    use api::api_command_response::Payload;
+    use api::set_workflow_status_payload::Application;
+
+    let status = StatusCode::from_u16(response.status_code as u16)
+        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    match response.payload {
+        Some(Payload::SetWorkflowStatus(payload)) => {
+            let definition_status =
+                match tickr_proto::workflow::WorkflowStatus::try_from(payload.status) {
+                    Ok(tickr_proto::workflow::WorkflowStatus::Active) => {
+                        super::dto::WorkflowDefinitionStatus::Active
+                    }
+                    Ok(tickr_proto::workflow::WorkflowStatus::Inactive) => {
+                        super::dto::WorkflowDefinitionStatus::Inactive
+                    }
+                    Err(_) => return bus_error_response(BusError::Malformed),
+                };
+            let application = match payload.application {
+                Some(Application::Applied(_)) => WorkflowStatusApplication::Applied,
+                Some(Application::Superseded(result)) => WorkflowStatusApplication::Superseded {
+                    current_version: result.current_version,
+                },
+                None => return bus_error_response(BusError::Malformed),
+            };
+            (
+                status,
+                Json(WorkflowStatusResponse {
+                    application,
+                    created: payload.created,
+                    effect_id: payload.effect_id,
+                    status: definition_status,
+                    workflow_id: payload.workflow_id,
+                    workflow_version: payload.workflow_version,
+                }),
+            )
+                .into_response()
+        }
+        Some(Payload::Error(error)) => (
+            status,
+            Json(serde_json::json!({
+                "success": false,
+                "message": public_error_message(status, error.message),
+            })),
+        )
+            .into_response(),
+        _ => bus_error_response(BusError::Malformed),
+    }
+}
+
 /// Request body for `POST /api/workflows/{id}/trigger`. Same shape today's
 /// conductor handler accepts: optional `scheduled_at` and `inputs`, both
 /// defaulted so an empty body is valid.
@@ -2341,11 +2458,19 @@ fn render_trigger(
                 .into_response(),
             None => bus_error_response(BusError::Malformed),
         },
-        Some(Payload::Error(ep)) => (
-            status,
-            Json(serde_json::json!({"error": public_error_message(status, ep.message)})),
-        )
-            .into_response(),
+        Some(Payload::Error(error)) => {
+            let code = api::CommandErrorCode::try_from(error.code)
+                .unwrap_or(api::CommandErrorCode::Internal)
+                .as_str_name();
+            (
+                status,
+                Json(serde_json::json!({
+                    "code": code,
+                    "error": public_error_message(status, error.message),
+                })),
+            )
+                .into_response()
+        }
         _ => bus_error_response(BusError::Malformed),
     }
 }
@@ -4109,6 +4234,8 @@ fn parse_event_type(value: &str) -> Result<&'static str, &'static str> {
         "CreateWorkflowInstance" => EventType::CreateWorkflowInstance,
         "CancelWorkflowInstance" => EventType::CancelWorkflowInstance,
         "WorkflowSubmitted" => EventType::WorkflowSubmitted,
+        "WorkflowActive" => EventType::WorkflowActive,
+        "WorkflowInactive" => EventType::WorkflowInactive,
         "WorkflowInstanceCreated" => EventType::WorkflowInstanceCreated,
         "WorkflowTriggered" => EventType::WorkflowTriggered,
         "WorkflowCompleted" => EventType::WorkflowCompleted,
@@ -4919,6 +5046,8 @@ fn documented_router() -> OpenApiRouter<Arc<AppState>> {
         .routes(routes!(redrive_compaction_quarantine_handler))
         .routes(routes!(list_workflows_handler))
         .routes(routes!(register_handler))
+        .routes(routes!(activate_workflow_handler))
+        .routes(routes!(deactivate_workflow_handler))
         .routes(routes!(get_workflow_detail_handler))
         .routes(routes!(trigger_handler))
         .routes(routes!(patch_instance_handler))
@@ -5339,10 +5468,11 @@ mod tests {
     use super::{
         decode_event_cursor, encode_event_cursor, event_filter_fingerprint, lite_admits_request,
         logs_error_response, order_upcoming, parse_events_query, project_normalized_event_rows,
-        public_http_error, readiness_status, run_name_within_cap, EventCursorDirection,
-        PatchAcceptedResponse, PatchAcceptedStatus, PatchRejectedResponse, PatchRejectedStatus,
-        PatchStatusResponse, RegisterQueuedResponse, RegisterQueuedStatus, RegisterSettledResponse,
-        RegisterSettledStatus, ReplayBody, TenantInfoResponse, TriggerBody, RUN_NAME_MAX_CHARS,
+        public_http_error, readiness_status, render_trigger, run_name_within_cap,
+        EventCursorDirection, PatchAcceptedResponse, PatchAcceptedStatus, PatchRejectedResponse,
+        PatchRejectedStatus, PatchStatusResponse, RegisterQueuedResponse, RegisterQueuedStatus,
+        RegisterSettledResponse, RegisterSettledStatus, ReplayBody, TenantInfoResponse,
+        TriggerBody, RUN_NAME_MAX_CHARS,
     };
     use crate::http::{
         dto::UpcomingInstanceResponse, event_enrichment::normalized_rows, logs_resolver::LogsError,
@@ -5563,6 +5693,14 @@ mod tests {
             ),
             tagged_schema(
                 "workflow_submitted",
+                &[("workflow_id", Uuid, true), ("workflow_version", I64, true)],
+            ),
+            tagged_schema(
+                "workflow_active",
+                &[("workflow_id", Uuid, true), ("workflow_version", I64, true)],
+            ),
+            tagged_schema(
+                "workflow_inactive",
                 &[("workflow_id", Uuid, true), ("workflow_version", I64, true)],
             ),
             tagged_schema(
@@ -6018,5 +6156,29 @@ mod tests {
         let out = order_upcoming(rows, 10);
         let names: Vec<_> = out.iter().map(|r| r.workflow_name.as_str()).collect();
         assert_eq!(names, vec!["soon", "later", "none"]);
+    }
+    #[tokio::test]
+    async fn trigger_admission_error_keeps_typed_code_and_specific_message() {
+        let response = render_trigger(
+            api::ApiCommandResponse {
+                status_code: 409,
+                payload: Some(api::api_command_response::Payload::Error(
+                    api::ErrorPayload {
+                        code: api::CommandErrorCode::GuestLeaseExpired as i32,
+                        message: "Guest lease expired at 2030-01-01T00:00:00+00:00".to_owned(),
+                    },
+                )),
+            },
+            None,
+        );
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({
+                "code": "GUEST_LEASE_EXPIRED",
+                "error": "Guest lease expired at 2030-01-01T00:00:00+00:00",
+            })
+        );
     }
 }

@@ -12,6 +12,8 @@ use std::{
     time::Duration,
 };
 
+use prost::Message;
+
 use redis::{ConnectionInfo, TlsCertificates};
 use tickr::{
     redis_capability_monitor::RedisRoleCapabilityFailure,
@@ -24,7 +26,10 @@ use tickr::{
 };
 use tickr_conductor::{
     patch_pipeline::ParsedPatch,
-    relay::{drain_task_event_source, TaskEventProjection, TaskEventProjector},
+    proto::{EntityType, RelayDelivery, RelaySettlement, RelaySettlementState},
+    relay::{
+        drain_task_event_source, record_relay_settlement, TaskEventProjection, TaskEventProjector,
+    },
 };
 use tickr_executor::wire::{encode_task_event, DispatchedTask, EmitKind};
 use tickr_proto::{
@@ -424,8 +429,17 @@ async fn production_interfaces_preserve_encoded_nonterminal_and_terminal_envelop
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(redelivered.entity_type, EntityType::RelayDelivery as i32);
+    let redelivered = RelayDelivery::decode(redelivered.payload.as_slice()).unwrap();
     assert_eq!(redelivered.payload, nonterminal);
-
+    record_relay_settlement(&RelaySettlement {
+        effect_id: redelivered.effect_id,
+        source_adapter: redelivered.source_adapter,
+        effect_kind: redelivered.effect_kind,
+        state: RelaySettlementState::Applied as i32,
+        domain_result: None,
+    })
+    .unwrap();
     let terminal = encode_task_event(&task, executor_id, EmitKind::Failed);
     writer
         .stage("dispatch.production.terminal", &terminal)
@@ -435,7 +449,17 @@ async fn production_interfaces_preserve_encoded_nonterminal_and_terminal_envelop
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(delivered.entity_type, EntityType::RelayDelivery as i32);
+    let delivered = RelayDelivery::decode(delivered.payload.as_slice()).unwrap();
     assert_eq!(delivered.payload, terminal);
+    record_relay_settlement(&RelaySettlement {
+        effect_id: delivered.effect_id,
+        source_adapter: delivered.source_adapter,
+        effect_kind: delivered.effect_kind,
+        state: RelaySettlementState::Applied as i32,
+        domain_result: None,
+    })
+    .unwrap();
     cancellation.cancel();
     drain.await.unwrap();
 

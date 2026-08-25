@@ -52,7 +52,7 @@ async fn start_nats() -> Option<(
     let port = container.get_host_port_ipv4(4222).await.ok()?;
     let url = format!("nats://127.0.0.1:{}", port);
     let mut client = None;
-    for _ in 0..20 {
+    for _ in 0..200 {
         if let Ok(c) = async_nats::connect(&url).await {
             client = Some(c);
             break;

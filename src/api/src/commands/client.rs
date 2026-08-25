@@ -184,6 +184,7 @@ impl Drop for CorrelationGuard {
 #[derive(Clone, Copy, Debug)]
 pub struct CommandDeadlines {
     pub register: Duration,
+    pub workflow_status: Duration,
     pub trigger: Duration,
     pub cancel: Duration,
     pub wakeup: Duration,
@@ -208,6 +209,7 @@ impl Default for CommandDeadlines {
     fn default() -> Self {
         Self {
             register: Duration::from_secs(30),
+            workflow_status: Duration::from_secs(35),
             trigger: Duration::from_secs(5),
             cancel: Duration::from_secs(20),
             wakeup: Duration::from_secs(10),

@@ -4,6 +4,8 @@ import {
   useQuery,
   useQueryClient,
   type UseQueryOptions,
+  type UseMutationResult,
+  type UseQueryResult,
 } from '@tanstack/react-query';
 import { api, unwrap } from './client';
 import type {
@@ -12,6 +14,7 @@ import type {
   EventPage,
   Workflow,
   WorkflowDetail,
+  WorkflowStatusResponse,
   WorkflowInstance,
   InstanceSnapshot,
   InstanceContext,
@@ -137,11 +140,40 @@ export function useServerEvent(
   });
 }
 
-export function useWorkflows(opts?: Opts<Workflow[]>) {
+export type WorkflowsQueryResult = UseQueryResult<Workflow[], Error>;
+
+export function useWorkflows(opts?: Opts<Workflow[]>): WorkflowsQueryResult {
   return useQuery({
     queryKey: ['workflows'],
     queryFn: () => unwrap(api.GET('/api/workflows', {})),
     ...opts,
+  });
+}
+
+export interface SetWorkflowStatusVariables {
+  workflowId: string;
+  target: 'Active' | 'Inactive';
+}
+
+export type SetWorkflowStatusMutation = UseMutationResult<
+  WorkflowStatusResponse,
+  Error,
+  SetWorkflowStatusVariables
+>;
+
+export function useSetWorkflowStatus(): SetWorkflowStatusMutation {
+  const queryClient = useQueryClient();
+  return useMutation<WorkflowStatusResponse, Error, SetWorkflowStatusVariables>({
+    mutationFn: ({ workflowId, target }) => {
+      const params = { params: { path: { workflow_id: workflowId } } };
+      return target === 'Active'
+        ? unwrap(api.POST('/api/workflows/{workflow_id}/activate', params))
+        : unwrap(api.POST('/api/workflows/{workflow_id}/deactivate', params));
+    },
+    onSuccess: (_result, { workflowId }) => {
+      void queryClient.invalidateQueries({ queryKey: ['workflows'] });
+      void queryClient.invalidateQueries({ queryKey: ['workflowDetail', workflowId] });
+    },
   });
 }
 

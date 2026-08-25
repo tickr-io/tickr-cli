@@ -4,7 +4,11 @@
 //! writer repository and serializes dispatch staging, claim, liveness, and
 //! TaskEvent staging without exposing SQLite or channel internals.
 
+use prost::Message;
 use sha2::{Digest, Sha256};
+use tickr_conductor::relay::{
+    await_relay_settlement, cancel_relay_settlement, tracked_task_event_delivery_message,
+};
 use tickr_executor::local_pickup::{
     CancellationReconciliation, ClaimLocalPickup, ClaimWriteError, DueLocalPickup,
     LocalAttemptOutcome, LocalCancellationFence, LocalPickupClaim, PendingLocalDispatch,
@@ -19,7 +23,7 @@ use tickr_migrations::task_pickup_repository::{
     TaskCancellationReconciliation, TaskPickupClaim, TaskPickupTerminalElection,
     TaskPickupTerminalOutcome,
 };
-use tickr_proto::{ConductorRelayMessage, EntityType};
+use tickr_proto::{task as tc, ConductorRelayMessage, EntityType, RelaySettlementState};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -556,8 +560,8 @@ impl LocalTaskPickupWriterClient {
         receive.await.map_err(|_| writer_stopped())?
     }
 
-    /// Forward one staged TaskEvent and only then complete its local outbox row.
-    /// A crash between those steps redelivers the unchanged published envelope.
+    /// Forward one staged TaskEvent and complete its local outbox row only after
+    /// the Control plane durably settles the exact delivery identity.
     pub async fn forward_next_task_event(
         &self,
         relay_tx: &mpsc::Sender<ConductorRelayMessage>,
@@ -565,17 +569,37 @@ impl LocalTaskPickupWriterClient {
         let Some(event) = self.next_task_event().await? else {
             return Ok(false);
         };
-        relay_tx
-            .send(ConductorRelayMessage {
-                entity_type: EntityType::TaskEvent as i32,
-                payload: event.event.clone(),
-                tenant_id: None,
-                tenant_slug: None,
-            })
+        let task_event = match tc::TaskEvent::decode(event.event.as_slice()) {
+            Ok(task_event) => task_event,
+            Err(error) => {
+                if !self.complete_task_event(&event, pickup_now()).await? {
+                    return Err("poison local TaskEvent was already completed".to_owned());
+                }
+                eprintln!("dropping undeserializable local TaskEvent: {error}");
+                return Ok(true);
+            }
+        };
+        let (effect_id, message) = tracked_task_event_delivery_message(&task_event)
+            .map_err(|error| format!("prepare local TaskEvent relay delivery: {error}"))?;
+        if let Err(error) = relay_tx.send(message).await {
+            cancel_relay_settlement(&effect_id);
+            return Err(format!(
+                "local TaskEvent relay closed before forward: {error}"
+            ));
+        }
+        match await_relay_settlement(&effect_id)
             .await
-            .map_err(|error| format!("local TaskEvent relay closed before forward: {error}"))?;
+            .map_err(|error| format!("await local TaskEvent settlement: {error}"))?
+        {
+            RelaySettlementState::Applied | RelaySettlementState::TenantExpired => {}
+            state => {
+                return Err(format!(
+                    "local TaskEvent received non-terminal settlement state {state:?}"
+                ));
+            }
+        }
         if !self.complete_task_event(&event, pickup_now()).await? {
-            return Err("forwarded local TaskEvent was already completed".to_owned());
+            return Err("settled local TaskEvent was already completed".to_owned());
         }
         Ok(true)
     }
@@ -1053,6 +1077,7 @@ mod tests {
 
     use sqlx::sqlite::SqlitePoolOptions;
     use tempfile::TempDir;
+    use tickr_conductor::relay::record_relay_settlement;
     use tickr_executor::local_pickup::{
         new_pickup_identity, CancellationReconciliation, LocalExecutorCapacity, LocalTaskHandler,
         NoopPickupCheckpoint, PickupBoundary, PickupCheckpoint, PickupOutcome,
@@ -1066,11 +1091,37 @@ mod tests {
     use tickr_migrations::task_pickup_repository::TaskPickupSnapshot;
     use tickr_migrations::{apply_sqlite, sqlite_writer_options, MigrationTarget};
     use tickr_proto::config::DataPlaneSql;
+    use tickr_proto::{RelayDelivery, RelaySettlement};
     use tokio::process::{Child, Command};
     use tokio::task::JoinHandle;
     use tokio::time::{sleep, timeout};
 
     use super::*;
+
+    async fn forward_and_settle_task_event(
+        client: &LocalTaskPickupWriterClient,
+        relay_tx: &mpsc::Sender<ConductorRelayMessage>,
+        relay_rx: &mut mpsc::Receiver<ConductorRelayMessage>,
+    ) -> ConductorRelayMessage {
+        let client = client.clone();
+        let relay_tx = relay_tx.clone();
+        let forward = tokio::spawn(async move { client.forward_next_task_event(&relay_tx).await });
+        let message = relay_rx.recv().await.expect("forwarded TaskEvent delivery");
+        assert_eq!(message.entity_type, EntityType::RelayDelivery as i32);
+        let delivery =
+            RelayDelivery::decode(message.payload.as_slice()).expect("decode TaskEvent delivery");
+        assert_eq!(delivery.effect_kind, EntityType::TaskEvent as i32);
+        record_relay_settlement(&RelaySettlement {
+            effect_id: delivery.effect_id,
+            source_adapter: delivery.source_adapter,
+            effect_kind: delivery.effect_kind,
+            state: RelaySettlementState::Applied as i32,
+            domain_result: None,
+        })
+        .expect("settle TaskEvent delivery");
+        assert!(forward.await.expect("join TaskEvent forward").unwrap());
+        message
+    }
 
     #[derive(Clone)]
     struct RealChildLauncher {
@@ -2065,37 +2116,24 @@ mod tests {
 
         let (relay_tx, mut relay_rx) = mpsc::channel(8);
         for _ in 0..2 {
-            assert!(runtime
-                .client
-                .forward_next_task_event(&relay_tx)
-                .await
-                .unwrap());
-            assert_eq!(
-                relay_rx.recv().await.unwrap().entity_type,
-                EntityType::TaskEvent as i32
-            );
+            forward_and_settle_task_event(&runtime.client, &relay_tx, &mut relay_rx).await;
         }
         let terminal = runtime.client.next_task_event().await.unwrap().unwrap();
         assert_eq!(terminal.kind, "Completed");
-        relay_tx
-            .send(ConductorRelayMessage {
-                entity_type: EntityType::TaskEvent as i32,
-                payload: terminal.event.clone(),
-                tenant_id: None,
-                tenant_slug: None,
-            })
-            .await
-            .unwrap();
+        let client = runtime.client.clone();
+        let forward_tx = relay_tx.clone();
+        let forward_before_crash =
+            tokio::spawn(async move { client.forward_next_task_event(&forward_tx).await });
         let forwarded_before_crash = relay_rx.recv().await.unwrap();
+        let unsettled = RelayDelivery::decode(forwarded_before_crash.payload.as_slice()).unwrap();
+        forward_before_crash.abort();
+        let _ = forward_before_crash.await;
+        cancel_relay_settlement(&unsettled.effect_id);
         runtime.stop().await;
 
         let restart = WriterRuntime::normal(repository.clone());
-        assert!(restart
-            .client
-            .forward_next_task_event(&relay_tx)
-            .await
-            .unwrap());
-        let replayed = relay_rx.recv().await.unwrap();
+        let replayed =
+            forward_and_settle_task_event(&restart.client, &relay_tx, &mut relay_rx).await;
         assert_eq!(replayed.payload, forwarded_before_crash.payload);
         assert!(!restart
             .client

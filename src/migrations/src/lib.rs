@@ -15,6 +15,7 @@ pub mod compaction_quarantine_repository;
 pub mod compaction_repository;
 pub mod context_archive;
 pub mod definition_repository;
+mod definition_status_repository;
 pub mod encoding;
 pub mod event_repository;
 pub mod patch_repository;
@@ -97,6 +98,14 @@ pub const LOGICAL_MIGRATIONS: &[LogicalMigrationIdentity] = &[
     LogicalMigrationIdentity {
         version: 15,
         name: "complete_activity_coverage",
+    },
+    LogicalMigrationIdentity {
+        version: 16,
+        name: "workflow_status_settlement",
+    },
+    LogicalMigrationIdentity {
+        version: 17,
+        name: "instance_admission_results",
     },
 ];
 

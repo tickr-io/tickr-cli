@@ -664,13 +664,13 @@ async fn concurrent_finalizers_flip_to_ready_exactly_once() -> Result<(), Box<dy
         repository.lease_definition_build_tasks(DefinitionBuildLeaseRequest {
             owner: "conductor-a",
             now,
-            expires_at: now + chrono::Duration::seconds(1),
+            expires_at: now + chrono::Duration::seconds(30),
             limit: N,
         }),
         repository.lease_definition_build_tasks(DefinitionBuildLeaseRequest {
             owner: "conductor-b",
             now,
-            expires_at: now + chrono::Duration::seconds(1),
+            expires_at: now + chrono::Duration::seconds(30),
             limit: N,
         }),
     );

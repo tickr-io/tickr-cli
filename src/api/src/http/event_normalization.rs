@@ -97,6 +97,14 @@ pub enum EventFacts {
         workflow_id: Uuid,
         workflow_version: i64,
     },
+    WorkflowActive {
+        workflow_id: Uuid,
+        workflow_version: i64,
+    },
+    WorkflowInactive {
+        workflow_id: Uuid,
+        workflow_version: i64,
+    },
     WorkflowInstanceCreated {
         workflow_instance_id: Uuid,
         originating_signal_id: Option<Uuid>,
@@ -207,6 +215,8 @@ enum CurrentEventType {
     CreateWorkflowInstance,
     CancelWorkflowInstance,
     WorkflowSubmitted,
+    WorkflowActive,
+    WorkflowInactive,
     WorkflowInstanceCreated,
     WorkflowTriggered,
     WorkflowCompleted,
@@ -229,10 +239,12 @@ enum CurrentEventType {
 
 impl CurrentEventType {
     #[cfg(test)]
-    const ALL: [Self; 21] = [
+    const ALL: [Self; 23] = [
         Self::CreateWorkflowInstance,
         Self::CancelWorkflowInstance,
         Self::WorkflowSubmitted,
+        Self::WorkflowActive,
+        Self::WorkflowInactive,
         Self::WorkflowInstanceCreated,
         Self::WorkflowTriggered,
         Self::WorkflowCompleted,
@@ -258,6 +270,8 @@ impl CurrentEventType {
             "CreateWorkflowInstance" => Self::CreateWorkflowInstance,
             "CancelWorkflowInstance" => Self::CancelWorkflowInstance,
             "WorkflowSubmitted" => Self::WorkflowSubmitted,
+            "WorkflowActive" => Self::WorkflowActive,
+            "WorkflowInactive" => Self::WorkflowInactive,
             "WorkflowInstanceCreated" => Self::WorkflowInstanceCreated,
             "WorkflowTriggered" => Self::WorkflowTriggered,
             "WorkflowCompleted" => Self::WorkflowCompleted,
@@ -285,6 +299,8 @@ impl CurrentEventType {
             Self::CreateWorkflowInstance => "CreateWorkflowInstance",
             Self::CancelWorkflowInstance => "CancelWorkflowInstance",
             Self::WorkflowSubmitted => "WorkflowSubmitted",
+            Self::WorkflowActive => "WorkflowActive",
+            Self::WorkflowInactive => "WorkflowInactive",
             Self::WorkflowInstanceCreated => "WorkflowInstanceCreated",
             Self::WorkflowTriggered => "WorkflowTriggered",
             Self::WorkflowCompleted => "WorkflowCompleted",
@@ -467,6 +483,37 @@ fn normalize_known(
                     workflow_id,
                     workflow_version,
                 },
+            }
+        }
+        CurrentEventType::WorkflowActive | CurrentEventType::WorkflowInactive => {
+            let workflow = fields
+                .get("workflow")
+                .and_then(Value::as_object)
+                .ok_or_else(|| invalid(event_type, "invalid workflow"))?;
+            let workflow_id = required_uuid(workflow, "id", event_type)?;
+            let workflow_version = required_value(workflow, "version", event_type)?;
+            let name = optional_string(workflow, "name", event_type)?;
+            let facts = match event_type {
+                CurrentEventType::WorkflowActive => EventFacts::WorkflowActive {
+                    workflow_id,
+                    workflow_version,
+                },
+                CurrentEventType::WorkflowInactive => EventFacts::WorkflowInactive {
+                    workflow_id,
+                    workflow_version,
+                },
+                _ => unreachable!("status arm is exhaustive"),
+            };
+            NormalizedEvent {
+                subject: Some(subject(
+                    EventEntityKind::Workflow,
+                    workflow_id,
+                    name,
+                    None,
+                    None,
+                )),
+                references: Vec::new(),
+                facts,
             }
         }
         CurrentEventType::WorkflowInstanceCreated => {
@@ -1070,8 +1117,8 @@ mod tests {
     }
 
     #[test]
-    fn current_event_type_parser_and_normalizer_are_exactly_the_twenty_one_type_matrix() {
-        assert_eq!(CurrentEventType::ALL.len(), 21);
+    fn current_event_type_parser_and_normalizer_are_exactly_the_twenty_three_type_matrix() {
+        assert_eq!(CurrentEventType::ALL.len(), 23);
         for event_type in CurrentEventType::ALL {
             assert_eq!(CurrentEventType::parse(event_type.name()), Some(event_type));
         }
@@ -1224,6 +1271,42 @@ mod tests {
                     facts: EventFacts::WorkflowSubmitted {
                         workflow_id: workflow,
                         workflow_version: 7,
+                    },
+                },
+            ),
+            (
+                "WorkflowActive",
+                json!({"workflow": {"id": workflow, "version": 8, "name": "orders"}}),
+                NormalizedEvent {
+                    subject: Some(expected_subject(
+                        EventEntityKind::Workflow,
+                        workflow,
+                        Some("orders"),
+                        None,
+                        None,
+                    )),
+                    references: vec![],
+                    facts: EventFacts::WorkflowActive {
+                        workflow_id: workflow,
+                        workflow_version: 8,
+                    },
+                },
+            ),
+            (
+                "WorkflowInactive",
+                json!({"workflow": {"id": workflow, "version": 9, "name": "orders"}}),
+                NormalizedEvent {
+                    subject: Some(expected_subject(
+                        EventEntityKind::Workflow,
+                        workflow,
+                        Some("orders"),
+                        None,
+                        None,
+                    )),
+                    references: vec![],
+                    facts: EventFacts::WorkflowInactive {
+                        workflow_id: workflow,
+                        workflow_version: 9,
                     },
                 },
             ),

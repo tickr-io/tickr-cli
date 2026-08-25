@@ -100,15 +100,28 @@ impl WorkflowBuildStatus {
     }
 }
 
+#[derive(Serialize, Deserialize, ToSchema, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkflowDefinitionStatus {
+    Active,
+    Inactive,
+}
+
+impl WorkflowDefinitionStatus {
+    pub fn from_proto(value: i32) -> Self {
+        match tickr_proto::workflow::WorkflowStatus::try_from(value) {
+            Ok(tickr_proto::workflow::WorkflowStatus::Active) => Self::Active,
+            Ok(tickr_proto::workflow::WorkflowStatus::Inactive) | Err(_) => Self::Inactive,
+        }
+    }
+}
+
 /// Projection of a registered workflow definition for the workflows list view.
 /// `trigger` is the workflow's firing projection, serialised in its canonical
 /// shape (`{"Cron":"<expr>"}` | `"FireNow"` | `{"WaitsOnSignal":{..}}`);
 /// the UI's Schedule cell discriminates on it.
 ///
-/// `version` is the latest *live* version (the one that would run today);
-/// `build_status`/`build_version` describe the latest registration's build
-/// outcome. The definition's Active/Inactive `WorkflowStatus` is deliberately
-/// absent — it lives on the Definition tab, never conflated with build state.
+/// `version` is the latest live version and `status` is the latest immutable
+/// definition version's Active/Inactive admission state.
 #[derive(Serialize, Deserialize, ToSchema, Debug, Clone, PartialEq, Eq)]
 #[schema(as = Workflow)]
 pub struct WorkflowResponse {
@@ -123,6 +136,7 @@ pub struct WorkflowResponse {
     pub version: Option<i64>,
     pub build_status: WorkflowBuildStatus,
     pub build_version: Option<i64>,
+    pub status: WorkflowDefinitionStatus,
     /// State of the newest *fired* instance (the `WorkflowState` Debug string),
     /// or `None` if the workflow has never fired. Future-armed instances are
     /// excluded from this universe.
@@ -381,6 +395,8 @@ pub enum EventType {
     CreateWorkflowInstance,
     CancelWorkflowInstance,
     WorkflowSubmitted,
+    WorkflowActive,
+    WorkflowInactive,
     WorkflowInstanceCreated,
     WorkflowTriggered,
     WorkflowCompleted,
@@ -407,6 +423,8 @@ impl EventType {
             Self::CreateWorkflowInstance => "CreateWorkflowInstance",
             Self::CancelWorkflowInstance => "CancelWorkflowInstance",
             Self::WorkflowSubmitted => "WorkflowSubmitted",
+            Self::WorkflowActive => "WorkflowActive",
+            Self::WorkflowInactive => "WorkflowInactive",
             Self::WorkflowInstanceCreated => "WorkflowInstanceCreated",
             Self::WorkflowTriggered => "WorkflowTriggered",
             Self::WorkflowCompleted => "WorkflowCompleted",

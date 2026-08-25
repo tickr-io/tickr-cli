@@ -7,6 +7,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
+use prost::Message;
 use sqlx::sqlite::SqlitePoolOptions;
 use tempfile::TempDir;
 use testcontainers_modules::nats::{Nats, NatsServerCmd};
@@ -29,7 +30,7 @@ use tickr_migrations::backend::{
 use tickr_proto::codec::signal::decode_signal;
 use tickr_proto::config::DataPlaneSql;
 use tickr_proto::signal as sp;
-use tickr_proto::ConductorRelayMessage;
+use tickr_proto::{ConductorRelayMessage, EntityType, RelayDelivery};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -169,7 +170,11 @@ async fn exercise_backend(kind: BackendKind) {
             .await
             .expect("cancel reaches relay")
             .expect("relay remains open");
-        let signal = decode_signal(&message.payload).expect("decode Cancel Signal");
+        assert_eq!(message.entity_type, EntityType::RelayDelivery as i32);
+        let delivery =
+            RelayDelivery::decode(message.payload.as_slice()).expect("decode RelayDelivery");
+        assert_eq!(delivery.effect_kind, EntityType::Signal as i32);
+        let signal = decode_signal(&delivery.payload).expect("decode Cancel Signal");
         let signal_id = Uuid::parse_str(&signal.signal_id).expect("Signal identity is a UUID");
         let activity_reader = backend_activity_reader;
         let activity = activity_reader
@@ -192,6 +197,8 @@ async fn exercise_backend(kind: BackendKind) {
         let applied = sp::SignalApplied {
             signal_id: signal_id.to_string(),
             matched_count: 7,
+            workflow_instance_id: None,
+            instance_admission_rejection: None,
         };
         assert_eq!(
             tickr_conductor::relay::persist_signal_applied_evidence(
@@ -268,6 +275,7 @@ async fn exercise_backend(kind: BackendKind) {
     assert_eq!(effects[0].authoritative_evidence_count, Some(7));
     assert_authoritative_settlement_without_legacy_row(&backend, 0).await;
     assert_authoritative_settlement_without_legacy_row(&backend, 11).await;
+    assert_instance_admission_settlement(&backend).await;
 }
 
 async fn assert_authoritative_settlement_without_legacy_row(
@@ -332,6 +340,8 @@ async fn assert_authoritative_settlement_without_legacy_row(
     let applied = sp::SignalApplied {
         signal_id: signal_id.to_string(),
         matched_count,
+        workflow_instance_id: None,
+        instance_admission_rejection: None,
     };
     let persisted_signal_id =
         tickr_conductor::relay::persist_signal_applied_evidence(writer.as_ref(), &applied)
@@ -384,6 +394,79 @@ async fn assert_authoritative_settlement_without_legacy_row(
         Some(i64::from(matched_count))
     );
     assert_eq!(settled_effects[0].observed_at, planned_effect_observed_at);
+}
+
+async fn assert_instance_admission_settlement(backend: &LawBackend) {
+    use tickr_migrations::activity_repository::InstanceAdmissionResult;
+
+    let signal_id = Uuid::new_v4();
+    let workflow_id = Uuid::new_v4();
+    backend
+        .writer()
+        .record_standalone_activity_signal(
+            &StandaloneActivitySignalInput {
+                signal_id,
+                minted_at: chrono::Utc::now(),
+                variant: "Trigger",
+                source_kind: "OperatorCommand",
+            },
+            &[PlannedActivityEffectInput {
+                signal_id,
+                kind: ActivityEffectKind::Trigger,
+                target_kind: Some(ActivityEffectTargetKind::Workflow),
+                target_id: Some(workflow_id),
+                workflow_id: Some(workflow_id),
+                workflow_instance_id: None,
+                edge_id: None,
+            }],
+        )
+        .await
+        .expect("record Trigger Activity");
+    assert!(backend
+        .writer()
+        .mark_activity_signal_dispatching(signal_id)
+        .await
+        .unwrap());
+
+    let applied = sp::SignalApplied {
+        signal_id: signal_id.to_string(),
+        matched_count: 0,
+        workflow_instance_id: None,
+        instance_admission_rejection: Some(sp::InstanceAdmissionRejection {
+            reason: sp::InstanceAdmissionRejectionReason::WorkflowConcurrencyLimit as i32,
+            lease_deadline: None,
+            tenant_lifecycle: None,
+            workflow_version: None,
+            limit: Some(10),
+        }),
+    };
+    tickr_conductor::relay::persist_signal_applied_evidence(backend.writer().as_ref(), &applied)
+        .await
+        .expect("persist typed instance admission rejection");
+    tickr_conductor::relay::persist_signal_applied_evidence(backend.writer().as_ref(), &applied)
+        .await
+        .expect("duplicate typed rejection converges");
+
+    let stored = backend
+        .writer()
+        .instance_admission_result(signal_id)
+        .await
+        .unwrap()
+        .expect("typed admission rejection remains durable");
+    let InstanceAdmissionResult::Rejected(rejection) = stored else {
+        panic!("expected rejected instance admission");
+    };
+    assert_eq!(rejection.code, "WORKFLOW_CONCURRENCY_LIMIT");
+    assert_eq!(rejection.limit, Some(10));
+    let signal = backend
+        .reader()
+        .activity_signal(signal_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(signal.state, "Settled");
+    assert_eq!(signal.result.as_deref(), Some("Failed"));
+    assert_eq!(signal.applied_effect_count, 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

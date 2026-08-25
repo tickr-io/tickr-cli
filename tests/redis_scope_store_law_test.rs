@@ -726,17 +726,30 @@ async fn real_redis_scope_laws_cover_bytes_atomicity_limits_restart_seal_corrupt
 }
 
 fn docker_port(name: &str) -> u16 {
-    let output = Command::new("docker")
-        .args(["port", name, "6379/tcp"])
-        .output()
-        .expect("query Redis port");
-    assert!(output.status.success(), "query Redis port failed");
-    String::from_utf8(output.stdout)
-        .expect("Docker port is UTF-8")
-        .trim()
-        .rsplit_once(':')
-        .and_then(|(_, port)| port.parse().ok())
-        .expect("Docker returned Redis port")
+    let mut last_failure = String::new();
+    for _ in 0..100 {
+        let output = Command::new("docker")
+            .args(["port", name, "6379/tcp"])
+            .output()
+            .expect("query Redis port");
+        if output.status.success() {
+            if let Some(port) = String::from_utf8_lossy(&output.stdout)
+                .trim()
+                .rsplit_once(':')
+                .and_then(|(_, port)| port.parse().ok())
+            {
+                return port;
+            }
+        }
+        last_failure = format!(
+            "status={}; stdout={}; stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout).trim(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("query Redis port failed after bounded retry: {last_failure}");
 }
 
 fn generate_tls(path: &PathBuf) -> String {

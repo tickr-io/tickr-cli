@@ -532,6 +532,9 @@ mod tests {
     use tickr_proto::archive::{ArchiveProjection, CompactionEnvelope};
     use tickr_proto::config::DataPlaneSql;
     use tickr_proto::instance::SnapshotTaskInstance;
+    use tickr_proto::{
+        ConductorRelayMessage, EntityType, RelayDelivery, RelaySettlement, RelaySettlementState,
+    };
 
     use super::*;
     use crate::local_log_staging::{LogExit, LogRecordIdentity, LogRecordSubmission};
@@ -739,6 +742,28 @@ mod tests {
         formation
     }
 
+    fn spawn_compaction_ack_settler(
+        mut acknowledgements: tokio::sync::mpsc::Receiver<ConductorRelayMessage>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let Some(message) = acknowledgements.recv().await else {
+                return;
+            };
+            assert_eq!(message.entity_type, EntityType::RelayDelivery as i32);
+            let delivery =
+                RelayDelivery::decode(message.payload.as_slice()).expect("decode RelayDelivery");
+            assert_eq!(delivery.effect_kind, EntityType::CompactionAck as i32);
+            tickr_conductor::relay::record_relay_settlement(&RelaySettlement {
+                effect_id: delivery.effect_id,
+                source_adapter: delivery.source_adapter,
+                effect_kind: delivery.effect_kind,
+                state: RelaySettlementState::Applied as i32,
+                domain_result: None,
+            })
+            .expect("settle Compaction acknowledgement application");
+        })
+    }
+
     fn child_status(
         formation: &TestFormation,
         operation: &str,
@@ -792,8 +817,9 @@ mod tests {
                     }
                 }
                 "drain" => {
-                    let (ack_tx, _ack_rx) = tokio::sync::mpsc::channel(1);
+                    let (ack_tx, ack_rx) = tokio::sync::mpsc::channel(1);
                     tickr_conductor::relay::init_relay_tx(ack_tx).await;
+                    let _settler = spawn_compaction_ack_settler(ack_rx);
                     assert!(LocalCompactionDrain::new(&writer, &data_directory)
                         .drain_next()
                         .await
@@ -887,8 +913,9 @@ mod tests {
 
             let data_directory = DataDirectory::admit(&formation.data_path).unwrap();
             let writer = open_writer(&formation.database_url).await;
-            let (ack_tx, _ack_rx) = tokio::sync::mpsc::channel(4);
+            let (ack_tx, ack_rx) = tokio::sync::mpsc::channel(4);
             tickr_conductor::relay::init_relay_tx(ack_tx).await;
+            let settler = spawn_compaction_ack_settler(ack_rx);
             let progressed = LocalCompactionDrain::new(&writer, &data_directory)
                 .drain_next()
                 .await
@@ -902,6 +929,7 @@ mod tests {
                 .drain_next()
                 .await
                 .unwrap());
+            settler.abort();
             writer.close().await;
             drop(data_directory);
             assert_converged(&formation).await;

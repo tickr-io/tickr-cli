@@ -23,10 +23,12 @@ use testcontainers_modules::nats::{Nats, NatsServerCmd};
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use testcontainers_modules::testcontainers::ImageExt;
 use tickr_conductor::nats_ingress::{self, RelaySendOutcome, RelaySender};
+use tickr_conductor::relay::record_relay_settlement;
 use tickr_migrations::backend::{ReadOnlyRepositoryBundle, WriterRepositoryBundle};
 use tickr_proto::codec::definition::definition_proto_to_json;
 use tickr_proto::signal as sp;
 use tickr_proto::workflow as wf;
+use tickr_proto::{EntityType, RelayDelivery, RelaySettlement, RelaySettlementState};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -927,8 +929,19 @@ async fn wakeup_envelope_with_subscriber_forwards_trigger() {
             .await
             .expect("NATS Wakeup fan-out crosses relay")
             .expect("relay channel still open");
-        if msg.entity_type == tickr_proto::EntityType::Signal as i32 {
-            let signal = sp::Signal::decode(&msg.payload[..]).expect("decode Trigger");
+        assert_eq!(msg.entity_type, EntityType::RelayDelivery as i32);
+        let delivery =
+            RelayDelivery::decode(msg.payload.as_slice()).expect("decode Wakeup relay delivery");
+        record_relay_settlement(&RelaySettlement {
+            effect_id: delivery.effect_id.clone(),
+            source_adapter: delivery.source_adapter.clone(),
+            effect_kind: delivery.effect_kind,
+            state: RelaySettlementState::Applied as i32,
+            domain_result: None,
+        })
+        .expect("settle Wakeup relay delivery");
+        if delivery.effect_kind == EntityType::Signal as i32 {
+            let signal = sp::Signal::decode(delivery.payload.as_slice()).expect("decode Trigger");
             activity_signal_ids.insert(Uuid::parse_str(&signal.signal_id).unwrap());
             match signal.variant {
                 Some(sp::signal::Variant::Trigger(trigger)) => {
@@ -942,15 +955,19 @@ async fn wakeup_envelope_with_subscriber_forwards_trigger() {
                 }
                 other => panic!("expected Trigger variant, got {other:?}"),
             }
-        } else if msg.entity_type == tickr_proto::EntityType::GateOutcome as i32 {
-            let outcome = sp::GateOutcome::decode(&msg.payload[..]).expect("decode GateOutcome");
+        } else if delivery.effect_kind == EntityType::GateOutcome as i32 {
+            let outcome =
+                sp::GateOutcome::decode(delivery.payload.as_slice()).expect("decode GateOutcome");
             activity_signal_ids.insert(Uuid::parse_str(&outcome.signal_id).unwrap());
             gate_target = Some((
                 Uuid::parse_str(&outcome.workflow_instance_id).unwrap(),
                 Uuid::parse_str(&outcome.edge_id).unwrap(),
             ));
         } else {
-            panic!("unexpected Wakeup relay entity type {}", msg.entity_type);
+            panic!(
+                "unexpected Wakeup relay effect kind {}",
+                delivery.effect_kind
+            );
         }
     }
     assert_eq!(
@@ -1637,6 +1654,8 @@ async fn real_event_consumer_settles_external_bytag_roots_from_authoritative_evi
         let applied = sp::SignalApplied {
             signal_id: signal_id.to_string(),
             matched_count: *matched_count,
+            workflow_instance_id: None,
+            instance_admission_rejection: None,
         };
         assert_eq!(
             tickr_conductor::relay::persist_signal_applied_evidence(
@@ -1707,6 +1726,8 @@ async fn real_event_consumer_settles_external_bytag_roots_from_authoritative_evi
         let duplicate = sp::SignalApplied {
             signal_id: signal_id.to_string(),
             matched_count: *matched_count,
+            workflow_instance_id: None,
+            instance_admission_rejection: None,
         };
         assert_eq!(
             tickr_conductor::relay::persist_signal_applied_evidence(

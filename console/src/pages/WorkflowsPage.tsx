@@ -3,8 +3,10 @@ import { useNavigate } from 'react-router-dom';
 import { Search } from 'lucide-react';
 import { Card, CardContent } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
+import { Button } from '@/components/ui/button';
+import { Badge } from '@/components/ui/badge';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
-import { useWorkflows } from '@/api/hooks';
+import { useSetWorkflowStatus, useWorkflows } from '@/api/hooks';
 import { QueryError, TableLoading, EmptyState } from '@/components/QueryStates';
 import { StateBadge } from '@/components/StateBadge';
 import { TriggerCell } from '@/components/TriggerCell';
@@ -12,6 +14,7 @@ import { BuildCell } from '@/components/BuildCell';
 
 export function WorkflowsPage() {
   const { data, isLoading, error, refetch } = useWorkflows();
+  const statusMutation = useSetWorkflowStatus();
   const [q, setQ] = useState('');
   const navigate = useNavigate();
 
@@ -46,6 +49,17 @@ export function WorkflowsPage() {
           />
         </div>
       </div>
+      {statusMutation.data ? (
+        <p role="status" className="text-sm text-emerald-700">
+          {statusMutation.data.status} version {statusMutation.data.workflow_version} applied by
+          Server.
+        </p>
+      ) : null}
+      {statusMutation.error ? (
+        <p role="alert" className="text-sm text-destructive">
+          {statusMutation.error.message}
+        </p>
+      ) : null}
 
       {error ? (
         <QueryError error={error as Error} onRetry={() => refetch()} />
@@ -54,7 +68,7 @@ export function WorkflowsPage() {
           <CardContent className="p-0">
             {isLoading ? (
               <div className="p-4">
-                <TableLoading rows={8} cols={6} />
+                <TableLoading rows={8} cols={8} />
               </div>
             ) : filtered.length === 0 ? (
               <div className="p-6">
@@ -71,8 +85,10 @@ export function WorkflowsPage() {
                     <TableHead>Trigger</TableHead>
                     <TableHead>Version</TableHead>
                     <TableHead>Build</TableHead>
+                    <TableHead>Status</TableHead>
                     <TableHead>Latest run</TableHead>
                     <TableHead className="text-right">Completed runs</TableHead>
+                    <TableHead className="text-right">Action</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -103,6 +119,11 @@ export function WorkflowsPage() {
                         />
                       </TableCell>
                       <TableCell>
+                        <Badge variant={w.status === 'Active' ? 'success' : 'secondary'}>
+                          {w.status}
+                        </Badge>
+                      </TableCell>
+                      <TableCell>
                         {w.latest_run_state ? (
                           <StateBadge state={w.latest_run_state} />
                         ) : (
@@ -110,6 +131,28 @@ export function WorkflowsPage() {
                         )}
                       </TableCell>
                       <TableCell className="text-right tabular-nums">{w.completed_runs}</TableCell>
+                      <TableCell className="text-right">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={statusMutation.isPending}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            statusMutation.mutate({
+                              workflowId: w.id,
+                              target: w.status === 'Active' ? 'Inactive' : 'Active',
+                            });
+                          }}
+                        >
+                          {statusMutation.isPending &&
+                          statusMutation.variables?.workflowId === w.id
+                            ? 'Applying…'
+                            : w.status === 'Active'
+                              ? 'Deactivate'
+                              : 'Activate'}
+                        </Button>
+                      </TableCell>
                     </TableRow>
                   ))}
                 </TableBody>

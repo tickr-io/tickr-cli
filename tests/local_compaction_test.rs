@@ -20,6 +20,9 @@ use tickr_migrations::{apply_sqlite, sqlite_writer_options, MigrationTarget};
 use tickr_proto::archive::{ArchiveProjection, CompactionEnvelope};
 use tickr_proto::config::DataPlaneSql;
 use tickr_proto::instance::SnapshotTaskInstance;
+use tickr_proto::{
+    ConductorRelayMessage, EntityType, RelayDelivery, RelaySettlement, RelaySettlementState,
+};
 use uuid::Uuid;
 
 const TASK_ENVELOPE: &[u8] = br#"{"v":2,"type":"string","value":"terminal-value","secret":false,"producer":{"kind":"task","task_id":"task-7","task_name":"extract"},"created_at":"2026-07-22T00:00:00Z","sha256":"lineage-a"}"#;
@@ -208,10 +211,29 @@ async fn local_compaction_replays_after_restart_and_purges_only_after_archive_co
     tickr_conductor::relay::init_relay_tx(ack_tx).await;
     let writer = open_writer(&url).await?;
     let drain = LocalCompactionDrain::new(&writer, &data_directory);
-    assert!(drain.drain_next().await?);
-    let acknowledgement = tokio::time::timeout(std::time::Duration::from_secs(1), ack_rx.recv())
-        .await?
-        .expect("local Compaction drain must publish archive acknowledgement");
+    let settle_acknowledgement = async {
+        let acknowledgement =
+            tokio::time::timeout(std::time::Duration::from_secs(1), ack_rx.recv())
+                .await?
+                .expect("local Compaction drain must publish archive acknowledgement");
+        assert_eq!(
+            acknowledgement.entity_type,
+            EntityType::RelayDelivery as i32
+        );
+        let delivery = RelayDelivery::decode(acknowledgement.payload.as_slice())?;
+        assert_eq!(delivery.effect_kind, EntityType::CompactionAck as i32);
+        tickr_conductor::relay::record_relay_settlement(&RelaySettlement {
+            effect_id: delivery.effect_id,
+            source_adapter: delivery.source_adapter,
+            effect_kind: delivery.effect_kind,
+            state: RelaySettlementState::Applied as i32,
+            domain_result: None,
+        })?;
+        Ok::<ConductorRelayMessage, anyhow::Error>(acknowledgement)
+    };
+    let (drained, acknowledgement) = tokio::join!(drain.drain_next(), settle_acknowledgement);
+    assert!(drained?);
+    let acknowledgement = acknowledgement?;
     assert!(!acknowledgement.payload.is_empty());
     assert!(!drain.drain_next().await?);
     assert_eq!(

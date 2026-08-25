@@ -33,6 +33,8 @@ LIVE_TRACERS = (
     "binary_id(=tickr::mcp_stdio_test) & "
     "test(/^(tickr_lite|all_nats)_mcp_tracer/)"
 )
+ALL_NATS_FORMATION = "binary_id(=tickr_conductor::all_nats_formation_test)"
+FORMATION = f"({LIVE_TRACERS}) | ({ALL_NATS_FORMATION})"
 NIX_DSL = "binary_id(=tickr_conductor::dsl_workflows_via_nickel_eval)"
 COMPACTION_CRASH = (
     "package(tickr_conductor) & "
@@ -43,7 +45,7 @@ ROOT_INTEGRATION = f"package(tickr) & kind(test) & not ({LIVE_TRACERS})"
 API_INTEGRATION = f"package(tickr_api) & kind(test) & not ({API_COMMAND_BUS})"
 CONDUCTOR_INTEGRATION = (
     "((package(tickr_conductor) | package(tickr_migrations)) & kind(test)) "
-    f"& not ({NIX_DSL})"
+    f"& not ({NIX_DSL}) & not ({ALL_NATS_FORMATION})"
 )
 PURE_AND_ISOLATED = (
     "(not ((package(tickr) | package(tickr_api) | package(tickr_conductor) | "
@@ -52,12 +54,12 @@ PURE_AND_ISOLATED = (
 )
 
 LANES = (
-    Lane("formation", LIVE_TRACERS, 2),
+    Lane("formation", FORMATION, 1, deferred=True),
     Lane("compaction-crash", COMPACTION_CRASH, 1),
     Lane("root-process", ROOT_INTEGRATION, 2, postgres=True),
     Lane("api-postgres", API_INTEGRATION, 4, postgres=True),
     Lane("api-command-bus", API_COMMAND_BUS, 1, deferred=True),
-    Lane("conductor-postgres", CONDUCTOR_INTEGRATION, 4, postgres=True),
+    Lane("conductor-postgres", CONDUCTOR_INTEGRATION, 2, postgres=True, deferred=True),
     Lane("nickel-nix", NIX_DSL, 2),
     Lane("pure-and-isolated", PURE_AND_ISOLATED, 4, postgres=True),
     Lane("doctest", None, None, doctest=True),
@@ -259,6 +261,10 @@ def main() -> int:
                     lane.filter_expression or "all()",
                 ]
             log_path = logs / f"{lane.name}.log"
+            print(
+                f"START lane={lane.name} log={log_path}",
+                flush=True,
+            )
             handle = log_path.open("w")
             process = subprocess.Popen(
                 command,
@@ -274,7 +280,12 @@ def main() -> int:
             lane, process, log_path, lane_started, handle = record
             returncode = process.wait()
             handle.close()
-            return lane, returncode, time.monotonic() - lane_started, log_path
+            duration = time.monotonic() - lane_started
+            print(
+                f"DONE lane={lane.name} duration={duration:.3f}s returncode={returncode}",
+                flush=True,
+            )
+            return lane, returncode, duration, log_path
 
         try:
             processes.extend(launch_lane(lane) for lane in LANES if not lane.deferred)

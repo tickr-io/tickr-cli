@@ -270,6 +270,9 @@ async fn relay_probe(resolved: &ResolvedInstallation, relay_override: Option<&st
     if let Some(endpoint) = relay_override {
         std::env::set_var("TICKR_CTRL_RELAY_URL", endpoint);
     }
+    std::env::set_var("TICKR_RELAY_KEEPALIVE_INTERVAL_SECONDS", "1");
+    std::env::set_var("TICKR_RELAY_KEEPALIVE_TIMEOUT_SECONDS", "1");
+    std::env::set_var("TICKR_RELAY_MAX_HALF_OPEN_SECONDS", "2");
     let config = ControlPlaneRelayConfig::from_env()?;
     tokio::time::timeout(
         Duration::from_secs(5),

@@ -157,11 +157,13 @@ describe('event-type map is pinned to the server tenant-visible set', () => {
   // keys must be exactly the server's tenant-visible event types. Reclassifying
   // an event type on the wire (either direction) shows up as a diff here, not
   // as a silently mis-coloured or uncoloured row. `TickReceived` is system-only;
-  // the two current workflow milestones must be present.
+  // current definition-status and run milestones must be present.
   const TENANT_VISIBLE = [
     'CreateWorkflowInstance',
     'CancelWorkflowInstance',
     'WorkflowSubmitted',
+    'WorkflowActive',
+    'WorkflowInactive',
     'WorkflowInstanceCreated',
     'WorkflowTriggered',
     'WorkflowCompleted',
@@ -182,7 +184,7 @@ describe('event-type map is pinned to the server tenant-visible set', () => {
     'GateTimeoutFired',
   ];
 
-  it('keys exactly the 21-type tenant-visible set', () => {
+  it('keys exactly the 23-type tenant-visible set', () => {
     expect(Object.keys(EVENT_CAT).sort()).toEqual([...TENANT_VISIBLE].sort());
   });
 
@@ -240,6 +242,8 @@ describe('lifecycle colour buckets', () => {
     for (const t of [
       'CreateWorkflowInstance',
       'WorkflowSubmitted',
+      'WorkflowActive',
+      'WorkflowInactive',
       'WorkflowInstanceCreated',
       'WorkflowTriggered',
       'WorkflowInstancePatched',

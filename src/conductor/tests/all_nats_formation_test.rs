@@ -27,10 +27,11 @@ use tickr_conductor::build_pipeline::{
 use tickr_conductor::patch_pipeline::{
     process_patch, ParsedPatch, PatchIngress, PatchProvenance, PatchRelaySender, PatchSource,
 };
-use tickr_conductor::proto::ConductorRelayMessage;
+use tickr_conductor::proto::{ConductorRelayMessage, EntityType, RelayDelivery};
 use tickr_conductor::register_pipeline::{process_register, RegisterOutcome, RegisterRequest};
 use tickr_conductor::relay::{
-    drain_attempt_outcomes, drain_task_events, init_relay_tx, task_event_consumer,
+    drain_attempt_outcomes, drain_task_events, init_relay_tx, record_relay_settlement,
+    task_event_consumer,
 };
 use tickr_conductor::submission_consumer::{
     definition_submission_notifications, start_local_definition_submission_worker,
@@ -47,12 +48,16 @@ use tickr_executor::task_handler::dispatch_consumer;
 use tickr_executor::task_liveness::ensure_liveness_bucket;
 use tickr_executor::wire::{encode_task_event, EmitKind};
 use tickr_migrations::backend::WriterRepositoryBundle;
+use tickr_migrations::definition_repository::{
+    workflow_definition_effect_id, DefinitionApplicationResult,
+};
 use tickr_migrations::{apply_target, MigrationTarget};
 use tickr_proto::archive::{ArchiveProjection, CompactionEnvelope};
 use tickr_proto::coord::all_nats as names;
 use tickr_proto::instance::SnapshotTaskInstance;
 use tickr_proto::patch as pp;
 use tickr_proto::task as tc;
+use tickr_proto::{RelaySettlement, RelaySettlementState};
 use tokio::sync::{mpsc, Mutex};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -775,7 +780,21 @@ async fn conductor_process_helper() {
     let mut forwarded = Vec::new();
     loop {
         match tokio::time::timeout(Duration::from_secs(2), relay_rx.recv()).await {
-            Ok(Some(message)) => forwarded.push(message.payload),
+            Ok(Some(message)) => {
+                assert_eq!(message.entity_type, EntityType::RelayDelivery as i32);
+                let delivery = RelayDelivery::decode(message.payload.as_slice())
+                    .expect("decode recovered TaskEvent delivery");
+                assert_eq!(delivery.effect_kind, EntityType::TaskEvent as i32);
+                record_relay_settlement(&RelaySettlement {
+                    effect_id: delivery.effect_id,
+                    source_adapter: delivery.source_adapter,
+                    effect_kind: delivery.effect_kind,
+                    state: RelaySettlementState::Applied as i32,
+                    domain_result: None,
+                })
+                .expect("settle recovered TaskEvent delivery");
+                forwarded.push(delivery.payload);
+            }
             Ok(None) => panic!("TaskEvent relay closed"),
             Err(_) if forwarded.len() >= minimum_events => break,
             Err(_) => panic!("TaskEvents were not redelivered"),
@@ -794,6 +813,24 @@ async fn conductor_process_helper() {
         storage.clone(),
         compaction_cancel.clone(),
     ));
+    let compaction_settlement = tokio::spawn(async move {
+        let message = tokio::time::timeout(Duration::from_secs(20), relay_rx.recv())
+            .await
+            .expect("Compaction acknowledgement was not forwarded")
+            .expect("Compaction acknowledgement relay closed");
+        assert_eq!(message.entity_type, EntityType::RelayDelivery as i32);
+        let delivery = RelayDelivery::decode(message.payload.as_slice())
+            .expect("decode Compaction acknowledgement delivery");
+        assert_eq!(delivery.effect_kind, EntityType::CompactionAck as i32);
+        record_relay_settlement(&RelaySettlement {
+            effect_id: delivery.effect_id,
+            source_adapter: delivery.source_adapter,
+            effect_kind: delivery.effect_kind,
+            state: RelaySettlementState::Applied as i32,
+            domain_result: None,
+        })
+        .expect("settle Compaction acknowledgement delivery");
+    });
     let workflow_instance_id: Uuid = std::env::var("TICKR_PARITY_WORKFLOW_INSTANCE_ID")
         .expect("Workflow instance ID")
         .parse()
@@ -814,6 +851,9 @@ async fn conductor_process_helper() {
     })
     .await
     .expect("pending Compaction did not resume");
+    compaction_settlement
+        .await
+        .expect("join Compaction acknowledgement settlement");
 
     let workflow_id: Uuid = std::env::var("TICKR_PARITY_WORKFLOW_ID")
         .expect("Workflow ID")
@@ -1040,10 +1080,23 @@ async fn fresh_all_nats_real_process_parity_survives_executor_and_conductor_cras
         },
         submission_cancel.clone(),
     ));
-    tokio::time::timeout(Duration::from_secs(10), definition_relay_rx.recv())
+    let forwarded = tokio::time::timeout(Duration::from_secs(10), definition_relay_rx.recv())
         .await
         .expect("definition submission was not forwarded")
         .expect("definition relay closed");
+    assert_eq!(forwarded.entity_type, EntityType::RelayDelivery as i32);
+    let delivery = RelayDelivery::decode(forwarded.payload.as_slice())
+        .expect("decode durable definition delivery");
+    assert_eq!(delivery.effect_kind, EntityType::SubmitWorkflow as i32);
+    repositories
+        .settle_definition_application(
+            &workflow_definition_effect_id(workflow_id, 1),
+            workflow_id,
+            1,
+            DefinitionApplicationResult::Applied,
+        )
+        .await
+        .expect("apply Server settlement");
     wait_for_workflow_status(&pool, workflow_id, "Submitted").await;
     submission_cancel.cancel();
     submission_handle

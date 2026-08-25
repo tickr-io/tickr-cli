@@ -64,6 +64,8 @@ const TABLES: &[&str] = &[
     "tickr_ctx_scope_claims",
     "tickr_ctx_scope_values",
     "tickr_ctx_scopes",
+    "relay_accepted_effects",
+    "relay_recipient_fences",
     "signal_cancels",
     "signal_captures",
     "signal_wakeups",
@@ -130,6 +132,12 @@ const COLUMNS: &[ColumnSpec] = &[
         Integer,
         true
     ),
+    column!(
+        "activity_signal_effects",
+        "instance_admission_rejection",
+        Json,
+        true
+    ),
     column!("activity_signal_effects", "observed_at", Timestamp, false),
     column!("activity_signals", "seq", Integer, false),
     column!("activity_signals", "signal_id", Uuid, false),
@@ -165,6 +173,20 @@ const COLUMNS: &[ColumnSpec] = &[
         true
     ),
     column!("event_context_backfill_state", "event_id", Uuid, true),
+    column!("relay_accepted_effects", "effect_id", Text, false),
+    column!("relay_accepted_effects", "source_adapter", Text, false),
+    column!("relay_accepted_effects", "effect_kind", Integer, false),
+    column!("relay_accepted_effects", "payload_fingerprint", Text, true),
+    column!("relay_accepted_effects", "tenant_id", Uuid, false),
+    column!("relay_accepted_effects", "fence_generation", Integer, false),
+    column!("relay_accepted_effects", "accepted_at", Timestamp, false),
+    column!("relay_recipient_fences", "tenant_id", Uuid, false),
+    column!("relay_recipient_fences", "tenant_slug", Text, false),
+    column!("relay_recipient_fences", "formation_profile", Text, false),
+    column!("relay_recipient_fences", "expiry_operation_id", Uuid, false),
+    column!("relay_recipient_fences", "drain_deadline", Timestamp, false),
+    column!("relay_recipient_fences", "generation", Integer, false),
+    column!("relay_recipient_fences", "installed_at", Timestamp, false),
     column!("compaction_drain_failures", "tenant_id", Uuid, false),
     column!(
         "compaction_drain_failures",
@@ -591,6 +613,8 @@ const COLUMNS: &[ColumnSpec] = &[
     column!("workflows", "submission_lease_owner", Text, true),
     column!("workflows", "submission_lease_token", Uuid, true),
     column!("workflows", "submission_lease_expires_at", Timestamp, true),
+    column!("workflows", "application_effect_id", Text, true),
+    column!("workflows", "application_result", Json, true),
 ];
 
 const PRIMARY_KEYS: &[KeySpec] = &[
@@ -673,6 +697,14 @@ const PRIMARY_KEYS: &[KeySpec] = &[
     KeySpec {
         table: "tickr_ctx_scopes",
         columns: &["scope_id"],
+    },
+    KeySpec {
+        table: "relay_accepted_effects",
+        columns: &["effect_id"],
+    },
+    KeySpec {
+        table: "relay_recipient_fences",
+        columns: &["tenant_id"],
     },
     KeySpec {
         table: "signal_cancels",
@@ -773,6 +805,10 @@ const UNIQUE_KEYS: &[KeySpec] = &[
         table: "workflow_replays",
         columns: &["source_instance_id", "idempotency_key"],
     },
+    KeySpec {
+        table: "workflows",
+        columns: &["application_effect_id"],
+    },
 ];
 
 const FOREIGN_KEYS: &[ForeignKeySpec] = &[
@@ -858,6 +894,13 @@ const FOREIGN_KEYS: &[ForeignKeySpec] = &[
         columns: &["scope_id"],
         referenced_table: "tickr_ctx_scopes",
         referenced_columns: &["scope_id"],
+        on_delete: "CASCADE",
+    },
+    ForeignKeySpec {
+        table: "relay_accepted_effects",
+        columns: &["tenant_id"],
+        referenced_table: "relay_recipient_fences",
+        referenced_columns: &["tenant_id"],
         on_delete: "CASCADE",
     },
     ForeignKeySpec {

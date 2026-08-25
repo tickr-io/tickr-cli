@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_nats::Client as NatsClient;
+use prost::Message;
 use serde_json::json;
 use sqlx::postgres::PgPoolOptions;
 use testcontainers_modules::nats::{Nats, NatsServerCmd};
@@ -22,7 +23,7 @@ use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use testcontainers_modules::testcontainers::ImageExt;
 use tickr_proto::codec::signal::{cancel_instance_target, decode_signal};
 use tickr_proto::signal as sp;
-use tickr_proto::{ConductorRelayMessage, EntityType};
+use tickr_proto::{ConductorRelayMessage, EntityType, RelayDelivery};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -178,8 +179,10 @@ async fn next_signal(rx: &mut mpsc::Receiver<ConductorRelayMessage>) -> sp::Sign
         .await
         .expect("relay receives forwarded signal")
         .expect("relay channel open");
-    assert_eq!(msg.entity_type, EntityType::Signal as i32);
-    decode_signal(&msg.payload).expect("decode published Signal")
+    assert_eq!(msg.entity_type, EntityType::RelayDelivery as i32);
+    let delivery = RelayDelivery::decode(msg.payload.as_slice()).expect("decode RelayDelivery");
+    assert_eq!(delivery.effect_kind, EntityType::Signal as i32);
+    decode_signal(&delivery.payload).expect("decode published Signal")
 }
 
 fn assert_user_instance_cancel(

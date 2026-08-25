@@ -1337,6 +1337,8 @@ async fn real_redis_handler_records_wakeup_zero_one_many_edge_and_cancel_effects
         let applied = sp::SignalApplied {
             signal_id: signal_id.to_string(),
             matched_count: *matched_count,
+            workflow_instance_id: None,
+            instance_admission_rejection: None,
         };
         for _ in 0..2 {
             assert_eq!(

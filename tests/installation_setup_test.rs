@@ -273,8 +273,6 @@ fn guest_bootstrap_reaches_shared_store_selector_and_startup_path() {
     assert!(output.contains("Guest drain deadline: 2999-01-01T00:05:00Z"));
     assert!(output.contains("Expiry operation: 00000000-0000-4000-8000-000000000002"));
 
-    let selected = roots.run_cli(&["installation", "use", "gentle-comet"]);
-    assert!(selected.status.success(), "{}", rendered(&selected));
     assert_eq!(
         fs::read_to_string(roots.default_path()).unwrap(),
         "gentle-comet\n"
@@ -318,6 +316,33 @@ fn guest_bootstrap_reaches_shared_store_selector_and_startup_path() {
             .count(),
         0
     );
+}
+
+#[test]
+fn guest_validation_failure_preserves_selection_without_partial_installation() {
+    let roots = CommandRoots::new();
+    let development = disabled_bootstrap("steady-development");
+    assert!(roots.run(&development, false).status.success());
+
+    let mut guest = guest_bootstrap("gentle-comet");
+    let Some(Variant::Guest(guest_variant)) = guest.variant.as_mut() else {
+        unreachable!();
+    };
+    guest_variant
+        .lease
+        .as_mut()
+        .unwrap()
+        .expiry_operation_id
+        .clear();
+    let failed = roots.run(&guest, false);
+    assert!(!failed.status.success());
+    assert!(!rendered(&failed).contains(RAW_CREDENTIAL));
+    assert_eq!(
+        fs::read_to_string(roots.default_path()).unwrap(),
+        "steady-development\n"
+    );
+    assert!(!roots.config_path("gentle-comet").exists());
+    assert!(!roots.data_dir("gentle-comet").exists());
 }
 
 #[test]
