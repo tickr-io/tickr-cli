@@ -780,7 +780,10 @@ fn protocol_identity(profile: FormationProfile, role: CoordinationRole) -> Proto
     };
     let version = match (profile, role) {
         (FormationProfile::AllNats, _) => tickr_proto::coord::all_nats::PROTOCOL_VERSION,
-        (FormationProfile::AllRedis, CoordinationRole::IngressIdempotencyStore) => 2,
+        (
+            FormationProfile::AllRedis,
+            CoordinationRole::IngressIdempotencyStore | CoordinationRole::LogStaging,
+        ) => 2,
         _ => 1,
     };
     ProtocolIdentity::new(name, version)
@@ -937,7 +940,10 @@ mod tests {
         ];
 
         for (resolved, expected_name) in descriptor.roles.iter().zip(expected) {
-            let expected_version = if resolved.role == CoordinationRole::IngressIdempotencyStore {
+            let expected_version = if matches!(
+                resolved.role,
+                CoordinationRole::IngressIdempotencyStore | CoordinationRole::LogStaging
+            ) {
                 2
             } else {
                 1

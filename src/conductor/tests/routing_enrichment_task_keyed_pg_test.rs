@@ -557,6 +557,7 @@ async fn typed_loop_command_reaches_completed_event() {
         serde_json::to_value(&command).unwrap(),
     )
     .await;
+    precreate_fast_consumer(&nats).await;
     publish_completed_event(&nats, task_id, wf_id(&workflow), run_id, task_instance_id).await;
 
     let (mut rx, token, handle) = spawn_drain(nats.clone(), Arc::clone(&pool));
@@ -564,7 +565,10 @@ async fn typed_loop_command_reaches_completed_event() {
         .await
         .expect("typed Loop completion did not forward")
         .expect("relay channel closed");
-    let event = tc::TaskEvent::decode(message.payload.as_slice()).expect("decode TaskEvent");
+    assert_eq!(message.entity_type, EntityType::RelayDelivery as i32);
+    let delivery = RelayDelivery::decode(message.payload.as_slice()).expect("decode RelayDelivery");
+    assert_eq!(delivery.effect_kind, EntityType::TaskEvent as i32);
+    let event = tc::TaskEvent::decode(delivery.payload.as_slice()).expect("decode TaskEvent");
     match event.kind {
         Some(tc::task_event::Kind::Completed(completed)) => {
             assert_eq!(completed.loop_control, Some(command));

@@ -157,6 +157,11 @@ async fn materialization_writes_the_ctx_graph_with_codes_and_version() {
     };
 
     let workflow = two_task_workflow().await;
+    assert_eq!(
+        workflow.loop_regions.len(),
+        1,
+        "the legacy Loop edge is promoted before mirroring"
+    );
     let workflow_id = Uuid::parse_str(&workflow.id).expect("workflow id is UUID");
     insert_workflow(&pool, &workflow).await;
 
@@ -204,15 +209,10 @@ async fn materialization_writes_the_ctx_graph_with_codes_and_version() {
         assert_eq!(edge.code, identity_code(&uuid));
         assert_eq!(edge.code.len(), 4);
     }
-    let loop_edge = graph
-        .edges
-        .iter()
-        .find(|edge| edge.kind == "loop")
-        .expect("loop edge is mirrored");
-    let gate = loop_edge.gates.first().expect("loop gate is mirrored");
-    assert_eq!(gate.kind, "predicate");
-    assert_eq!(gate.state, "Idle");
-    assert!(gate.transitions.is_empty());
+    assert!(
+        graph.edges.iter().all(|edge| edge.kind != "loop"),
+        "the task-visible graph omits promoted legacy Loop edges"
+    );
 
     // Parity: the mirror is the published projection of this definition's
     // graph — same structures, gate views, and identity codes.
