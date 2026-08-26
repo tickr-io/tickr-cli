@@ -72,6 +72,9 @@ fn dispatch() -> tc::TaskDispatch {
         originating_signal_id: None,
         gate_signal_ids: Default::default(),
         gate_signal_ids_ambient: vec![],
+        active_loop_targets: Vec::new(),
+        loop_execution_context: None,
+        loop_capability: None,
     }
 }
 
@@ -82,10 +85,12 @@ fn completed_event(task: &tc::TaskDispatch) -> Vec<u8> {
         workflow_instance_id: task.workflow_instance_id.clone(),
         workflow_id: task.workflow_id.clone(),
         executor_id: Some(Uuid::new_v4().to_string()),
+        loop_execution_context: task.loop_execution_context.clone(),
         kind: Some(tc::task_event::Kind::Completed(tc::task_event::Completed {
             routing_variables: Default::default(),
             self_patch: None,
             self_patch_stall_ttl: None,
+            loop_control: None,
         })),
     }
     .encode_to_vec()

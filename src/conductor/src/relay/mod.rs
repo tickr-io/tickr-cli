@@ -17,6 +17,7 @@ pub use service::liveness_marker_consumer;
 pub use service::persist_signal_applied_evidence;
 pub use service::probe_relay_admission;
 pub use service::publish_dispatch_and_deliver;
+pub use service::request_loop_control;
 pub use service::run_streaming;
 pub use service::run_streaming_with_roles;
 pub use service::run_streaming_with_task_events;

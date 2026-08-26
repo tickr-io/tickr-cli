@@ -26,9 +26,9 @@ import {
   type ResolvedGateState,
 } from '@/api/normalize';
 import { useMeasuredWidth } from '@/lib/useMeasuredWidth';
-import type { InstanceSnapshot } from '@/api/client';
+import type { InstanceSnapshot, LoopHistory } from '@/api/client';
 import { TaskKindMarker } from '@/components/TaskKindMarker';
-import { taskLifecyclePaint } from '@/lib/taskLifecycle';
+import { taskLifecyclePaint, type TaskLifecyclePaint } from '@/lib/taskLifecycle';
 import { taskTypeView } from '@/lib/taskType';
 import {
   buildGraphInteractionModel,
@@ -40,7 +40,11 @@ import {
   type GraphSemanticSubject,
   type GraphTaskInteractionFacts,
 } from '@/lib/graphSelection';
-import { GraphInspector, GraphSemanticFocusOrder } from '@/components/GraphSelectionUI';
+import {
+  GraphContainmentBreadcrumbs,
+  GraphInspector,
+  GraphSemanticFocusOrder,
+} from '@/components/GraphSelectionUI';
 import { useGraphInteraction } from '@/hooks/useGraphInteraction';
 import { formatLoopControlFact } from '@/lib/loopLane';
 import { GraphChrome, type GraphFreshness } from '@/components/GraphChrome';
@@ -49,6 +53,14 @@ import { useGraphCamera } from '@/hooks/useGraphCamera';
 import { isTerminalInstanceState } from '@/lib/instancePolling';
 import { InstanceVersionBaseline, PatchMarker } from '@/components/PatchMarker';
 import { patchMarkerAccessibleLabel } from '@/lib/patchMarker';
+import { LoopRegionLayer } from '@/components/LoopRegionLayer';
+import type { LoopActivationSelection } from '@/lib/loopActivation';
+import {
+  buildLoopActivationProjection,
+  buildLoopBoundaryRouteFacts,
+  type LoopTaskActivationPaint,
+} from '@/lib/loopActivationProjection';
+import { authoredTaskNavigation } from '@/lib/loopRegionLayout';
 
 const cx = (...values: (string | false | null | undefined)[]) =>
   values.filter(Boolean).join(' ');
@@ -81,6 +93,54 @@ function fmtClock(iso: string | undefined): string {
   return Number.isNaN(date.getTime())
     ? ''
     : date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+function projectLoopTaskLifecycle(
+  base: TaskLifecyclePaint,
+  projection: LoopTaskActivationPaint | undefined,
+): TaskLifecyclePaint {
+  if (!projection || projection.mode === 'active') return base;
+
+  if (projection.mode === 'turn' && projection.turn) {
+    const endedAt = Date.parse(projection.turn.ended_at);
+    return taskLifecyclePaint(
+      {
+        state: projection.turn.outcome,
+        startedAt: projection.turn.started_at,
+        completedAt: projection.turn.ended_at,
+        transitions: [
+          {
+            at: projection.turn.ended_at,
+            to: projection.turn.outcome,
+          },
+        ],
+      },
+      Number.isNaN(endedAt) ? 0 : endedAt,
+      true,
+    );
+  }
+
+  const absence =
+    projection.mode === 'not-run'
+      ? 'Not run in activation'
+      : projection.mode === 'not-activated'
+        ? 'Not activated'
+        : null;
+
+  return {
+    ...base,
+    key: absence ? 'never-minted' : base.key,
+    label: absence ?? base.label,
+    timeLabel: absence ? null : base.timeLabel,
+    subline: absence ?? base.subline,
+    token: 'neutral',
+    tokenVar: TOKEN_VAR.neutral,
+    wash: false,
+    ghost: false,
+    carried: false,
+    cancelled: false,
+    motion: 'none',
+  };
 }
 
 function LiveGateChip({ gate }: { gate: LiveGateBadge }) {
@@ -211,12 +271,16 @@ export function InstanceGraphTab({
   onSelectVersion,
   onActivatePatch,
   freshness,
+  loopHistory = null,
+  loopSelection = null,
 }: {
   snapshot: InstanceSnapshot;
   selectedVersion?: number | null;
   onSelectVersion?: (version: number | null) => void;
   onActivatePatch?: (version: number) => void;
   freshness?: Omit<GraphFreshness, 'now' | 'settledState'>;
+  loopHistory?: LoopHistory | null;
+  loopSelection?: LoopActivationSelection | null;
 }) {
   const history = useMemo(() => buildVersionHistory(snapshot), [snapshot]);
   const current = currentVersion(snapshot);
@@ -279,14 +343,20 @@ export function InstanceGraphTab({
   const graphHost = useRef<HTMLDivElement>(null);
   const measuredWidth = useMeasuredWidth(graphHost);
   const layoutTopology = model.topology ?? liveModel.topology;
+  const loopDefinitions = (loopHistory ?? snapshot.loop_history)?.definitions;
+  const navigation = useMemo(
+    () => authoredTaskNavigation(loopDefinitions, layoutTopology!),
+    [layoutTopology, loopDefinitions],
+  );
 
   const layout = useMemo(
     () =>
       computeGraphLayout({
         topology: layoutTopology!,
         measuredWidth,
+        loopRegions: loopDefinitions,
       }),
-    [layoutTopology, measuredWidth],
+    [layoutTopology, loopDefinitions, measuredWidth],
   );
 
   const {
@@ -295,11 +365,58 @@ export function InstanceGraphTab({
     height,
     internalSeg,
     rings,
+    regions,
+    boundaryRoutes,
     edgeRoutes,
     routes,
     predicateDecisions,
     diagnostics,
   } = layout;
+  const visibleDiagnostics = [
+    ...diagnostics,
+    ...navigation.diagnostics.filter(
+      (item) =>
+        !diagnostics.some(
+          (existing) =>
+            existing.code === item.code &&
+            existing.subjectId === item.subjectId &&
+            existing.message === item.message,
+        ),
+    ),
+  ];
+
+  const activationProjection = useMemo(
+    () =>
+      buildLoopActivationProjection({
+        regions,
+        taskIds: model.tasks.map((task) => task.id),
+        history: loopHistory ?? snapshot.loop_history ?? null,
+        selection: loopSelection,
+      }),
+    [loopHistory, loopSelection, model.tasks, regions, snapshot.loop_history],
+  );
+
+  const paintedRegions = useMemo(
+    () =>
+      regions.map((region) => {
+        const paint = activationProjection.regions.get(region.id);
+        const activation = paint?.activation;
+        const highlightedMemberId =
+          paint?.mode === 'historical'
+            ? (activation?.entry_member_id ?? activation?.current_member_id)
+            : paint?.mode === 'current'
+              ? activation?.current_member_id
+              : undefined;
+        const highlightedSegmentId = highlightedMemberId
+          ? region.segmentMembers.find(
+              (segment) => segment.toMemberId === highlightedMemberId,
+            )?.id
+          : undefined;
+
+        return { ...region, highlightedSegmentId };
+      }),
+    [activationProjection.regions, regions],
+  );
 
   const taskLifecycleById = useMemo(
     () =>
@@ -312,27 +429,37 @@ export function InstanceGraphTab({
             Number.isFinite(startedAt)
               ? startedAt + task.durationMs
               : now;
+          const base = taskLifecyclePaint(
+            {
+              state: task.state,
+              cancelReason: task.cancelReason,
+              startedAt: task.startedAt,
+              completedAt: task.completedAt,
+              transitions: task.transitions,
+              ghost: task.ghost,
+              preGrounded: task.preGrounded,
+              ground: task.ground,
+            },
+            paintNow,
+            reducedMotion || !task.animated,
+          );
 
           return [
             task.id,
-            taskLifecyclePaint(
-              {
-                state: task.state,
-                cancelReason: task.cancelReason,
-                startedAt: task.startedAt,
-                completedAt: task.completedAt,
-                transitions: task.transitions,
-                ghost: task.ghost,
-                preGrounded: task.preGrounded,
-                ground: task.ground,
-              },
-              paintNow,
-              reducedMotion || !task.animated,
+            projectLoopTaskLifecycle(
+              base,
+              activationProjection.tasks.get(task.id),
             ),
           ];
         }),
       ),
-    [model.historical, model.tasks, now, reducedMotion],
+    [
+      activationProjection.tasks,
+      model.historical,
+      model.tasks,
+      now,
+      reducedMotion,
+    ],
   );
 
   const taskInteractionFacts = useMemo(
@@ -416,14 +543,31 @@ export function InstanceGraphTab({
     [model.edges, model.tasks, rings],
   );
 
+  const boundaryInteractionFacts = useMemo(
+    () => buildLoopBoundaryRouteFacts(boundaryRoutes, activationProjection.regions),
+    [activationProjection.regions, boundaryRoutes],
+  );
+
   const interactionModel = useMemo(
     () =>
       buildGraphInteractionModel(layoutTopology!, {
+        taskOrder: navigation.taskIds,
         mode: 'live',
         taskFacts: taskInteractionFacts,
         loopFacts: loopInteractionFacts,
+        loopRegions: regions,
+        boundaryRoutes,
+        boundaryFacts: boundaryInteractionFacts,
       }),
-    [layoutTopology, loopInteractionFacts, taskInteractionFacts],
+    [
+      boundaryInteractionFacts,
+      boundaryRoutes,
+      layoutTopology,
+      navigation.taskIds,
+      loopInteractionFacts,
+      regions,
+      taskInteractionFacts,
+    ],
   );
 
   const interaction = useGraphInteraction(interactionModel);
@@ -446,8 +590,8 @@ export function InstanceGraphTab({
       <Card>
         <CardContent className="space-y-2 p-6 text-sm text-muted-foreground">
           <p>No instance graph to display.</p>
-          {diagnostics.map((item, index) => (
-            <p key={`${item.code}:${item.subjectId ?? index}`} role="status">
+          {visibleDiagnostics.map((item, index) => (
+            <p key={`${item.code}:${item.subjectId ?? 'graph'}:${index}`} role="status">
               {item.message}
             </p>
           ))}
@@ -484,6 +628,9 @@ export function InstanceGraphTab({
     predicateDecisions.flatMap((decision) =>
       decision.arms.map((arm) => [arm.edgeId, { decision, arm }] as const),
     ),
+  );
+  const boundaryByRouteId = new Map(
+    boundaryRoutes.map((boundary) => [boundary.routeId, boundary]),
   );
   const routingAliasByName = new Map(
     model.routingAliases.map((entry) => [entry.name, entry.alias]),
@@ -678,6 +825,14 @@ export function InstanceGraphTab({
           routingAliases={model.routingAliases}
           selectionNotice={interaction.dismissalReason}
           freshness={graphFreshness}
+          containmentBreadcrumbs={
+            <GraphContainmentBreadcrumbs
+              model={interactionModel}
+              regions={regions}
+              interaction={interaction}
+              camera={camera}
+            />
+          }
         />
 
         {hasHistory && (
@@ -875,6 +1030,18 @@ export function InstanceGraphTab({
                       />
                     </marker>
                   </defs>
+                  <LoopRegionLayer
+                    regions={paintedRegions}
+                    boundaryRoutes={boundaryRoutes}
+                    routes={routes}
+                    boundaryFacts={boundaryInteractionFacts}
+                    activationPaints={activationProjection.regions}
+                    interactionModel={interactionModel}
+                    interaction={interaction}
+                    activeNodeIds={activeNodes}
+                    activeEdgeIds={activeEdges}
+                    hasSelection={hasSelection}
+                  />
 
                   {delta?.ghostEdges.map((edge) => {
                     const path = ghostEdgePath(edge.from, edge.to);
@@ -898,17 +1065,20 @@ export function InstanceGraphTab({
                   {[...routes.values()].map((route) => {
                     const decision = decisionBySourceRoute.get(route.id);
                     const arm = decisionArmByRoute.get(route.id);
+                    const boundary = boundaryByRouteId.get(route.id);
                     const hyperEdgeSubject: GraphSelectionSubject =
                       interactionModel.byKey.has(
                         `hyperedge:${route.hyperEdgeId}`,
                       )
                         ? { kind: 'hyperedge', id: route.hyperEdgeId }
                         : { kind: 'route', id: route.hyperEdgeId };
-                    const subject: GraphSelectionSubject = decision
-                      ? { kind: 'predicate-decision', id: decision.id }
-                      : arm
-                        ? { kind: 'predicate-arm', id: arm.arm.edgeId }
-                        : hyperEdgeSubject;
+                    const subject: GraphSelectionSubject = boundary
+                      ? { kind: 'boundary-route', id: boundary.id }
+                      : decision
+                        ? { kind: 'predicate-decision', id: decision.id }
+                        : arm
+                          ? { kind: 'predicate-arm', id: arm.arm.edgeId }
+                          : hyperEdgeSubject;
 
                     return (
                       <path
@@ -1503,6 +1673,7 @@ export function InstanceGraphTab({
                 {model.tasks.map((task) => {
                   const point = pos[task.id];
                   const lifecycle = taskLifecycleById.get(task.id);
+                  const activationPaint = activationProjection.tasks.get(task.id);
                   if (!point || !lifecycle) return null;
 
                   const subject: GraphSelectionSubject = {
@@ -1547,6 +1718,9 @@ export function InstanceGraphTab({
                       data-task-kind={kind.kind ?? 'invalid'}
                       data-state={lifecycle.key}
                       data-token={lifecycle.token}
+                      data-loop-activation-paint={activationPaint?.mode}
+                      data-loop-activation-id={activationPaint?.activation?.activation_id}
+                      data-loop-turn-id={activationPaint?.turn?.turn_id}
                       data-motion={
                         task.animated ? lifecycle.motion : 'none'
                       }
@@ -1808,14 +1982,20 @@ export function InstanceGraphTab({
               onActivate={activateSubject}
             />
 
-            {diagnostics.length > 0 && (
+            {visibleDiagnostics.length > 0 && (
               <div
                 className="hg-diagnostics"
                 role="status"
                 aria-label="Graph diagnostics"
+                tabIndex={0}
+                data-invalid-loop-metadata={
+                  visibleDiagnostics.some((item) => item.code === 'invalid-loop-region')
+                    ? 'true'
+                    : undefined
+                }
               >
-                {diagnostics.map((item, index) => (
-                  <p key={`${item.code}:${item.subjectId ?? index}`}>
+                {visibleDiagnostics.map((item, index) => (
+                  <p key={`${item.code}:${item.subjectId ?? 'graph'}:${index}`}>
                     {item.message}
                   </p>
                 ))}

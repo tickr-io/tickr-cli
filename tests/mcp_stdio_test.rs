@@ -3727,6 +3727,9 @@ fn tracer_dispatch(run: &TracerRunProjection, task_name: &str) -> ConductorRelay
             originating_signal_id: Some(run.signal_id.clone()),
             gate_signal_ids: Default::default(),
             gate_signal_ids_ambient: Vec::new(),
+            active_loop_targets: Vec::new(),
+            loop_execution_context: None,
+            loop_capability: None,
         }
         .encode_to_vec(),
         tenant_id: None,
@@ -3820,6 +3823,7 @@ fn handle_tracer_relay_message(state: &TracerControlState, encoded: &[u8]) -> Ve
                         task_id: task.definition.id.clone(),
                         workflow_instance_id: run.instance_id.clone(),
                         workflow_id: run.workflow_id.clone(),
+                        loop_execution_context: None,
                     };
                     VecDeque::from([tracer_grpc_frame(ConductorRelayMessage {
                         entity_type: EntityType::CancelTask as i32,

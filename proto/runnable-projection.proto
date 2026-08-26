@@ -36,6 +36,9 @@ message RunnableProjection {
   // provenance — not used to reconstruct the graph (the graph is carried whole
   // above).
   int64 workflow_version = 3;
+  // Explicit Loop-region definition facts required for replay/archive
+  // fidelity. Empty decodes legacy projections without regions.
+  repeated tickr.workflow.LoopRegionDefinition loop_regions = 4;
 }
 
 // The runnable graph: nodes and first-class hyperedges carrying full runtime

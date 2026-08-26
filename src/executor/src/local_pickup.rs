@@ -1883,11 +1883,7 @@ where
         fence: LocalCancellationFence,
         reconciliation: CancellationReconciliation,
     ) -> Result<CancellationOutcome, String> {
-        let acknowledgement = encode_cancel_ack(
-            fence.request.task_instance_id,
-            fence.request.workflow_instance_id,
-            reconciliation.kill_outcome(),
-        );
+        let acknowledgement = encode_cancel_ack(&fence.request, reconciliation.kill_outcome());
         let election = self
             .writer
             .settle_cancellation(&fence, reconciliation, &acknowledgement, Utc::now())
@@ -1901,10 +1897,20 @@ where
 }
 
 fn cancellation_acknowledgement_identity(request: CancelRequest) -> String {
-    format!(
-        "cancel-task-ack-v1:{}:{}",
-        request.workflow_instance_id, request.task_instance_id
-    )
+    match request.loop_execution_context {
+        Some(context) => format!(
+            "cancel-task-ack-v1:{}:{}:{}:{}:{}",
+            request.workflow_instance_id,
+            request.task_instance_id,
+            context.loop_id,
+            context.activation_id,
+            context.iteration
+        ),
+        None => format!(
+            "cancel-task-ack-v1:{}:{}",
+            request.workflow_instance_id, request.task_instance_id
+        ),
+    }
 }
 
 fn reconciliation_from_terminal(outcome: LocalAttemptOutcome) -> CancellationReconciliation {

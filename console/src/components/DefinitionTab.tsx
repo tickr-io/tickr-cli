@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Radio, ArrowDownLeft, ArrowUpRight, Braces, Key } from 'lucide-react';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
@@ -7,6 +7,11 @@ import { SyntaxBlock } from '@/components/SyntaxBlock';
 import { TriggerCell } from './TriggerCell';
 import { routingVarNames } from '@/lib/routingVars';
 import { taskTypeView } from '@/lib/taskType';
+import { normalizeFlow, projectFlowTopology } from '@/lib/flowModel';
+import {
+  authoredTaskNavigation,
+  workflowLoopRegionDefinitions,
+} from '@/lib/loopRegionLayout';
 import type { WorkflowDetail, Trigger } from '@/api/client';
 
 interface TaskView {
@@ -92,6 +97,21 @@ export function DefinitionTab({ detail }: { detail: WorkflowDetail }) {
   const timeoutSecs = (def.timeout_secs as number | null) ?? null;
   const tags = (def.tags as Record<string, string> | undefined) ?? {};
   const tasks = (def.tasks as TaskView[] | undefined) ?? [];
+  const topology = useMemo(
+    () => projectFlowTopology(normalizeFlow({ kind: 'workflow', definition: def })),
+    [def],
+  );
+  const navigation = useMemo(
+    () => authoredTaskNavigation(workflowLoopRegionDefinitions(def), topology),
+    [def, topology],
+  );
+  const taskById = new Map(tasks.flatMap((task) => (task.id ? [[task.id, task] as const] : [])));
+  const orderedTasks = navigation.taskIds.flatMap((taskId) => {
+    const task = taskById.get(taskId);
+    return task ? [task] : [];
+  });
+  const orderedTaskIds = new Set(navigation.taskIds);
+  orderedTasks.push(...tasks.filter((task) => !task.id || !orderedTaskIds.has(task.id)));
   const build = detail.available_versions.find((v) => v.version === detail.version)?.status;
   const buildReady = build === 'Ready' || build === 'Submitted';
 
@@ -155,11 +175,25 @@ export function DefinitionTab({ detail }: { detail: WorkflowDetail }) {
           </Button>
         </CardHeader>
         <CardContent>
+          {navigation.diagnostics.length > 0 && (
+            <div
+              className="authored-navigation-diagnostic"
+              role="status"
+              tabIndex={0}
+              data-authored-navigation-diagnostic
+            >
+              {navigation.diagnostics.map((item, index) => (
+                <p key={`${item.code}:${item.subjectId ?? 'workflow'}:${index}`}>
+                  {item.message}
+                </p>
+              ))}
+            </div>
+          )}
           {showSrc ? (
             <SyntaxBlock code={detail.nickel_source} />
           ) : (
             <div className="taskdef-list">
-              {tasks.map((t, i) => (
+              {orderedTasks.map((t, i) => (
                 <TaskDefCard key={t.id ?? i} t={t} />
               ))}
             </div>

@@ -393,6 +393,8 @@ async fn production_interfaces_preserve_encoded_nonterminal_and_terminal_envelop
         originating_signal_id: None,
         gate_signal_ids: Default::default(),
         gate_signal_ids_ambient: Default::default(),
+        loop_execution_context: None,
+        active_loop_targets: Vec::new(),
     };
     let executor_id = Uuid::new_v4();
     let nonterminal = encode_task_event(&task, executor_id, EmitKind::Started);

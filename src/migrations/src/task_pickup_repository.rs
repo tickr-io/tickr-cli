@@ -11,6 +11,7 @@ use crate::encoding::{decode_timestamp, encode_json, encode_timestamp};
 
 const MAX_DISPATCH_KEY_BYTES: usize = 128;
 const MAX_OWNER_BYTES: usize = 128;
+const MAX_CANCELLATION_IDENTITY_BYTES: usize = 256;
 pub type PickupTimestamp = DateTime<Utc>;
 
 pub fn pickup_now() -> PickupTimestamp {
@@ -134,6 +135,7 @@ pub struct TaskCancellationFence {
     pub acknowledgement_identity: String,
     pub task_instance_id: String,
     pub workflow_instance_id: String,
+    pub execution_coordinate: String,
     pub dispatch_key: Option<String>,
     pub pickup_generation: Option<i64>,
     pub owner: Option<String>,
@@ -189,7 +191,9 @@ enum TaskPickupRepositoryError {
     DispatchIdentityCollision(String),
     #[error("stored local task pickup value is corrupt: {0}")]
     CorruptStoredValue(String),
-    #[error("task cancellation identity must contain 1 to {MAX_OWNER_BYTES} bytes")]
+    #[error(
+        "task cancellation identity must contain 1 to {MAX_CANCELLATION_IDENTITY_BYTES} bytes"
+    )]
     InvalidCancellationIdentity,
 }
 
@@ -200,10 +204,12 @@ impl WriterRepositoryBundle {
         payload: &[u8],
         task_instance_id: Option<&str>,
         workflow_instance_id: Option<&str>,
+        execution_coordinate: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<bool, RepositoryError> {
         validate_dispatch_key(dispatch_key)?;
         validate_optional_task_identity(task_instance_id, workflow_instance_id)?;
+        let execution_coordinate = execution_coordinate.unwrap_or_default();
         let BackendPool::Sqlite(pool) = &self.pool else {
             return Err(configuration_error(
                 TaskPickupRepositoryError::RequiresSqlite,
@@ -215,6 +221,7 @@ impl WriterRepositoryBundle {
             payload,
             task_instance_id,
             workflow_instance_id,
+            execution_coordinate,
             now,
         )
         .await
@@ -332,8 +339,9 @@ impl WriterRepositoryBundle {
                      AND o.pickup_generation = d.pickup_generation) \
                AND NOT EXISTS (SELECT 1 FROM local_task_cancellation_fences f \
                    WHERE (f.dispatch_key = d.dispatch_key AND f.pickup_generation = d.pickup_generation) \
-                      OR (f.dispatch_key IS NULL AND f.task_instance_id = d.task_instance_id \
-                          AND f.workflow_instance_id = d.workflow_instance_id))",
+                 OR (f.dispatch_key IS NULL AND f.task_instance_id = d.task_instance_id
+                     AND f.workflow_instance_id = d.workflow_instance_id
+                     AND f.execution_coordinate = d.execution_coordinate))",
         )
         .bind(&claim.dispatch_key)
         .bind(claim.pickup_generation)
@@ -501,11 +509,13 @@ impl WriterRepositoryBundle {
         acknowledgement_identity: &str,
         task_instance_id: &str,
         workflow_instance_id: &str,
+        execution_coordinate: &str,
         now: DateTime<Utc>,
     ) -> Result<TaskCancellationFence, RepositoryError> {
         validate_cancellation_identity(acknowledgement_identity)?;
         validate_cancellation_identity(task_instance_id)?;
         validate_cancellation_identity(workflow_instance_id)?;
+        validate_execution_coordinate(execution_coordinate)?;
         let BackendPool::Sqlite(pool) = &self.pool else {
             return Err(configuration_error(
                 TaskPickupRepositoryError::RequiresSqlite,
@@ -516,6 +526,7 @@ impl WriterRepositoryBundle {
             acknowledgement_identity,
             task_instance_id,
             workflow_instance_id,
+            execution_coordinate,
             now,
         )
         .await
@@ -633,21 +644,23 @@ async fn stage_task_dispatch_sqlite(
     payload: &[u8],
     task_instance_id: Option<&str>,
     workflow_instance_id: Option<&str>,
+    execution_coordinate: &str,
     now: DateTime<Utc>,
 ) -> Result<bool, RepositoryError> {
     let encoded_payload = encode_bytes(payload);
     let encoded_now = encode_timestamp(now);
     let mut transaction = pool.begin().await.map_err(repository_sqlx_error)?;
     let inserted = sqlx::query(
-        "INSERT OR IGNORE INTO local_task_dispatches \
-             (dispatch_key, payload, state, pickup_generation, task_instance_id, \
-              workflow_instance_id, created_at, updated_at) \
-         VALUES (?1, ?2, 'pending', 0, ?3, ?4, ?5, ?5)",
+        "INSERT OR IGNORE INTO local_task_dispatches
+         (dispatch_key, payload, state, pickup_generation, task_instance_id,
+          workflow_instance_id, execution_coordinate, created_at, updated_at)
+         VALUES (?1, ?2, 'pending', 0, ?3, ?4, ?5, ?6, ?6)",
     )
     .bind(dispatch_key)
     .bind(&encoded_payload)
     .bind(task_instance_id)
     .bind(workflow_instance_id)
+    .bind(execution_coordinate)
     .bind(encoded_now)
     .execute(&mut *transaction)
     .await
@@ -657,14 +670,15 @@ async fn stage_task_dispatch_sqlite(
             (task_instance_id, workflow_instance_id)
         {
             sqlx::query(
-                "UPDATE local_task_cancellation_fences \
-                 SET dispatch_key = ?1, pickup_generation = 1 \
-                 WHERE dispatch_key IS NULL AND task_instance_id = ?2 \
-                   AND workflow_instance_id = ?3",
+                "UPDATE local_task_cancellation_fences
+                 SET dispatch_key = ?1, pickup_generation = 1
+                 WHERE dispatch_key IS NULL AND task_instance_id = ?2
+                 AND workflow_instance_id = ?3 AND execution_coordinate = ?4",
             )
             .bind(dispatch_key)
             .bind(task_instance_id)
             .bind(workflow_instance_id)
+            .bind(execution_coordinate)
             .execute(&mut *transaction)
             .await
             .map_err(repository_sqlx_error)?;
@@ -697,8 +711,9 @@ async fn select_pending_task_dispatch_sqlite(
            AND NOT EXISTS (SELECT 1 FROM local_task_cancellation_fences f \
                WHERE (f.dispatch_key = d.dispatch_key \
                        AND f.pickup_generation = d.pickup_generation + 1) \
-                  OR (f.dispatch_key IS NULL AND f.task_instance_id = d.task_instance_id \
-                      AND f.workflow_instance_id = d.workflow_instance_id)) \
+               OR (f.dispatch_key IS NULL AND f.task_instance_id = d.task_instance_id
+                   AND f.workflow_instance_id = d.workflow_instance_id
+                   AND f.execution_coordinate = d.execution_coordinate))
          ORDER BY d.created_at, d.dispatch_key LIMIT 1",
     )
     .fetch_optional(pool)
@@ -789,9 +804,10 @@ async fn claim_task_pickup_sqlite(
            AND NOT EXISTS (SELECT 1 FROM local_task_cancellation_fences f \
                WHERE (f.dispatch_key = local_task_dispatches.dispatch_key \
                        AND f.pickup_generation = ?2) \
-                  OR (f.dispatch_key IS NULL \
-                      AND f.task_instance_id = local_task_dispatches.task_instance_id \
-                      AND f.workflow_instance_id = local_task_dispatches.workflow_instance_id))",
+               OR (f.dispatch_key IS NULL
+                   AND f.task_instance_id = local_task_dispatches.task_instance_id
+                   AND f.workflow_instance_id = local_task_dispatches.workflow_instance_id
+                   AND f.execution_coordinate = local_task_dispatches.execution_coordinate))",
     )
     .bind(input.dispatch_key)
     .bind(pickup_generation)
@@ -1002,16 +1018,19 @@ async fn commit_task_cancellation_fence_sqlite(
     acknowledgement_identity: &str,
     task_instance_id: &str,
     workflow_instance_id: &str,
+    execution_coordinate: &str,
     now: DateTime<Utc>,
 ) -> Result<TaskCancellationFence, RepositoryError> {
     let mut transaction = pool.begin().await.map_err(repository_sqlx_error)?;
     let pickup: Option<(String, i64, String, Option<String>)> = sqlx::query_as(
-        "SELECT dispatch_key, pickup_generation, state, owner \
-         FROM local_task_dispatches \
-         WHERE task_instance_id = ?1 AND workflow_instance_id = ?2",
+        "SELECT dispatch_key, pickup_generation, state, owner
+         FROM local_task_dispatches
+         WHERE task_instance_id = ?1 AND workflow_instance_id = ?2
+         AND execution_coordinate = ?3",
     )
     .bind(task_instance_id)
     .bind(workflow_instance_id)
+    .bind(execution_coordinate)
     .fetch_optional(&mut *transaction)
     .await
     .map_err(repository_sqlx_error)?;
@@ -1030,14 +1049,15 @@ async fn commit_task_cancellation_fence_sqlite(
         None => (None, None, None),
     };
     sqlx::query(
-        "INSERT OR IGNORE INTO local_task_cancellation_fences \
-             (acknowledgement_identity, task_instance_id, workflow_instance_id, dispatch_key, \
-              pickup_generation, owner, committed_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT OR IGNORE INTO local_task_cancellation_fences
+         (acknowledgement_identity, task_instance_id, workflow_instance_id,
+          execution_coordinate, dispatch_key, pickup_generation, owner, committed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
     )
     .bind(acknowledgement_identity)
     .bind(task_instance_id)
     .bind(workflow_instance_id)
+    .bind(execution_coordinate)
     .bind(dispatch_key)
     .bind(pickup_generation)
     .bind(owner)
@@ -1176,6 +1196,7 @@ async fn load_task_cancellation_fence_sqlite(
 ) -> Result<Option<TaskCancellationFence>, RepositoryError> {
     let statement = format!(
         "SELECT f.acknowledgement_identity, f.task_instance_id, f.workflow_instance_id, \
+                f.execution_coordinate, \
                 f.dispatch_key, f.pickup_generation, f.owner, f.owner_notified_at, \
                 d.liveness_deadline, \
                 (SELECT outcome FROM local_task_terminal_outcomes o \
@@ -1186,6 +1207,7 @@ async fn load_task_cancellation_fence_sqlite(
          WHERE {predicate} ORDER BY f.committed_at, f.acknowledgement_identity LIMIT 1"
     );
     let row: Option<(
+        String,
         String,
         String,
         String,
@@ -1205,6 +1227,7 @@ async fn load_task_cancellation_fence_sqlite(
             acknowledgement_identity,
             task_instance_id,
             workflow_instance_id,
+            execution_coordinate,
             dispatch_key,
             pickup_generation,
             owner,
@@ -1216,6 +1239,7 @@ async fn load_task_cancellation_fence_sqlite(
                 acknowledgement_identity,
                 task_instance_id,
                 workflow_instance_id,
+                execution_coordinate,
                 dispatch_key,
                 pickup_generation,
                 owner,
@@ -1495,7 +1519,16 @@ fn validate_optional_task_identity(
 }
 
 fn validate_cancellation_identity(identity: &str) -> Result<(), RepositoryError> {
-    if identity.is_empty() || identity.len() > MAX_OWNER_BYTES {
+    if identity.is_empty() || identity.len() > MAX_CANCELLATION_IDENTITY_BYTES {
+        return Err(configuration_error(
+            TaskPickupRepositoryError::InvalidCancellationIdentity,
+        ));
+    }
+    Ok(())
+}
+
+fn validate_execution_coordinate(coordinate: &str) -> Result<(), RepositoryError> {
+    if coordinate.len() > MAX_CANCELLATION_IDENTITY_BYTES {
         return Err(configuration_error(
             TaskPickupRepositoryError::InvalidCancellationIdentity,
         ));

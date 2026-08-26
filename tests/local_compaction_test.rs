@@ -120,6 +120,7 @@ async fn create_scope_and_claimed_log(
                 b"durable local dispatch",
                 Some(&fixture.task_instance_id.to_string()),
                 Some(&fixture.workflow_instance_id.to_string()),
+                None,
                 now,
             )
             .await?

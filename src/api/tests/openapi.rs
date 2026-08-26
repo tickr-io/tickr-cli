@@ -18,6 +18,11 @@ const EXPECTED_OPERATIONS: &[(&str, &str)] = &[
     ("/api/workflows/instances/{id}/patch", "post"),
     ("/api/workflows/instances/{id}/replay", "post"),
     ("/api/workflows/instances/{id}/replays", "get"),
+    ("/api/workflows/instances/{id}/loops/history", "get"),
+    (
+        "/api/workflows/instances/{instance}/loops/{name}/control",
+        "post",
+    ),
     ("/api/patches/{patch_id}", "get"),
     ("/api/patches/{patch_key}/source", "get"),
     ("/api/signals/cancel", "post"),

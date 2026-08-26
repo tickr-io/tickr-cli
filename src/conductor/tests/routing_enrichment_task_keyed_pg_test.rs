@@ -127,6 +127,7 @@ fn build_loop_workflow(name: &str, version: i64) -> (wf::WorkflowDefinition, Uui
             var_type: Some("string".to_string()),
         }],
         loop_participant: true,
+        direct_loop_id: None,
     };
 
     let exit_id = Uuid::new_v4();
@@ -146,6 +147,7 @@ fn build_loop_workflow(name: &str, version: i64) -> (wf::WorkflowDefinition, Uui
         emits: Vec::new(),
         routing_vars: Vec::new(),
         loop_participant: false,
+        direct_loop_id: None,
     };
 
     let start = Uuid::new_v4().to_string();
@@ -220,6 +222,7 @@ fn build_loop_workflow(name: &str, version: i64) -> (wf::WorkflowDefinition, Uui
         captures: Vec::new(),
         timeout_secs: None,
         tags: HashMap::new(),
+        loop_regions: Vec::new(),
     };
     (definition, looper_id, exit_id)
 }
@@ -379,10 +382,12 @@ async fn publish_completed_event(
         workflow_instance_id: run_id.to_string(),
         workflow_id: workflow_id.to_string(),
         executor_id: Some(Uuid::new_v4().to_string()),
+        loop_execution_context: None,
         kind: Some(tc::task_event::Kind::Completed(tc::task_event::Completed {
             routing_variables: HashMap::new(),
             self_patch: None,
             self_patch_stall_ttl: None,
+            loop_control: None,
         })),
     };
     let js = jetstream::new(nats.clone());
@@ -506,6 +511,55 @@ async fn loop_registered_twice_terminates_via_task_keyed_lookup() {
     let _ = handle.await;
 
     // Server-side loop termination given these enriched routing variables is verified by the server-side gate-lifecycle and sim suites; the conductor's responsibility — stamping the declared routing variables via the task-keyed lookup — is asserted above.
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typed_loop_command_reaches_completed_event() {
+    let Some((_nats_c, nats)) = start_nats().await else {
+        return;
+    };
+    let Some((_pg_c, pool)) = start_postgres().await else {
+        return;
+    };
+    let pool = Arc::new(pool);
+    let (workflow, task_id, _) = build_loop_workflow("typed-loop-control", 1);
+    insert_workflow(&pool, &workflow).await;
+
+    let run_id = Uuid::new_v4();
+    let task_instance_id = Uuid::new_v4();
+    let command = tc::LoopControlCommand {
+        command_id: Uuid::new_v4().to_string(),
+        outcome: tc::LoopControlOutcome::Done as i32,
+        loop_id: Uuid::new_v4().to_string(),
+        expected_activation_id: Uuid::new_v4().to_string(),
+    };
+    let output_name = tickr_proto::coord::loop_control_output_name(&task_instance_id.to_string());
+    seed_ctx_output_typed(
+        &nats,
+        run_id,
+        task_instance_id,
+        &output_name,
+        "json",
+        serde_json::to_value(&command).unwrap(),
+    )
+    .await;
+    publish_completed_event(&nats, task_id, wf_id(&workflow), run_id, task_instance_id).await;
+
+    let (mut rx, token, handle) = spawn_drain(nats.clone(), Arc::clone(&pool));
+    let message = tokio::time::timeout(Duration::from_secs(15), rx.recv())
+        .await
+        .expect("typed Loop completion did not forward")
+        .expect("relay channel closed");
+    let event = tc::TaskEvent::decode(message.payload.as_slice()).expect("decode TaskEvent");
+    match event.kind {
+        Some(tc::task_event::Kind::Completed(completed)) => {
+            assert_eq!(completed.loop_control, Some(command));
+        }
+        other => panic!("expected Completed with typed Loop control, got {other:?}"),
+    }
+
+    token.cancel();
+    let _ = handle.await;
 }
 
 /// Zero-row lookup: the completing task's id is in no registered definition.
@@ -758,6 +812,7 @@ async fn patched_in_task_resolves_from_unified_store_and_gate_evaluates() {
             emits: Vec::new(),
             routing_vars: Vec::new(),
             loop_participant: false,
+            direct_loop_id: None,
         }],
         task_graph: Some(wf::TaskGraph {
             nodes: vec![
@@ -798,6 +853,7 @@ async fn patched_in_task_resolves_from_unified_store_and_gate_evaluates() {
         captures: Vec::new(),
         timeout_secs: None,
         tags: HashMap::new(),
+        loop_regions: Vec::new(),
     };
     insert_workflow(&pool, &wf).await;
 
@@ -1003,6 +1059,7 @@ async fn self_patch_output_is_detected_stamped_and_forked_on_the_drain() {
             emits: Vec::new(),
             routing_vars: Vec::new(),
             loop_participant: false,
+            direct_loop_id: None,
         }],
         task_graph: Some(wf::TaskGraph {
             nodes: vec![
@@ -1043,6 +1100,7 @@ async fn self_patch_output_is_detected_stamped_and_forked_on_the_drain() {
         captures: Vec::new(),
         timeout_secs: None,
         tags: HashMap::new(),
+        loop_regions: Vec::new(),
     };
     insert_workflow(&pool, &wf).await;
 

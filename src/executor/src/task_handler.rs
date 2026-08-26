@@ -8,9 +8,9 @@ use std::num::NonZeroUsize;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use tickr_proto::coord::{
-    TaskEventWriter, TASK_CANCEL_ACK_STREAM, TASK_CANCEL_ACK_SUBJECT, TASK_CANCEL_CONSUMER,
-    TASK_CANCEL_STREAM, TASK_CANCEL_SUBJECT, TASK_DISPATCH_CONSUMER, TASK_DISPATCH_STREAM,
-    TASK_DISPATCH_SUBJECT,
+    TaskEventWriter, ACTIVE_LOOP_TARGETS_ENV, LOOP_EXECUTION_CONTEXT_ENV, TASK_CANCEL_ACK_STREAM,
+    TASK_CANCEL_ACK_SUBJECT, TASK_CANCEL_CONSUMER, TASK_CANCEL_STREAM, TASK_CANCEL_SUBJECT,
+    TASK_DISPATCH_CONSUMER, TASK_DISPATCH_STREAM, TASK_DISPATCH_SUBJECT,
 };
 use tokio::process::{Child, Command};
 use tokio::sync::{watch, Semaphore};
@@ -126,6 +126,33 @@ pub fn build_task_environment(
     env.insert("TICKR_OUTPUTS".to_string(), task.outputs.join(","));
     env.insert("TICKR_INPUTS".to_string(), task.inputs.join(","));
     env.insert("TICKR_SECRETS".to_string(), task.secrets.join(","));
+    if let Some(context) = task.loop_execution_context {
+        let wire_context = tickr_proto::task::LoopExecutionContext {
+            loop_id: context.loop_id.to_string(),
+            activation_id: context.activation_id.to_string(),
+            iteration: context.iteration.get(),
+        };
+        env.insert(
+            LOOP_EXECUTION_CONTEXT_ENV.to_owned(),
+            serde_json::to_string(&wire_context)
+                .expect("LoopExecutionContext string fields serialize"),
+        );
+    }
+    if !task.active_loop_targets.is_empty() {
+        let targets: Vec<_> = task
+            .active_loop_targets
+            .iter()
+            .map(|target| tickr_proto::task::ActiveLoopTarget {
+                name: target.name.clone(),
+                loop_id: target.loop_id.to_string(),
+                activation_id: target.activation_id.to_string(),
+            })
+            .collect();
+        env.insert(
+            ACTIVE_LOOP_TARGETS_ENV.to_owned(),
+            serde_json::to_string(&targets).expect("active Loop target strings serialize"),
+        );
+    }
     for secret_name in &task.secrets {
         // Identity pass-through: the env value is the same logical name. Tasks
         // use this to drive their own secret-store lookups without hardcoding
@@ -1189,11 +1216,7 @@ where
                 KillOutcome::NoSuchTask
             }
         };
-        let acknowledgement = encode_cancel_ack(
-            fence.request.task_instance_id,
-            fence.request.workflow_instance_id,
-            kill_outcome,
-        );
+        let acknowledgement = encode_cancel_ack(&fence.request, kill_outcome);
         cancellation
             .settle_cancellation(fence, reconciliation, &acknowledgement, chrono::Utc::now())
             .await?;
@@ -1308,11 +1331,7 @@ where
                 KillOutcome::NoSuchTask
             }
         };
-        let acknowledgement = encode_cancel_ack(
-            fence.request.task_instance_id,
-            fence.request.workflow_instance_id,
-            kill_outcome,
-        );
+        let acknowledgement = encode_cancel_ack(&fence.request, kill_outcome);
         cancellation
             .settle_cancellation(fence, reconciliation, &acknowledgement, chrono::Utc::now())
             .await?;
@@ -1777,6 +1796,8 @@ mod tests {
             originating_signal_id: None,
             gate_signal_ids: HashMap::new(),
             gate_signal_ids_ambient: HashSet::new(),
+            loop_execution_context: None,
+            active_loop_targets: Vec::new(),
         }
     }
 
@@ -1863,6 +1884,45 @@ mod tests {
             env.get("TICKR_TASK_INSTANCE_ID").map(String::as_str),
             Some(ti.workflow_instance_id.to_string()).as_deref()
         );
+    }
+
+    #[test]
+    fn loop_execution_context_environment_preserves_dispatch_snapshot() {
+        let mut task = dispatched_task_with(vec![], vec![], vec![]);
+        let context = crate::wire::LoopExecutionContext {
+            loop_id: Uuid::new_v4(),
+            activation_id: Uuid::new_v4(),
+            iteration: std::num::NonZeroU32::new(2).unwrap(),
+        };
+        task.loop_execution_context = Some(context);
+        task.active_loop_targets = vec![crate::wire::ActiveLoopTarget {
+            name: "review".to_owned(),
+            loop_id: context.loop_id,
+            activation_id: context.activation_id,
+        }];
+
+        let env = build_nix_env(
+            &task,
+            "default",
+            "nats://localhost:4222",
+            None,
+            &HashMap::new(),
+            &HashSet::new(),
+        );
+        let wire_context: tickr_proto::task::LoopExecutionContext =
+            serde_json::from_str(&env[LOOP_EXECUTION_CONTEXT_ENV]).unwrap();
+        assert_eq!(wire_context.loop_id, context.loop_id.to_string());
+        assert_eq!(
+            wire_context.activation_id,
+            context.activation_id.to_string()
+        );
+        assert_eq!(wire_context.iteration, 2);
+
+        let targets: Vec<tickr_proto::task::ActiveLoopTarget> =
+            serde_json::from_str(&env[ACTIVE_LOOP_TARGETS_ENV]).unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].name, "review");
+        assert_eq!(targets[0].loop_id, context.loop_id.to_string());
     }
 
     #[test]
@@ -2075,6 +2135,7 @@ mod tests {
             request: crate::wire::CancelRequest {
                 task_instance_id: Uuid::new_v4(),
                 workflow_instance_id: Uuid::new_v4(),
+                loop_execution_context: None,
             },
             dispatch_key: Some(claim.dispatch_key.clone()),
             pickup_generation: Some(claim.pickup_generation),
@@ -2114,6 +2175,40 @@ mod tests {
             "a stale generation cannot signal the current process"
         );
         assert!(!token_b.is_cancelled());
+    }
+
+    #[test]
+    fn stale_loop_execution_cancellation_does_not_kill_replacement_turn() {
+        let mut state = CancelState::default();
+        let task_instance_id = Uuid::new_v4();
+        let activation_id = Uuid::new_v4();
+
+        let mut stale_claim = cancellation_claim("executor-a");
+        stale_claim.dispatch_key = format!("dispatch.{task_instance_id}.{activation_id}.1");
+        let mut replacement_claim = stale_claim.clone();
+        replacement_claim.dispatch_key = format!("dispatch.{task_instance_id}.{activation_id}.2");
+
+        let replacement_token = CancellationToken::new();
+        let (_completion, receiver) = watch::channel(None);
+        assert!(!state.register_or_skip(&replacement_claim, replacement_token.clone(), receiver,));
+
+        assert!(
+            state
+                .notify_owner(&cancellation_fence(&stale_claim))
+                .is_none(),
+            "a stale iteration has no matching process registration"
+        );
+        assert!(
+            !replacement_token.is_cancelled(),
+            "stale cleanup cannot kill the replacement iteration"
+        );
+        assert!(
+            state
+                .notify_owner(&cancellation_fence(&replacement_claim))
+                .is_some(),
+            "the exact replacement coordinate still resolves"
+        );
+        assert!(replacement_token.is_cancelled());
     }
 
     #[test]

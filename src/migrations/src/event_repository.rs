@@ -196,6 +196,7 @@ pub enum EventCategory {
     Workflow,
     Task,
     Gate,
+    Loop,
 }
 
 impl EventCategory {
@@ -204,6 +205,7 @@ impl EventCategory {
             Self::Workflow => "Workflow",
             Self::Task => "Task",
             Self::Gate => "Gate",
+            Self::Loop => "Loop",
         }
     }
 }
@@ -1680,6 +1682,14 @@ fn category_for_event_type(event_type: &str) -> Option<EventCategory> {
         | "TaskCancelled"
         | "TaskParked" => Some(EventCategory::Task),
         "GateDispatched" | "GateOutcome" | "GateTimeoutFired" => Some(EventCategory::Gate),
+        "LoopActivated"
+        | "LoopIterationAdvanced"
+        | "LoopEntryCoalesced"
+        | "LoopSucceeded"
+        | "LoopFailed"
+        | "LoopExhausted"
+        | "LoopCancelled"
+        | "LoopControlIgnored" => Some(EventCategory::Loop),
         _ => None,
     }
 }
@@ -1705,12 +1715,18 @@ fn attention_event_types(attention: &[EventAttention]) -> Vec<&'static str> {
     let mut event_types = Vec::new();
     for value in attention {
         let values: &[&str] = match value {
-            EventAttention::Success => &["WorkflowCompleted", "TaskCompleted"],
-            EventAttention::Failure => &["WorkflowFailed", "TaskFailed", "GateTimeoutFired"],
+            EventAttention::Success => &["WorkflowCompleted", "TaskCompleted", "LoopSucceeded"],
+            EventAttention::Failure => &[
+                "WorkflowFailed",
+                "TaskFailed",
+                "GateTimeoutFired",
+                "LoopFailed",
+            ],
             EventAttention::Cancellation => &[
                 "CancelWorkflowInstance",
                 "WorkflowCancelled",
                 "TaskCancelled",
+                "LoopCancelled",
             ],
             EventAttention::Waiting => &["TaskParked", "GateDispatched"],
         };
@@ -3192,6 +3208,106 @@ mod tests {
         );
         reader.close().await;
         resumed_writer.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn loop_event_projection_filters_and_paginates_all_variants() {
+        let directory = TempDir::new().unwrap();
+        let url = sqlite_url(&directory.path().join("loop-events.db"));
+        let migration_pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(sqlite_writer_options(&url, true).unwrap())
+            .await
+            .unwrap();
+        apply_sqlite(MigrationTarget::Conductor, &migration_pool)
+            .await
+            .unwrap();
+        migration_pool.close().await;
+
+        let factory = RepositoryFactory::new(DataPlaneSql::Sqlite { url });
+        let writer = factory.open_writer().await.unwrap();
+        let reader = factory.open_read_only().await.unwrap();
+        let workflow_instance_id = Uuid::from_u128(70_000);
+        let loop_id = Uuid::from_u128(70_001);
+        let activation_id = Uuid::from_u128(70_002);
+        let event_types = [
+            "LoopActivated",
+            "LoopIterationAdvanced",
+            "LoopEntryCoalesced",
+            "LoopSucceeded",
+            "LoopFailed",
+            "LoopExhausted",
+            "LoopCancelled",
+            "LoopControlIgnored",
+        ];
+        let base = instant("2026-08-26T10:00:00Z");
+        let events = (0..201)
+            .map(|index| {
+                let event_type = event_types[index % event_types.len()];
+                EventProjectionInput {
+                    id: Uuid::from_u128(71_000 + index as u128),
+                    ts: base + chrono::Duration::milliseconds(index as i64),
+                    event_type: event_type.to_owned(),
+                    payload: serde_json::json!({
+                        "workflow_instance_id": workflow_instance_id,
+                        "loop_id": loop_id,
+                        "loop_name": "review",
+                        "activation_id": activation_id,
+                        "iteration": 1,
+                    }),
+                    archived_at: base + chrono::Duration::milliseconds(index as i64),
+                }
+                .with_derived_context()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(writer.insert_event_page(&events).await.unwrap(), 201);
+
+        let filter = EventHistoryFilter {
+            categories: vec![EventCategory::Loop],
+            ..Default::default()
+        };
+        let first = reader.event_history_page(&filter, None).await.unwrap();
+        assert_eq!(first.matching_count, 201);
+        assert_eq!(first.rows.len(), 200);
+        assert!(first.has_older);
+        assert!(first.rows.iter().all(|row| {
+            event_types.contains(&row.event_type.as_str())
+                && row.payload["loop_id"] == serde_json::json!(loop_id)
+        }));
+
+        let second = reader
+            .event_history_page(
+                &filter,
+                Some(EventPageCursor {
+                    snapshot_high_water: first.snapshot_high_water,
+                    boundary: first.rows.last().unwrap().seq,
+                    direction: EventPageDirection::Older,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.matching_count, 201);
+        assert_eq!(second.rows.len(), 1);
+        assert!(!first.rows.iter().any(|row| row.id == second.rows[0].id));
+
+        let all_types = reader
+            .event_history_page(
+                &EventHistoryFilter {
+                    categories: vec![EventCategory::Loop],
+                    event_types: event_types
+                        .iter()
+                        .map(|value| (*value).to_owned())
+                        .collect(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(all_types.matching_count, 201);
+
+        reader.close().await;
+        writer.close().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

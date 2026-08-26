@@ -14,10 +14,16 @@ use std::time::{Duration, Instant};
 use axum::http::{header::AUTHORIZATION, HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
+use sqlx::sqlite::SqlitePoolOptions;
 use sqlx::PgPool;
+use tempfile::TempDir;
 use tickr_conductor::system_tasks::{pull_once, EventsPullClient, EventsPullError, PullOutcome};
-use tickr_migrations::backend::{ReadOnlyRepositoryBundle, WriterRepositoryBundle};
-use tickr_migrations::event_repository::{EventFilter, EventHistoryFilter};
+use tickr_migrations::backend::{
+    ReadOnlyRepositoryBundle, RepositoryFactory, WriterRepositoryBundle,
+};
+use tickr_migrations::event_repository::{EventCategory, EventFilter, EventHistoryFilter};
+use tickr_migrations::{apply_sqlite, sqlite_writer_options, MigrationTarget};
+use tickr_proto::config::DataPlaneSql;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -342,6 +348,109 @@ async fn lifecycle_lands_once_and_replayed_page_consumes_no_sequence() {
     let replayed = reader.events(EventFilter::All, None, 500).await.unwrap();
     assert_eq!(replayed.len(), rows.len());
     assert_eq!(replayed[0].seq, highest);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn loop_events_pull_preserves_all_variants_and_coordinates() {
+    let directory = TempDir::new().unwrap();
+    let url = format!(
+        "sqlite://{}",
+        directory.path().join("loop-events.db").display()
+    );
+    let migration_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(sqlite_writer_options(&url, true).unwrap())
+        .await
+        .unwrap();
+    apply_sqlite(MigrationTarget::Conductor, &migration_pool)
+        .await
+        .unwrap();
+    migration_pool.close().await;
+    let factory = RepositoryFactory::new(DataPlaneSql::Sqlite { url });
+    let writer = factory.open_writer().await.unwrap();
+    let reader = factory.open_read_only().await.unwrap();
+    let workflow_id = Uuid::from_u128(81_000);
+    let workflow_instance_id = Uuid::from_u128(81_001);
+    let loop_id = Uuid::from_u128(81_002);
+    let activation_id = Uuid::from_u128(81_003);
+    let archived_at = Utc::now() - chrono::Duration::seconds(30);
+    let event_types = [
+        "LoopActivated",
+        "LoopIterationAdvanced",
+        "LoopEntryCoalesced",
+        "LoopSucceeded",
+        "LoopFailed",
+        "LoopExhausted",
+        "LoopCancelled",
+        "LoopControlIgnored",
+    ];
+    let rows = event_types
+        .iter()
+        .enumerate()
+        .map(|(index, event_type)| {
+            child_event(
+                82_000 + index as u128,
+                event_type,
+                serde_json::json!({
+                    "workflow_instance_id": workflow_instance_id,
+                    "loop_id": loop_id,
+                    "loop_name": "review",
+                    "activation_id": activation_id,
+                    "iteration": index as u32 + 1,
+                }),
+                archived_at,
+            )
+        })
+        .collect::<Vec<_>>();
+    let state = ancestry_state(
+        rows,
+        true,
+        StatusCode::OK,
+        vec![StubWorkflowAncestry {
+            workflow_instance_id,
+            workflow_id,
+        }],
+        Vec::new(),
+    );
+    let url = spawn_stub_coordinator(Arc::clone(&state)).await;
+    let client = events_client(&url);
+    let tenant = tickr_proto::TenantId::from_slug("loop-events").as_uuid();
+
+    assert_eq!(
+        pull_once(&writer, &client, tenant).await.unwrap(),
+        PullOutcome {
+            fetched: event_types.len(),
+            inserted: event_types.len() as u64,
+        }
+    );
+    assert!(state.saw_authorization.load(Ordering::SeqCst));
+    assert_eq!(state.ancestry_requests.load(Ordering::SeqCst), 1);
+    assert_eq!(*state.event_tenants.lock().await, vec![tenant]);
+    assert_eq!(*state.ancestry_tenants.lock().await, vec![tenant]);
+
+    let page = reader
+        .event_history_page(
+            &EventHistoryFilter {
+                categories: vec![EventCategory::Loop],
+                event_types: event_types
+                    .iter()
+                    .map(|event_type| (*event_type).to_owned())
+                    .collect(),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.matching_count, event_types.len() as i64);
+    assert_eq!(page.rows.len(), event_types.len());
+    assert!(page.rows.iter().all(|row| {
+        event_types.contains(&row.event_type.as_str())
+            && row.payload["loop_id"] == serde_json::json!(loop_id)
+            && row.payload["activation_id"] == serde_json::json!(activation_id)
+    }));
+    reader.close().await;
+    writer.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

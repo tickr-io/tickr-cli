@@ -580,6 +580,7 @@ fn lower_patch_task(parsed: &ParsedTask) -> Result<(Uuid, wf::TaskDefinition), P
             })
             .collect(),
         loop_participant: false,
+        direct_loop_id: None,
     };
     Ok((node_id, task))
 }
@@ -1476,6 +1477,31 @@ pub enum OutcomeCorrelation {
     Absorbed,
 }
 
+fn terminal_outcome_from_proto(outcome: &pp::PatchOutcome) -> Option<PatchTerminalOutcome<'_>> {
+    match outcome
+        .outcome
+        .as_ref()
+        .and_then(|outcome| outcome.kind.as_ref())
+    {
+        Some(pp::patch_outcome_kind::Kind::Applied(applied)) => {
+            Some(PatchTerminalOutcome::Applied {
+                version: i64::from(applied.version),
+            })
+        }
+        Some(pp::patch_outcome_kind::Kind::Rejected(rejected)) => {
+            Some(PatchTerminalOutcome::Rejected {
+                reason: &rejected.reason,
+            })
+        }
+        Some(pp::patch_outcome_kind::Kind::Unsupported(unsupported)) => {
+            Some(PatchTerminalOutcome::Rejected {
+                reason: &unsupported.reason,
+            })
+        }
+        None => None,
+    }
+}
+
 pub async fn correlate_outcome(
     repositories: &WriterRepositoryBundle,
     outcome: &pp::PatchOutcome,
@@ -1488,18 +1514,8 @@ pub async fn correlate_outcome(
         Ok(id) => id,
         Err(_) => return Ok(OutcomeCorrelation::Absorbed),
     };
-    let terminal_outcome = match outcome
-        .outcome
-        .as_ref()
-        .and_then(|outcome| outcome.kind.as_ref())
-    {
-        Some(pp::patch_outcome_kind::Kind::Applied(applied)) => PatchTerminalOutcome::Applied {
-            version: i64::from(applied.version),
-        },
-        Some(pp::patch_outcome_kind::Kind::Rejected(rejected)) => PatchTerminalOutcome::Rejected {
-            reason: &rejected.reason,
-        },
-        None => return Ok(OutcomeCorrelation::Absorbed),
+    let Some(terminal_outcome) = terminal_outcome_from_proto(outcome) else {
+        return Ok(OutcomeCorrelation::Absorbed);
     };
     Ok(
         match repositories
@@ -1566,6 +1582,26 @@ pub async fn redrive_unsettled(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loop_patch_outcome_records_typed_unsupported_without_graph_authority() {
+        let reason = "Loop region Patch unsupported: member intersection".to_owned();
+        let outcome = pp::PatchOutcome {
+            outcome: Some(pp::PatchOutcomeKind {
+                kind: Some(pp::patch_outcome_kind::Kind::Unsupported(
+                    pp::patch_outcome_kind::Unsupported {
+                        reason: reason.clone(),
+                    },
+                )),
+            }),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            terminal_outcome_from_proto(&outcome),
+            Some(PatchTerminalOutcome::Rejected { reason: &reason })
+        );
+    }
 
     /// The composite operation's inner kind, for assertion. Panics if the parsed
     /// patch carries no operation — every operation test expects one.

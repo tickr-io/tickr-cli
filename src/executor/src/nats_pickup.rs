@@ -24,7 +24,9 @@ use crate::local_pickup::{
     SafeAttemptOutcomeHandoff, SafeCancellationFence, SafeCancellationRole, SafeLivenessWatchdog,
     SafePickupWriter, TerminalElection,
 };
-use crate::wire::{decode_dispatch, CancelRequest};
+use crate::wire::{
+    decode_dispatch, execution_context_from_proto, execution_context_to_proto, CancelRequest,
+};
 
 const MESSAGE_ID_HEADER: &str = "Nats-Msg-Id";
 const PICKUP_BUCKET: &str = tickr_proto::coord::all_nats::TASK_PICKUP_BUCKET;
@@ -192,6 +194,7 @@ impl NatsPickupHandoff {
         let request = CancelRequest {
             task_instance_id: task.task_instance_id,
             workflow_instance_id: task.workflow_instance_id,
+            loop_execution_context: task.loop_execution_context,
         };
         let key = cancellation_key(request);
         let Some(entry) = self
@@ -1003,10 +1006,20 @@ const CANCELLATION_PREFIX: &str = "cancellation.";
 const CANCELLATION_SCAN_LIMIT: usize = 256;
 
 pub fn cancellation_acknowledgement_identity(request: CancelRequest) -> String {
-    format!(
-        "cancel-task-ack-v1:{}:{}",
-        request.workflow_instance_id, request.task_instance_id
-    )
+    match request.loop_execution_context {
+        Some(context) => format!(
+            "cancel-task-ack-v1:{}:{}:{}:{}:{}",
+            request.workflow_instance_id,
+            request.task_instance_id,
+            context.loop_id,
+            context.activation_id,
+            context.iteration
+        ),
+        None => format!(
+            "cancel-task-ack-v1:{}:{}",
+            request.workflow_instance_id, request.task_instance_id
+        ),
+    }
 }
 
 pub fn cancellation_owner_subject(owner: &str) -> String {
@@ -1014,11 +1027,21 @@ pub fn cancellation_owner_subject(owner: &str) -> String {
 }
 
 fn cancellation_key(request: CancelRequest) -> String {
-    format!(
-        "{CANCELLATION_PREFIX}{}.{}",
-        request.workflow_instance_id.simple(),
-        request.task_instance_id.simple()
-    )
+    match request.loop_execution_context {
+        Some(context) => format!(
+            "{CANCELLATION_PREFIX}{}.{}.{}.{}.{}",
+            request.workflow_instance_id.simple(),
+            request.task_instance_id.simple(),
+            context.loop_id.simple(),
+            context.activation_id.simple(),
+            context.iteration
+        ),
+        None => format!(
+            "{CANCELLATION_PREFIX}{}.{}",
+            request.workflow_instance_id.simple(),
+            request.task_instance_id.simple()
+        ),
+    }
 }
 
 fn to_record_reconciliation(
@@ -1121,6 +1144,7 @@ impl NatsCancellationFence {
             };
             if task.task_instance_id != request.task_instance_id
                 || task.workflow_instance_id != request.workflow_instance_id
+                || task.loop_execution_context != request.loop_execution_context
             {
                 continue;
             }
@@ -1174,6 +1198,13 @@ impl NatsCancellationFence {
                 .workflow_instance_id
                 .parse()
                 .map_err(|error| format!("decode cancellation workflow identity: {error}"))?,
+            loop_execution_context: record
+                .loop_execution_context
+                .map(|context| {
+                    execution_context_from_proto(context, "cancellation record")
+                        .map_err(|error| error.to_string())
+                })
+                .transpose()?,
         };
         let pickup =
             if let Some(dispatch_key) = record.dispatch_key.as_deref() {
@@ -1210,20 +1241,47 @@ impl NatsCancellationFence {
         &self,
         acknowledgement_identity: &str,
     ) -> Result<Option<LocalCancellationFence>, String> {
-        let request = acknowledgement_identity
+        let identity = acknowledgement_identity
             .strip_prefix("cancel-task-ack-v1:")
-            .and_then(|identity| identity.split_once(':'))
-            .ok_or_else(|| "invalid cancellation acknowledgement identity".to_owned())
-            .and_then(|(workflow, task)| {
-                Ok(CancelRequest {
-                    workflow_instance_id: workflow.parse().map_err(|error| {
-                        format!("decode cancellation workflow identity: {error}")
-                    })?,
-                    task_instance_id: task
+            .ok_or_else(|| "invalid cancellation acknowledgement identity".to_owned())?;
+        let mut parts = identity.split(':');
+        let workflow = parts
+            .next()
+            .ok_or_else(|| "invalid cancellation acknowledgement identity".to_owned())?;
+        let task = parts
+            .next()
+            .ok_or_else(|| "invalid cancellation acknowledgement identity".to_owned())?;
+        let loop_execution_context = match (parts.next(), parts.next(), parts.next()) {
+            (None, None, None) => None,
+            (Some(loop_id), Some(activation_id), Some(iteration)) => {
+                let context = tickr_proto::task::LoopExecutionContext {
+                    loop_id: loop_id.to_owned(),
+                    activation_id: activation_id.to_owned(),
+                    iteration: iteration
                         .parse()
-                        .map_err(|error| format!("decode cancellation task identity: {error}"))?,
-                })
-            })?;
+                        .map_err(|error| format!("decode cancellation Loop iteration: {error}"))?,
+                };
+                Some(
+                    execution_context_from_proto(context, "cancellation acknowledgement identity")
+                        .map_err(|error| error.to_string())?,
+                )
+            }
+            _ => {
+                return Err("invalid cancellation acknowledgement identity".to_owned());
+            }
+        };
+        if parts.next().is_some() {
+            return Err("invalid cancellation acknowledgement identity".to_owned());
+        }
+        let request = CancelRequest {
+            workflow_instance_id: workflow
+                .parse()
+                .map_err(|error| format!("decode cancellation workflow identity: {error}"))?,
+            task_instance_id: task
+                .parse()
+                .map_err(|error| format!("decode cancellation task identity: {error}"))?,
+            loop_execution_context,
+        };
         let key = cancellation_key(request);
         let Some((record, _)) = self.load_record(&key).await? else {
             return Ok(None);
@@ -1335,6 +1393,11 @@ impl SafeCancellationFence for NatsCancellationFence {
             if record.acknowledgement_identity != acknowledgement_identity
                 || record.task_instance_id != request.task_instance_id.to_string()
                 || record.workflow_instance_id != request.workflow_instance_id.to_string()
+                || record.loop_execution_context
+                    != request
+                        .loop_execution_context
+                        .as_ref()
+                        .map(execution_context_to_proto)
             {
                 return Err("stable cancellation identity conflicts with durable bytes".to_owned());
             }
@@ -1343,6 +1406,10 @@ impl SafeCancellationFence for NatsCancellationFence {
                 acknowledgement_identity: acknowledgement_identity.to_owned(),
                 task_instance_id: request.task_instance_id.to_string(),
                 workflow_instance_id: request.workflow_instance_id.to_string(),
+                loop_execution_context: request
+                    .loop_execution_context
+                    .as_ref()
+                    .map(execution_context_to_proto),
                 dispatch_key: None,
                 pickup_generation: None,
                 owner: None,
@@ -1479,5 +1546,46 @@ pub async fn open_pickup_bucket(nats: &NatsClient) -> Result<kv::Store, String> 
             })
             .await
             .map_err(|error| format!("create Task pickup handoff bucket: {error}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::LoopExecutionContext;
+    use std::num::NonZeroU32;
+    use uuid::Uuid;
+
+    #[test]
+    fn loop_execution_context_fences_cancellation_acknowledgement_identity() {
+        let workflow_instance_id = Uuid::new_v4();
+        let task_instance_id = Uuid::new_v4();
+        let loop_id = Uuid::new_v4();
+        let activation_id = Uuid::new_v4();
+        let request = |iteration| CancelRequest {
+            workflow_instance_id,
+            task_instance_id,
+            loop_execution_context: Some(LoopExecutionContext {
+                loop_id,
+                activation_id,
+                iteration: NonZeroU32::new(iteration).unwrap(),
+            }),
+        };
+
+        assert_ne!(
+            cancellation_acknowledgement_identity(request(1)),
+            cancellation_acknowledgement_identity(request(2))
+        );
+        assert_ne!(cancellation_key(request(1)), cancellation_key(request(2)));
+
+        let ordinary = CancelRequest {
+            workflow_instance_id,
+            task_instance_id,
+            loop_execution_context: None,
+        };
+        assert_eq!(
+            cancellation_acknowledgement_identity(ordinary),
+            format!("cancel-task-ack-v1:{workflow_instance_id}:{task_instance_id}")
+        );
     }
 }

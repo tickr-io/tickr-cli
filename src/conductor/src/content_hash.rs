@@ -48,6 +48,9 @@ pub const TASK_HASHED_KEYS: &[&str] = &[
     // identity-affecting. Derived at parse time from the `kind = loop` edges,
     // which also feed the hash via the edge projection.
     "loop_participant",
+    // Canonical direct ownership changes activation semantics. The hash
+    // projection replaces the deterministic wire id with the author Loop name.
+    "direct_loop_id",
 ];
 
 /// Serialized `Task` keys that do NOT affect identity: the random/ derived ids.
@@ -60,7 +63,7 @@ pub const TASK_COSMETIC_KEYS: &[&str] = &["id", "workflow_id"];
 pub const WORKFLOW_HASHED_KEYS: &[&str] = &["trigger", "captures", "timeout_secs"];
 
 /// Structural keys hashed via the id-independent projection (not copied raw).
-pub const WORKFLOW_STRUCTURAL_KEYS: &[&str] = &["tasks", "task_graph"];
+pub const WORKFLOW_STRUCTURAL_KEYS: &[&str] = &["tasks", "task_graph", "loop_regions"];
 
 /// Serialized `Workflow` keys that do NOT affect identity: identity segments
 /// (which determine `workflow_id`, not the version), cosmetic labels, the
@@ -124,7 +127,16 @@ pub fn project(def: &wf::WorkflowDefinition) -> Value {
     };
 
     // Tasks: project each onto its allowlisted keys, sorted by name.
-    let mut tasks: Vec<Value> = def.tasks.iter().map(project_task).collect();
+    let loop_labels: HashMap<String, String> = def
+        .loop_regions
+        .iter()
+        .map(|region| (region.loop_id.clone(), region.name.clone()))
+        .collect();
+    let mut tasks: Vec<Value> = def
+        .tasks
+        .iter()
+        .map(|task| project_task(task, &loop_labels))
+        .collect();
     tasks.sort_by(|a, b| task_name(a).cmp(task_name(b)));
 
     // Edges: source/target *name* sets + edge kind + gate declarations, in
@@ -148,9 +160,17 @@ pub fn project(def: &wf::WorkflowDefinition) -> Value {
         .collect();
     edges.sort_by_key(|a| a.to_string());
 
+    let mut loop_regions: Vec<Value> = def
+        .loop_regions
+        .iter()
+        .map(|region| project_loop_region(region, &labels, &loop_labels))
+        .collect();
+    loop_regions.sort_by_key(|region| region.to_string());
+
     json!({
         "tasks": tasks,
         "edges": edges,
+        "loop_regions": loop_regions,
         "trigger": serde_json::to_value(&def.trigger).unwrap_or(Value::Null),
         "captures": serde_json::to_value(&def.captures).unwrap_or(Value::Null),
         "timeout_secs": def.timeout_secs,
@@ -161,7 +181,13 @@ pub fn project(def: &wf::WorkflowDefinition) -> Value {
 /// The random ids are dropped and `input_sources` is normalized so the per-slot
 /// `gate_edge_id` (resolved per parse) never enters the hash — the signal name
 /// carries the meaning.
-fn project_task(task: &wf::TaskDefinition) -> Value {
+fn project_task(task: &wf::TaskDefinition, loop_labels: &HashMap<String, String>) -> Value {
+    let direct_loop = task.direct_loop_id.as_deref().map(|id| {
+        loop_labels
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| "\u{0}unknown-loop".to_string())
+    });
     json!({
         "name": task.name,
         "task_type": task.task_type,
@@ -176,6 +202,82 @@ fn project_task(task: &wf::TaskDefinition) -> Value {
         "emits": serde_json::to_value(&task.emits).unwrap_or(Value::Null),
         "timeout_secs": task.timeout_secs,
         "loop_participant": task.loop_participant,
+        "direct_loop": direct_loop,
+    })
+}
+
+fn project_loop_member(
+    member: Option<&wf::LoopMember>,
+    task_labels: &HashMap<String, String>,
+    loop_labels: &HashMap<String, String>,
+) -> Value {
+    match member.and_then(|member| member.member.as_ref()) {
+        Some(wf::loop_member::Member::TaskId(id)) => json!({
+            "task": task_labels
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| "\u{0}unknown-task".to_string())
+        }),
+        Some(wf::loop_member::Member::ChildLoopId(id)) => json!({
+            "loop": loop_labels
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| "\u{0}unknown-loop".to_string())
+        }),
+        None => Value::Null,
+    }
+}
+
+fn project_loop_region(
+    region: &wf::LoopRegionDefinition,
+    task_labels: &HashMap<String, String>,
+    loop_labels: &HashMap<String, String>,
+) -> Value {
+    let parent = region.parent_loop_id.as_deref().map(|id| {
+        loop_labels
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| "\u{0}unknown-loop".to_string())
+    });
+    let members: Vec<_> = region
+        .members
+        .iter()
+        .map(|member| project_loop_member(Some(member), task_labels, loop_labels))
+        .collect();
+    let entries: Vec<_> = region
+        .entries
+        .iter()
+        .map(|entry| {
+            json!({
+                "from": task_labels
+                    .get(&entry.from_task_id)
+                    .cloned()
+                    .unwrap_or_else(|| "\u{0}unknown-task".to_string()),
+                "to": project_loop_member(entry.to.as_ref(), task_labels, loop_labels),
+                "ordinal": entry.ordinal,
+            })
+        })
+        .collect();
+    let legacy_producer = region.legacy_control_task_id.as_deref().map(|id| {
+        task_labels
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| "\u{0}unknown-task".to_string())
+    });
+
+    json!({
+        "name": region.name,
+        "parent": parent,
+        "members": members,
+        "entries": entries,
+        "max_iterations": region.max_iterations,
+        "exit_to": project_loop_member(region.exit_to.as_ref(), task_labels, loop_labels),
+        "exhausted_to": project_loop_member(
+            region.exhausted_to.as_ref(),
+            task_labels,
+            loop_labels,
+        ),
+        "legacy_producer": legacy_producer,
     })
 }
 
@@ -223,6 +325,7 @@ mod tests {
     use super::*;
     use crate::parser::builder::parse_workflow_from_json;
     use std::collections::HashSet;
+    use uuid::Uuid;
 
     /// A two-task workflow JSON with an explicit edge, a gate, and assorted
     /// allowlisted task fields. `slug`/`name`/`tags` are parameterised so tests
@@ -297,6 +400,42 @@ mod tests {
             ], "edges": [ { "sources": ["a"], "targets": ["b"] } ] } ]
         }"#;
         assert_ne!(two, hash_of(three).await);
+    }
+
+    #[test]
+    fn loop_region_projection_is_id_independent_and_identity_affecting() {
+        let definition = |max_iterations| {
+            let workflow_id = Uuid::new_v4().to_string();
+            let task_id = Uuid::new_v4().to_string();
+            let loop_id = Uuid::new_v4().to_string();
+            wf::WorkflowDefinition {
+                id: workflow_id.clone(),
+                tasks: vec![wf::TaskDefinition {
+                    id: task_id.clone(),
+                    workflow_id,
+                    name: "inspect".to_string(),
+                    direct_loop_id: Some(loop_id.clone()),
+                    ..Default::default()
+                }],
+                loop_regions: vec![wf::LoopRegionDefinition {
+                    loop_id,
+                    name: "review".to_string(),
+                    parent_loop_id: None,
+                    members: vec![wf::LoopMember {
+                        member: Some(wf::loop_member::Member::TaskId(task_id)),
+                    }],
+                    entries: Vec::new(),
+                    max_iterations,
+                    exit_to: None,
+                    exhausted_to: None,
+                    legacy_control_task_id: None,
+                }],
+                ..Default::default()
+            }
+        };
+
+        assert_eq!(content_hash(&definition(10)), content_hash(&definition(10)));
+        assert_ne!(content_hash(&definition(10)), content_hash(&definition(11)));
     }
 
     /// Drift-guard: every serialized `Workflow`/`Task` key must be consciously

@@ -457,6 +457,9 @@ fn task_dispatch(
         originating_signal_id: None,
         gate_signal_ids: Default::default(),
         gate_signal_ids_ambient: vec![],
+        active_loop_targets: Vec::new(),
+        loop_execution_context: None,
+        loop_capability: None,
     }
 }
 

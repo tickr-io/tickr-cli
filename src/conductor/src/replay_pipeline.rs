@@ -70,7 +70,7 @@ use crate::replay_rehydration::{
     ArchivedCtxEntry, ArchivedRun, ArchivedTaskInstanceRow, CarriedKey, RehydrationPlan,
     RehydrationReject,
 };
-use crate::replay_seed::{default_resume_from, mint_replay_seed, ReplayReject};
+use crate::replay_seed::{default_resume_from, mint_replay_seed_with_loop_regions, ReplayReject};
 
 pub mod local;
 
@@ -316,11 +316,13 @@ pub async fn process_replay(
         Some(resume_from) if !resume_from.is_empty() => resume_from.clone(),
         _ => default_resume_from(seed_graph),
     };
-    let (seed, report) = mint_replay_seed(
+    let (seed, report) = mint_replay_seed_with_loop_regions(
         workflow_id,
         req.source_instance_id,
         seed_graph,
         archived.projection.tasks.clone(),
+        archived.projection.loop_regions.clone(),
+        archived.source_loop_history.clone(),
         archived.projection.workflow_version,
         Some(resolved_resume_from.clone()),
         signal_id,
@@ -609,11 +611,13 @@ async fn build_drive_inputs(
         .graph
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("archived projection carries no graph"))?;
-    let (seed, _report) = mint_replay_seed(
+    let (seed, _report) = mint_replay_seed_with_loop_regions(
         workflow_id,
         row.source_instance_id,
         seed_graph,
         archived.projection.tasks.clone(),
+        archived.projection.loop_regions.clone(),
+        archived.source_loop_history.clone(),
         archived.projection.workflow_version,
         Some(row.resume_from.clone()),
         row.signal_id,

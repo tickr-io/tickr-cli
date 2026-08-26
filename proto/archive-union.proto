@@ -84,6 +84,9 @@ message ArchiveProjection {
   map<uint32, tickr.instance.InstanceVersionClosure> version_closures = 18;
   // `available` for complete evidence; `not_retained` for legacy projections.
   string lifetime_evidence_availability = 19;
+  // Full immutable Loop history. Archived instance-detail reads apply the
+  // published snapshot bounds; history pages read this unbounded copy.
+  tickr.instance.LoopHistory loop_history = 20;
 }
 
 // The compaction egress wire payload sent over the relay for one terminal

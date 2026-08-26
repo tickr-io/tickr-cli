@@ -194,6 +194,8 @@ fn task_from_env() -> DispatchedTask {
         originating_signal_id: None,
         gate_signal_ids: HashMap::new(),
         gate_signal_ids_ambient: HashSet::new(),
+        loop_execution_context: None,
+        active_loop_targets: Vec::new(),
     }
 }
 

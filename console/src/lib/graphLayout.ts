@@ -4,6 +4,11 @@ import {
   type LoopLaneGeometry,
   type RingLane,
 } from './loopLane';
+import {
+  layoutExplicitLoopRegions,
+  type LoopRegionLayout,
+  type LoopRegionMember,
+} from './loopRegionLayout';
 import type { FlowDiagnostic, FlowRoute, FlowTopology } from './flowModel';
 import type { SerpKind } from './hyperGraph';
 
@@ -78,6 +83,30 @@ export interface RouteGeometry extends Seg {
   label?: LabelCell;
 }
 
+export type LoopBoundaryRouteKind = 'entry' | 'succeeded' | 'exhausted';
+
+export interface LoopBoundaryPort extends Point {
+  id: string;
+  side: PortSide;
+}
+
+export interface LoopBoundaryRouteLayout {
+  id: string;
+  regionId: string;
+  regionName: string;
+  kind: LoopBoundaryRouteKind;
+  entryOrdinal?: number;
+  fromMemberId: string;
+  toMemberId: string;
+  routeId: string;
+  hyperEdgeId: string;
+  endpointIds: readonly string[];
+  port: LoopBoundaryPort;
+  crossingSide: PortSide;
+  label: LabelCell;
+  labelStraight: readonly [Point, Point];
+}
+
 export interface JunctionGeometry extends Box {
   id: string;
   hyperEdgeId: string;
@@ -94,7 +123,7 @@ export interface FitBounds {
 }
 
 export interface GraphLayoutDiagnostic {
-  code: 'cyclic-topology' | 'unroutable-edge';
+  code: 'cyclic-topology' | 'invalid-loop-region' | 'unroutable-edge';
   message: string;
   subjectId?: string;
 }
@@ -124,6 +153,8 @@ export interface GraphLayoutInput {
   measuredWidth: number;
   cardFootprints?: ReadonlyMap<string, CardFootprint>;
   junctionFootprints?: ReadonlyMap<string, CardFootprint>;
+  loopRegions?: unknown;
+  activeMemberByLoop?: ReadonlyMap<string, string>;
 }
 
 export interface GraphLayout {
@@ -138,6 +169,8 @@ export interface GraphLayout {
   width: number;
   height: number;
   rings: RingLayout[];
+  regions: LoopRegionLayout[];
+  boundaryRoutes: LoopBoundaryRouteLayout[];
   predicateDecisions: PredicateDecisionLayout[];
   internalSeg: Map<string, Seg>;
   ringStepIds: Set<string>;
@@ -753,6 +786,7 @@ function labelCell(routeId: string, text: string, points: Point[], obstacles: Bo
 export function computeEdgeRoutes(
   routes: FlowRoute[],
   pos: Record<string, Box>,
+  regionObstacles: readonly Box[] = [],
 ): {
   routes: Map<string, RouteGeometry>;
   ports: PerimeterPort[];
@@ -761,7 +795,11 @@ export function computeEdgeRoutes(
 } {
   const ports = routePorts(routes, pos);
   const portByRouteRole = new Map(ports.map((port) => [`${port.routeId}:${port.role}`, port]));
-  const obstacles = Object.values(pos).map((box) => inflate(box, ROUTE_CLEARANCE));
+  const nodeObstacles = Object.values(pos).map((box) => inflate(box, ROUTE_CLEARANCE));
+  const explicitRegionObstacles = regionObstacles.map((box) => ({
+    box,
+    inflated: inflate(box, ROUTE_CLEARANCE),
+  }));
   const drafts: Array<{
     route: FlowRoute;
     sourcePort: PerimeterPort;
@@ -777,6 +815,15 @@ export function computeEdgeRoutes(
     const sourcePort = portByRouteRole.get(`${route.id}:source`);
     const targetPort = portByRouteRole.get(`${route.id}:target`);
     if (!sourcePort || !targetPort) return;
+    const obstacles = [
+      ...nodeObstacles,
+      ...explicitRegionObstacles
+        .filter(
+          ({ box }) =>
+            !pointInsideBox(sourcePort, box) && !pointInsideBox(targetPort, box),
+        )
+        .map(({ inflated }) => inflated),
+    ];
     const points = routePoints(
       sourcePort,
       targetPort,
@@ -817,6 +864,231 @@ export function computeEdgeRoutes(
     });
   }
   return { routes: geometry, ports, labels, diagnostics };
+}
+
+interface BoundaryCrossing {
+  point: Point;
+  side: PortSide;
+  segmentIndex: number;
+}
+
+function pointInsideBox(point: Point, box: Box): boolean {
+  return (
+    point.x >= box.x - box.width / 2 &&
+    point.x <= box.x + box.width / 2 &&
+    point.y >= box.y - box.height / 2 &&
+    point.y <= box.y + box.height / 2
+  );
+}
+
+function segmentBoundaryCrossings(
+  from: Point,
+  to: Point,
+  box: Box,
+): Array<{ point: Point; side: PortSide }> {
+  const left = box.x - box.width / 2;
+  const right = box.x + box.width / 2;
+  const top = box.y - box.height / 2;
+  const bottom = box.y + box.height / 2;
+  const between = (value: number, first: number, second: number) =>
+    value >= Math.min(first, second) && value <= Math.max(first, second);
+  const crossings: Array<{ point: Point; side: PortSide }> = [];
+
+  if (from.y === to.y && between(from.y, top, bottom)) {
+    if (between(left, from.x, to.x)) crossings.push({ point: { x: left, y: from.y }, side: 'west' });
+    if (between(right, from.x, to.x)) crossings.push({ point: { x: right, y: from.y }, side: 'east' });
+  } else if (from.x === to.x && between(from.x, left, right)) {
+    if (between(top, from.y, to.y)) crossings.push({ point: { x: from.x, y: top }, side: 'north' });
+    if (between(bottom, from.y, to.y)) crossings.push({ point: { x: from.x, y: bottom }, side: 'south' });
+  }
+
+  crossings.sort(
+    (first, second) =>
+      Math.abs(first.point.x - from.x) + Math.abs(first.point.y - from.y)
+      - Math.abs(second.point.x - from.x) - Math.abs(second.point.y - from.y),
+  );
+  return crossings.filter(
+    (crossing, index) =>
+      index === 0 ||
+      crossing.point.x !== crossings[index - 1].point.x ||
+      crossing.point.y !== crossings[index - 1].point.y,
+  );
+}
+
+function boundaryCrossing(
+  route: RouteGeometry,
+  hull: Box,
+  kind: LoopBoundaryRouteKind,
+): BoundaryCrossing | null {
+  const entry = kind === 'entry';
+  if (entry) {
+    if (pointInsideBox(route.points[0], hull) || !pointInsideBox(route.points.at(-1)!, hull)) {
+      return null;
+    }
+  } else if (!pointInsideBox(route.points[0], hull) || pointInsideBox(route.points.at(-1)!, hull)) {
+    return null;
+  }
+
+  const crossings: BoundaryCrossing[] = [];
+  for (let index = 0; index < route.points.length - 1; index += 1) {
+    crossings.push(
+      ...segmentBoundaryCrossings(route.points[index], route.points[index + 1], hull)
+        .map((crossing) => ({ ...crossing, segmentIndex: index })),
+    );
+  }
+  return entry ? crossings.at(-1) ?? null : crossings[0] ?? null;
+}
+
+function boundaryLabel(
+  id: string,
+  text: string,
+  route: RouteGeometry,
+  crossing: BoundaryCrossing,
+  entry: boolean,
+): { label: LabelCell; straight: readonly [Point, Point] } {
+  const outside = entry
+    ? route.points[crossing.segmentIndex]
+    : route.points[crossing.segmentIndex + 1];
+  const width = Math.min(144, Math.max(96, text.length * 6.4 + 20));
+  const height = 22;
+  const horizontal = outside.y === crossing.point.y;
+  const center = {
+    x: (outside.x + crossing.point.x) / 2,
+    y: (outside.y + crossing.point.y) / 2,
+  };
+  return {
+    label: {
+      routeId: id,
+      text,
+      x: center.x + (horizontal ? 0 : LABEL_GAP + width / 2),
+      y: center.y + (horizontal ? -LABEL_GAP - height / 2 : 0),
+      width,
+      height,
+    },
+    straight: [outside, crossing.point],
+  };
+}
+
+function buildLoopBoundaryRoutes(
+  topology: FlowTopology,
+  regions: readonly LoopRegionLayout[],
+  routes: ReadonlyMap<string, RouteGeometry>,
+): { routes: LoopBoundaryRouteLayout[]; diagnostics: GraphLayoutDiagnostic[] } {
+  const regionById = new Map(regions.map((region) => [region.id, region]));
+  const tasksByRegion = new Map<string, Set<string>>();
+  const regionTasks = (regionId: string): Set<string> => {
+    const cached = tasksByRegion.get(regionId);
+    if (cached) return cached;
+    const tasks = new Set<string>();
+    tasksByRegion.set(regionId, tasks);
+    const region = regionById.get(regionId);
+    for (const member of region?.directMembers ?? []) {
+      if (member.kind === 'task') tasks.add(member.id);
+      else regionTasks(member.id).forEach((taskId) => tasks.add(taskId));
+    }
+    return tasks;
+  };
+  const geometriesByHyperEdge = new Map<string, RouteGeometry[]>();
+  for (const geometry of routes.values()) {
+    const geometries = geometriesByHyperEdge.get(geometry.hyperEdgeId) ?? [];
+    geometries.push(geometry);
+    geometriesByHyperEdge.set(geometry.hyperEdgeId, geometries);
+  }
+  geometriesByHyperEdge.forEach((geometries) =>
+    geometries.sort((left, right) => left.id.localeCompare(right.id)));
+
+  const boundaryRoutes: LoopBoundaryRouteLayout[] = [];
+  const diagnostics: GraphLayoutDiagnostic[] = [];
+  const addBoundary = (
+    region: LoopRegionLayout,
+    kind: LoopBoundaryRouteKind,
+    id: string,
+    fromTasks: ReadonlySet<string>,
+    targetMember: LoopRegionMember,
+    labelText: string,
+    entryOrdinal?: number,
+  ) => {
+    const toTasks =
+      targetMember.kind === 'task'
+        ? new Set([targetMember.id])
+        : regionTasks(targetMember.id);
+    const edge = topology.flow.hyperEdges.find(
+      (candidate) =>
+        candidate.sources.some((source) => fromTasks.has(source)) &&
+        candidate.targets.some((target) => toTasks.has(target)),
+    );
+    const candidates = edge ? geometriesByHyperEdge.get(edge.id) ?? [] : [];
+    const matched = candidates
+      .map((route) => ({ route, crossing: boundaryCrossing(route, region.hull, kind) }))
+      .find((candidate) => candidate.crossing != null);
+    if (!edge || !matched?.crossing) {
+      diagnostics.push({
+        code: 'unroutable-edge',
+        message: `No real ${kind} boundary route exists for Loop ${region.name}`,
+        subjectId: id,
+      });
+      return;
+    }
+
+    const label = boundaryLabel(id, labelText, matched.route, matched.crossing, kind === 'entry');
+    const fromMemberId =
+      edge.sources.find((source) => fromTasks.has(source)) ?? [...fromTasks][0] ?? region.id;
+    boundaryRoutes.push({
+      id,
+      regionId: region.id,
+      regionName: region.name,
+      kind,
+      entryOrdinal,
+      fromMemberId,
+      toMemberId: targetMember.id,
+      routeId: matched.route.id,
+      hyperEdgeId: edge.id,
+      endpointIds: [...new Set([...edge.sources, ...edge.targets])],
+      port: {
+        id: `${id}:port`,
+        ...matched.crossing.point,
+        side: matched.crossing.side,
+      },
+      crossingSide: matched.crossing.side,
+      label: label.label,
+      labelStraight: label.straight,
+    });
+  };
+
+  for (const region of regions) {
+    for (const entry of region.entries) {
+      addBoundary(
+        region,
+        'entry',
+        `loop-boundary:${region.id}:entry:${entry.ordinal}`,
+        new Set([entry.fromTaskId]),
+        entry.to,
+        `Entry ${entry.ordinal + 1}`,
+        entry.ordinal,
+      );
+    }
+    if (region.exitTo) {
+      addBoundary(
+        region,
+        'succeeded',
+        `loop-boundary:${region.id}:succeeded`,
+        regionTasks(region.id),
+        region.exitTo,
+        'Succeeded',
+      );
+    }
+    if (region.exhaustedTo) {
+      addBoundary(
+        region,
+        'exhausted',
+        `loop-boundary:${region.id}:exhausted`,
+        regionTasks(region.id),
+        region.exhaustedTo,
+        'Exhausted',
+      );
+    }
+  }
+  return { routes: boundaryRoutes, diagnostics };
 }
 
 function placePredicateDecisions(
@@ -876,6 +1148,7 @@ function fitBounds(
   routes: ReadonlyMap<string, RouteGeometry>,
   labels: ReadonlyMap<string, LabelCell>,
   rings: RingLayout[],
+  regions: readonly LoopRegionLayout[],
 ): FitBounds {
   let minX = Infinity;
   let minY = Infinity;
@@ -898,6 +1171,7 @@ function fitBounds(
     });
   });
   rings.forEach((ring) => includeBox(ring.bounds));
+  regions.forEach((region) => includeBox(region.hull));
   if (!Number.isFinite(minX)) return { minX: 0, minY: 0, maxX: 0, maxY: 0, width: 0, height: 0 };
   return { minX, minY, maxX, maxY, width: maxX - minX, height: maxY - minY };
 }
@@ -906,7 +1180,16 @@ export function computeGraphLayout(input: GraphLayoutInput): GraphLayout {
   const measuredWidth = Math.max(MIN_CARD_W + MARGIN * 2, Math.floor(input.measuredWidth || 900));
   const placed = placeTasks(input.topology, measuredWidth, input.cardFootprints);
   const pos = placed.pos;
-  const rings = placeRings(input.topology, pos);
+  const explicitRegions = layoutExplicitLoopRegions({
+    definitions: input.loopRegions,
+    taskBoxes: pos,
+    measuredWidth,
+    activeMemberByLoop: input.activeMemberByLoop,
+  });
+  explicitRegions.taskPositions.forEach((position, taskId) => {
+    pos[taskId] = { ...pos[taskId], ...position };
+  });
+  const rings = explicitRegions.hasExplicitMetadata ? [] : placeRings(input.topology, pos);
   for (const ring of rings) {
     const doneEdge = input.topology.flow.hyperEdges.find((edge) => edge.id === ring.doneEdgeId);
     const target = doneEdge?.targets[0];
@@ -942,7 +1225,17 @@ export function computeGraphLayout(input: GraphLayoutInput): GraphLayout {
   const routable = input.topology.routes.filter(
     (route) => !ringStepIds.has(route.id) && !predicateArmIds.has(route.id),
   );
-  const routed = computeEdgeRoutes([...routable, ...predicate.routes], pos);
+  const routed = computeEdgeRoutes(
+    [...routable, ...predicate.routes],
+    pos,
+    explicitRegions.regions.map((region) => region.hull),
+  );
+  const boundary = buildLoopBoundaryRoutes(
+    input.topology,
+    explicitRegions.regions,
+    routed.routes,
+  );
+  for (const route of boundary.routes) routed.labels.set(route.id, route.label);
 
   const internalSeg = new Map<string, Seg>();
   for (const chain of input.topology.chains) {
@@ -972,8 +1265,8 @@ export function computeGraphLayout(input: GraphLayoutInput): GraphLayout {
     ring.edgeIds.forEach((id) => internalSeg.set(id, { path: '', mid: ring.center })),
   );
 
-  const bounds = fitBounds(pos, routed.routes, routed.labels, rings);
-  const width = Math.max(MIN_CARD_W + MARGIN * 2, measuredWidth);
+  const bounds = fitBounds(pos, routed.routes, routed.labels, rings, explicitRegions.regions);
+  const width = Math.max(MIN_CARD_W + MARGIN * 2, measuredWidth, Math.ceil(bounds.maxX + MARGIN));
   const height = Math.max(120, Math.ceil(bounds.maxY + MARGIN));
   const cards = new Map(
     input.topology.flow.hyperNodes
@@ -1008,10 +1301,14 @@ export function computeGraphLayout(input: GraphLayoutInput): GraphLayout {
       ...input.topology.projectionDiagnostics,
       ...placed.diagnostics,
       ...routed.diagnostics,
+      ...explicitRegions.diagnostics,
+      ...boundary.diagnostics,
     ],
     width,
     height,
     rings,
+    regions: explicitRegions.regions,
+    boundaryRoutes: boundary.routes,
     predicateDecisions: predicate.layouts,
     internalSeg,
     ringStepIds,

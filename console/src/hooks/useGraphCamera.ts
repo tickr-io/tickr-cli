@@ -27,6 +27,7 @@ export interface GraphCameraController {
   zoomOut: () => void;
   fit: () => void;
   fitSelection: () => void;
+  fitSubject: (subject: GraphSemanticSubject) => void;
   pointerHandlers: {
     onPointerDown: (event: ReactPointerEvent<HTMLDivElement>) => void;
     onPointerMove: (event: ReactPointerEvent<HTMLDivElement>) => void;
@@ -120,6 +121,14 @@ export function graphSelectionBounds(
     if (ring.edgeIds.some((id) => edgeIds.has(id))) bounds = includeBox(bounds, ring.bounds);
   });
 
+  if (subject.selection.kind === 'loop-region') {
+    const region = layout.regions.find((candidate) => candidate.id === subject.selection.id);
+    if (region) bounds = includeBox(bounds, region.hull);
+  } else if (subject.selection.kind === 'loop-lane') {
+    const region = layout.regions.find((candidate) => candidate.id === subject.selection.id);
+    if (region) bounds = includeBox(bounds, region.bounds);
+  }
+
   return bounds;
 }
 
@@ -173,10 +182,19 @@ export function useGraphCamera(
     setCamera((current) => zoomGraphCamera(current, factor, viewportWidth, viewportHeight));
   }, [viewportHeight, viewportWidth]);
 
+  const fitSubject = useCallback(
+    (subject: GraphSemanticSubject) => {
+      const bounds = graphSelectionBounds(subject, layout);
+      if (!bounds) return;
+      setCamera(fitSelectionCamera(viewportWidth, viewportHeight, bounds));
+    },
+    [layout, viewportHeight, viewportWidth],
+  );
+
   const fitSelection = useCallback(() => {
-    if (!selectionBounds) return;
-    setCamera(fitSelectionCamera(viewportWidth, viewportHeight, selectionBounds));
-  }, [selectionBounds, viewportHeight, viewportWidth]);
+    if (!selectedSubject) return;
+    fitSubject(selectedSubject);
+  }, [fitSubject, selectedSubject]);
 
   const finishDrag = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
     if (drag.current?.pointerId !== event.pointerId) return;
@@ -192,6 +210,7 @@ export function useGraphCamera(
     zoomOut: () => zoom(1 / 1.2),
     fit,
     fitSelection,
+    fitSubject,
     pointerHandlers: {
       onPointerDown: (event) => {
         if (event.button !== 0) return;

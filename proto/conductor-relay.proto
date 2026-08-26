@@ -36,6 +36,8 @@ enum EntityType {
   PATCH_OUTCOME = 15;
   CANCEL_TASK = 16;
   CANCEL_TASK_ACK = 17;
+  LOOP_CONTROL_REQUEST = 18;
+  LOOP_CONTROL_RESPONSE = 19;
 }
 
 // The public bidirectional Conductor-relay stream. Its package,

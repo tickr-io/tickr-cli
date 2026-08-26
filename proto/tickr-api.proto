@@ -22,6 +22,7 @@ message ApiCommandRequest {
     ReplayRequest replay = 6;
     PingRequest ping = 7;
     CompactionRedriveRequest compaction_redrive = 8;
+    LoopControlRequest loop_control = 9;
   }
 }
 
@@ -41,6 +42,7 @@ message ApiCommandResponse {
     ReplayPayload replay = 8;
     PingPayload ping = 9;
     CompactionRedrivePayload compaction_redrive = 10;
+    LoopControlPayload loop_control = 11;
   }
 }
 
@@ -76,6 +78,91 @@ message CompactionRedrivePayload {
   bool requested = 1;
   string redrive_id = 2;
   string state = 3;
+}
+
+// === Loop control ===
+
+// Tenant-scoped command against one observed live Loop activation. The
+// Idempotency Key is also the command identity; the Workflow Manager owns
+// durable request fingerprinting and the original logical result.
+message LoopControlRequest {
+  string tenant_id = 1;
+  string workflow_instance_id = 2;
+  string loop_name = 3;
+  string expected_activation_id = 4;
+  LoopControlCommand command = 5;
+  string idempotency_key = 6;
+}
+
+enum LoopControlCommand {
+  LOOP_CONTROL_COMMAND_UNSPECIFIED = 0;
+  LOOP_CONTROL_COMMAND_DONE = 1;
+  LOOP_CONTROL_COMMAND_FAIL = 2;
+  LOOP_CONTROL_COMMAND_CANCEL = 3;
+}
+
+enum LoopControlResultStatus {
+  LOOP_CONTROL_RESULT_STATUS_UNSPECIFIED = 0;
+  LOOP_CONTROL_RESULT_STATUS_APPLIED = 1;
+  LOOP_CONTROL_RESULT_STATUS_DEDUPLICATED = 2;
+  LOOP_CONTROL_RESULT_STATUS_IGNORED = 3;
+}
+
+enum LoopActivationState {
+  LOOP_ACTIVATION_STATE_UNSPECIFIED = 0;
+  LOOP_ACTIVATION_STATE_RUNNING = 1;
+  LOOP_ACTIVATION_STATE_SUCCEEDED = 2;
+  LOOP_ACTIVATION_STATE_FAILED = 3;
+  LOOP_ACTIVATION_STATE_EXHAUSTED = 4;
+  LOOP_ACTIVATION_STATE_CANCELLED = 5;
+}
+
+message LoopControlPayload {
+  oneof outcome {
+    Result result = 1;
+    Invalid invalid = 2;
+    Unknown unknown = 3;
+    Stale stale = 4;
+    IdempotencyConflict idempotency_conflict = 5;
+  }
+
+  message Result {
+    LoopControlResultStatus status = 1;
+    string command_id = 2;
+    string loop_id = 3;
+    string activation_id = 4;
+    LoopActivationState activation_state = 5;
+    optional string reason = 6;
+  }
+
+  message Invalid {
+    string message = 1;
+  }
+
+  message Unknown {
+    string message = 1;
+  }
+
+  message Stale {
+    string message = 1;
+  }
+
+  message IdempotencyConflict {
+    string message = 1;
+  }
+}
+
+// Correlated cross-plane request/reply carried inside ConductorRelayMessage.
+// The correlation id belongs only to the live transport wait; durable command
+// idempotency remains keyed by LoopControlRequest.idempotency_key.
+message LoopControlRelayRequest {
+  string correlation_id = 1;
+  LoopControlRequest request = 2;
+}
+
+message LoopControlRelayResponse {
+  string correlation_id = 1;
+  ApiCommandResponse response = 2;
 }
 
 // === Register ===

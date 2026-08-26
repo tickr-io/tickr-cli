@@ -24,6 +24,20 @@ pub use liveness::{
     LIVENESS_BUCKET, LIVENESS_MARKER_CONSUMER, LIVENESS_MARKER_TTL, LIVENESS_TIMEOUT_ENV,
     MARKER_REASON_EXPIRY,
 };
+/// Executor-injected JSON [`crate::task::LoopExecutionContext`] for the
+/// directly owned Loop turn, when any.
+pub const LOOP_EXECUTION_CONTEXT_ENV: &str = "TICKR_LOOP_EXECUTION_CONTEXT";
+/// Executor-injected JSON array of [`crate::task::ActiveLoopTarget`] values
+/// captured when the task was dispatched.
+pub const ACTIVE_LOOP_TARGETS_ENV: &str = "TICKR_ACTIVE_LOOP_TARGETS";
+/// Reserved run-scope tickr-ctx key carrying one typed Loop command.
+pub const LOOP_CONTROL_CTX_KEY: &str = "tickr_loop_control";
+
+/// Per-task output name prevents one task's command colliding with another
+/// task turn in the same run scope.
+pub fn loop_control_output_name(task_instance_id: &str) -> String {
+    format!("{LOOP_CONTROL_CTX_KEY}.{task_instance_id}")
+}
 
 /// Boxed future used by the object-safe TaskEvents role interfaces.
 pub type TaskEventFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;

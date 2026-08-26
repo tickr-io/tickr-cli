@@ -12,6 +12,14 @@ fn compile() -> Result<(), Box<dyn std::error::Error>> {
         .build_server(true)
         .build_client(true)
         .type_attribute(".", "#[derive(serde::Serialize, serde::Deserialize)]")
+        .field_attribute(
+            "tickr.workflow.WorkflowDefinition.loop_regions",
+            "#[serde(default, skip_serializing_if = \"Vec::is_empty\")]",
+        )
+        .field_attribute(
+            "tickr.workflow.TaskDefinition.direct_loop_id",
+            "#[serde(default, skip_serializing_if = \"Option::is_none\")]",
+        )
         // The snapshot's routing value carries its typed value in a oneof for
         // the binary encode/decode, but serde must render it as the bare JSON
         // scalar the UI already consumes (`{"kind":"int","value":85}`), so the
@@ -91,6 +99,18 @@ fn compile() -> Result<(), Box<dyn std::error::Error>> {
             "#[serde(default)]",
         )
         .field_attribute(
+            "tickr.instance.InstanceSnapshot.loop_history",
+            "#[serde(default)]",
+        )
+        .field_attribute(
+            "tickr.instance.ArchivedInstance.loop_history",
+            "#[serde(default)]",
+        )
+        .field_attribute(
+            "tickr.instance.LoopHistoryPage.next_cursor",
+            "#[serde(default, skip_serializing_if = \"Option::is_none\")]",
+        )
+        .field_attribute(
             "tickr.installation.InstallationBootstrap.tenant_tier",
             "#[serde(with = \"crate::installation::serde_tenant_tier\")]",
         )
@@ -114,6 +134,10 @@ fn compile() -> Result<(), Box<dyn std::error::Error>> {
         .build_server(true)
         .build_client(true)
         .type_attribute(".", "#[derive(serde::Serialize, serde::Deserialize)]")
+        .field_attribute(
+            "tickr.runnable.RunnableProjection.loop_regions",
+            "#[serde(default, skip_serializing_if = \"Vec::is_empty\")]",
+        )
         .extern_path(".tickr.workflow", "crate::workflow")
         .compile_protos(
             &[
@@ -144,6 +168,10 @@ fn compile() -> Result<(), Box<dyn std::error::Error>> {
             "tickr.archive.ArchiveProjection.lifetime_evidence_availability",
             "#[serde(default)]",
         )
+        .field_attribute(
+            "tickr.archive.ArchiveProjection.loop_history",
+            "#[serde(default)]",
+        )
         .compile_protos(&["../../proto/archive-union.proto"], &["../../proto"])?;
 
     // The Signal family (`tickr.signal`) — the conductor-authored live-run
@@ -155,8 +183,17 @@ fn compile() -> Result<(), Box<dyn std::error::Error>> {
         .build_server(true)
         .build_client(true)
         .type_attribute(".", "#[derive(serde::Serialize, serde::Deserialize)]")
+        .field_attribute(
+            "tickr.signal.ReplaySeed.loop_regions",
+            "#[serde(default, skip_serializing_if = \"Vec::is_empty\")]",
+        )
+        .field_attribute(
+            "tickr.signal.ReplaySeed.source_loop_history",
+            "#[serde(default, skip_serializing_if = \"Option::is_none\")]",
+        )
         .extern_path(".tickr.workflow", "crate::workflow")
         .extern_path(".tickr.runnable", "crate::runnable")
+        .extern_path(".tickr.instance", "crate::instance")
         .compile_protos(&["../../proto/signal.proto"], &["../../proto"])?;
 
     println!("cargo:rerun-if-changed=../../proto/conductor-relay.proto");

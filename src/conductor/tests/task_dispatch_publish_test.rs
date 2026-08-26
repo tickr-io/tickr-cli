@@ -72,7 +72,16 @@ fn encode_dispatch(
     task_id: Uuid,
     workflow_instance_id: Uuid,
     workflow_id: Uuid,
+    loop_execution_context: Option<tc::LoopExecutionContext>,
 ) -> Vec<u8> {
+    let active_loop_targets = loop_execution_context
+        .iter()
+        .map(|context| tc::ActiveLoopTarget {
+            name: "review".to_owned(),
+            loop_id: context.loop_id.clone(),
+            activation_id: context.activation_id.clone(),
+        })
+        .collect();
     let dispatch = tc::TaskDispatch {
         task_instance_id: task_instance_id.to_string(),
         task_id: task_id.to_string(),
@@ -89,6 +98,9 @@ fn encode_dispatch(
         originating_signal_id: None,
         gate_signal_ids: std::collections::HashMap::new(),
         gate_signal_ids_ambient: vec![],
+        active_loop_targets,
+        loop_execution_context,
+        loop_capability: Some(tc::canonical_loop_capability()),
     };
     dispatch.encode_to_vec()
 }
@@ -114,7 +126,18 @@ async fn delivered_is_emitted_only_after_the_publish_ack() {
     let task_dispatch = NatsTaskDispatchPublisher::new(&nats);
 
     let (task_instance_id, task_id, workflow_instance_id, workflow_id) = fresh_dispatch_ids();
-    let payload = encode_dispatch(task_instance_id, task_id, workflow_instance_id, workflow_id);
+    let loop_execution_context = tc::LoopExecutionContext {
+        loop_id: Uuid::new_v4().to_string(),
+        activation_id: Uuid::new_v4().to_string(),
+        iteration: 2,
+    };
+    let payload = encode_dispatch(
+        task_instance_id,
+        task_id,
+        workflow_instance_id,
+        workflow_id,
+        Some(loop_execution_context.clone()),
+    );
 
     let (tx, mut rx) = mpsc::channel::<ConductorRelayMessage>(4);
     publish_dispatch_and_deliver(
@@ -125,6 +148,8 @@ async fn delivered_is_emitted_only_after_the_publish_ack() {
         task_id,
         workflow_instance_id,
         workflow_id,
+        Some(loop_execution_context.clone()),
+        Some(tc::canonical_loop_capability()),
     )
     .await
     .expect("publish dispatch and deliver");
@@ -145,6 +170,10 @@ async fn delivered_is_emitted_only_after_the_publish_ack() {
         "the conductor's dispatch hand-off must be a Delivered task event"
     );
     assert_eq!(delivered.task_instance_id, task_instance_id.to_string());
+    assert_eq!(
+        delivered.loop_execution_context,
+        Some(loop_execution_context)
+    );
     assert!(
         delivered.executor_id.is_none(),
         "delivered carries no executor_id — no executor has picked it up yet"

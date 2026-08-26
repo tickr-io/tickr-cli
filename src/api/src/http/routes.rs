@@ -1673,6 +1673,98 @@ async fn get_workflow_instance_handler(
     }
 }
 
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+struct LoopHistoryQuery {
+    /// Opaque cursor returned by the preceding page.
+    cursor: Option<Uuid>,
+    /// Defaults to 50 and is capped at 200.
+    limit: Option<u32>,
+}
+
+/// `GET /api/workflows/instances/{id}/loops/history`
+#[utoipa::path(
+    summary = "List Loop history",
+    get,
+    path = "/api/workflows/instances/{id}/loops/history",
+    params(("id" = Uuid, Path), LoopHistoryQuery),
+    responses(
+        (status = 200, body = super::openapi::LoopHistoryPageDoc),
+        (status = 400),
+        (status = 404),
+        (status = 500),
+        (status = 503)
+    )
+)]
+async fn get_loop_history_handler(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(query): Query<LoopHistoryQuery>,
+) -> Response {
+    let Ok(id) = Uuid::parse_str(&id) else {
+        return public_http_error(StatusCode::BAD_REQUEST, "invalid Workflow-instance id");
+    };
+    let limit = query
+        .limit
+        .unwrap_or(tickr_proto::codec::loop_history::DEFAULT_PAGE_LIMIT);
+    if !(1..=tickr_proto::codec::loop_history::MAX_PAGE_LIMIT).contains(&limit) {
+        return public_http_error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Loop history limit must be between 1 and {}",
+                tickr_proto::codec::loop_history::MAX_PAGE_LIMIT
+            ),
+        );
+    }
+
+    match state
+        .repositories
+        .archived_loop_history_page(id, query.cursor, limit)
+        .await
+    {
+        Ok(Some(page)) => return (StatusCode::OK, Json(page)).into_response(),
+        Ok(None) => {}
+        Err(error) => {
+            if error.kind() == tickr_migrations::backend::RepositoryErrorKind::ConstraintConflict {
+                return public_http_error(StatusCode::BAD_REQUEST, "invalid Loop-history cursor");
+            }
+            eprintln!(
+                "get_loop_history_handler: archive lookup failed for {} ({}): {}",
+                id,
+                typed_code("WI", id),
+                error
+            );
+            return public_http_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("archive Loop-history lookup failed: {error}"),
+            );
+        }
+    }
+
+    match state.control_plane.get_workflow_instance(id).await {
+        Ok(snapshot) => {
+            let history = snapshot.loop_history.unwrap_or_default();
+            match tickr_proto::codec::loop_history::page(&history, id, query.cursor, limit, "live")
+            {
+                Ok(page) => (StatusCode::OK, Json(page)).into_response(),
+                Err(error) => public_http_error(StatusCode::BAD_REQUEST, error.to_string()),
+            }
+        }
+        Err(super::control_plane_client::ControlPlaneClientError::NotFound) => {
+            public_http_error(StatusCode::NOT_FOUND, "workflow instance not found")
+        }
+        Err(super::control_plane_client::ControlPlaneClientError::Timeout)
+        | Err(super::control_plane_client::ControlPlaneClientError::Unreachable)
+        | Err(super::control_plane_client::ControlPlaneClientError::Server { status: 503 }) => {
+            public_http_error(StatusCode::SERVICE_UNAVAILABLE, "live store unavailable")
+        }
+        Err(error) => public_http_error(
+            StatusCode::BAD_GATEWAY,
+            format!("Control-plane HTTP channel failed: {error:?}"),
+        ),
+    }
+}
+
 /// Satisfied signal-gate signal ids on an archived instance — the gate
 /// scopes the Context tab groups by. Nil ids (predicate/timer satisfaction,
 /// which has no wakeup lineage) are excluded because they key no ctx scope.
@@ -2159,6 +2251,287 @@ fn render_register(resp: api::ApiCommandResponse) -> Response {
             Json(serde_json::json!({
                 "success": false,
                 "message": public_error_message(status, ep.message),
+            })),
+        )
+            .into_response(),
+        _ => bus_error_response(BusError::Malformed),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+enum LoopControlCommandBody {
+    Done,
+    Fail,
+    Cancel,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct LoopControlBody {
+    expected_activation_id: Uuid,
+    command: LoopControlCommandBody,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+enum LoopControlResponseStatus {
+    Applied,
+    Deduplicated,
+    Ignored,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+enum LoopControlActivationState {
+    Running,
+    Succeeded,
+    Failed,
+    Exhausted,
+    Cancelled,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+#[schema(as = LoopControlResult)]
+struct LoopControlResponse {
+    status: LoopControlResponseStatus,
+    command_id: Uuid,
+    loop_id: Uuid,
+    activation_id: Uuid,
+    activation_state: LoopControlActivationState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+enum LoopControlErrorCode {
+    InvalidRequest,
+    LoopNotFound,
+    StaleActivation,
+    IdempotencyConflict,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+struct LoopControlErrorResponse {
+    error: LoopControlErrorCode,
+    message: String,
+}
+
+fn loop_control_error(
+    status: StatusCode,
+    error: LoopControlErrorCode,
+    message: impl Into<String>,
+) -> Response {
+    (
+        status,
+        Json(LoopControlErrorResponse {
+            error,
+            message: message.into(),
+        }),
+    )
+        .into_response()
+}
+
+fn required_idempotency_key(headers: &HeaderMap) -> Result<Uuid, &'static str> {
+    let mut values = headers.get_all("Idempotency-Key").iter();
+    let value = values.next().ok_or("missing Idempotency-Key")?;
+    if values.next().is_some() {
+        return Err("exactly one Idempotency-Key is required");
+    }
+    let value = value
+        .to_str()
+        .map_err(|_| "Idempotency-Key must be an ASCII UUID")?;
+    Uuid::parse_str(value).map_err(|_| "Idempotency-Key must be a UUID")
+}
+
+fn build_loop_control_request(
+    workflow_instance_id: &str,
+    loop_name: &str,
+    headers: &HeaderMap,
+    body: LoopControlBody,
+) -> Result<api::ApiCommandRequest, &'static str> {
+    build_loop_control_request_for_tenant(
+        workflow_instance_id,
+        loop_name,
+        headers,
+        body,
+        tickr_proto::TenantId::from_env(),
+    )
+}
+
+fn build_loop_control_request_for_tenant(
+    workflow_instance_id: &str,
+    loop_name: &str,
+    headers: &HeaderMap,
+    body: LoopControlBody,
+    tenant_id: tickr_proto::TenantId,
+) -> Result<api::ApiCommandRequest, &'static str> {
+    let workflow_instance_id =
+        Uuid::parse_str(workflow_instance_id).map_err(|_| "invalid Workflow-instance id")?;
+    if loop_name.trim().is_empty() {
+        return Err("Loop name must not be empty");
+    }
+    if loop_name.chars().count() > 200 {
+        return Err("Loop name exceeds 200 characters");
+    }
+    let idempotency_key = required_idempotency_key(headers)?;
+    let command = match body.command {
+        LoopControlCommandBody::Done => api::LoopControlCommand::Done,
+        LoopControlCommandBody::Fail => api::LoopControlCommand::Fail,
+        LoopControlCommandBody::Cancel => api::LoopControlCommand::Cancel,
+    };
+    Ok(api::ApiCommandRequest {
+        body: Some(api::api_command_request::Body::LoopControl(
+            api::LoopControlRequest {
+                tenant_id: tenant_id.to_string(),
+                workflow_instance_id: workflow_instance_id.to_string(),
+                loop_name: loop_name.to_owned(),
+                expected_activation_id: body.expected_activation_id.to_string(),
+                command: command as i32,
+                idempotency_key: idempotency_key.to_string(),
+            },
+        )),
+    })
+}
+
+#[utoipa::path(
+    summary = "Control a live Loop activation",
+    description = "Apply an idempotent terminal command to an observed Loop activation.",
+    post,
+    path = "/api/workflows/instances/{instance}/loops/{name}/control",
+    request_body = LoopControlBody,
+    params(
+        ("instance" = Uuid, Path, description = "Workflow-instance identity"),
+        ("name" = String, Path, description = "Workflow-unique Loop name"),
+        ("Idempotency-Key" = Uuid, Header, description = "Command identity")
+    ),
+    responses(
+        (status = 200, body = LoopControlResponse),
+        (status = 400, body = LoopControlErrorResponse),
+        (status = 404, body = LoopControlErrorResponse),
+        (status = 409, body = LoopControlErrorResponse),
+        (status = 502),
+        (status = 503),
+        (status = 504)
+    )
+)]
+async fn loop_control_handler(
+    Path((workflow_instance_id, loop_name)): Path<(String, String)>,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Result<Json<LoopControlBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let body = match body {
+        Ok(Json(body)) => body,
+        Err(_) => {
+            return loop_control_error(
+                StatusCode::BAD_REQUEST,
+                LoopControlErrorCode::InvalidRequest,
+                "invalid Loop-control request body",
+            )
+        }
+    };
+    let request =
+        match build_loop_control_request(&workflow_instance_id, &loop_name, &headers, body) {
+            Ok(request) => request,
+            Err(message) => {
+                return loop_control_error(
+                    StatusCode::BAD_REQUEST,
+                    LoopControlErrorCode::InvalidRequest,
+                    message,
+                )
+            }
+        };
+    match state
+        .command_bus
+        .send(request, state.deadlines.loop_control)
+        .await
+    {
+        Ok(response) => render_loop_control(response),
+        Err(error) => bus_error_response(error),
+    }
+}
+
+fn render_loop_control(response: api::ApiCommandResponse) -> Response {
+    use api::api_command_response::Payload;
+    use api::loop_control_payload::Outcome;
+
+    let status = StatusCode::from_u16(response.status_code as u16)
+        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    match response.payload {
+        Some(Payload::LoopControl(payload)) => match payload.outcome {
+            Some(Outcome::Result(result)) if status == StatusCode::OK => {
+                let status = match api::LoopControlResultStatus::try_from(result.status) {
+                    Ok(api::LoopControlResultStatus::Applied) => LoopControlResponseStatus::Applied,
+                    Ok(api::LoopControlResultStatus::Deduplicated) => {
+                        LoopControlResponseStatus::Deduplicated
+                    }
+                    Ok(api::LoopControlResultStatus::Ignored) => LoopControlResponseStatus::Ignored,
+                    _ => return bus_error_response(BusError::Malformed),
+                };
+                let activation_state =
+                    match api::LoopActivationState::try_from(result.activation_state) {
+                        Ok(api::LoopActivationState::Running) => {
+                            LoopControlActivationState::Running
+                        }
+                        Ok(api::LoopActivationState::Succeeded) => {
+                            LoopControlActivationState::Succeeded
+                        }
+                        Ok(api::LoopActivationState::Failed) => LoopControlActivationState::Failed,
+                        Ok(api::LoopActivationState::Exhausted) => {
+                            LoopControlActivationState::Exhausted
+                        }
+                        Ok(api::LoopActivationState::Cancelled) => {
+                            LoopControlActivationState::Cancelled
+                        }
+                        _ => return bus_error_response(BusError::Malformed),
+                    };
+                let (command_id, loop_id, activation_id) = match (
+                    Uuid::parse_str(&result.command_id),
+                    Uuid::parse_str(&result.loop_id),
+                    Uuid::parse_str(&result.activation_id),
+                ) {
+                    (Ok(command_id), Ok(loop_id), Ok(activation_id)) => {
+                        (command_id, loop_id, activation_id)
+                    }
+                    _ => return bus_error_response(BusError::Malformed),
+                };
+                (
+                    StatusCode::OK,
+                    Json(LoopControlResponse {
+                        status,
+                        command_id,
+                        loop_id,
+                        activation_id,
+                        activation_state,
+                        reason: result.reason,
+                    }),
+                )
+                    .into_response()
+            }
+            Some(Outcome::Invalid(error)) if status == StatusCode::BAD_REQUEST => {
+                loop_control_error(status, LoopControlErrorCode::InvalidRequest, error.message)
+            }
+            Some(Outcome::Unknown(error)) if status == StatusCode::NOT_FOUND => {
+                loop_control_error(status, LoopControlErrorCode::LoopNotFound, error.message)
+            }
+            Some(Outcome::Stale(error)) if status == StatusCode::CONFLICT => {
+                loop_control_error(status, LoopControlErrorCode::StaleActivation, error.message)
+            }
+            Some(Outcome::IdempotencyConflict(error)) if status == StatusCode::CONFLICT => {
+                loop_control_error(
+                    status,
+                    LoopControlErrorCode::IdempotencyConflict,
+                    error.message,
+                )
+            }
+            _ => bus_error_response(BusError::Malformed),
+        },
+        Some(Payload::Error(error)) => (
+            status,
+            Json(serde_json::json!({
+                "error": public_error_message(status, error.message)
             })),
         )
             .into_response(),
@@ -4087,6 +4460,7 @@ fn parse_event_category(
         "Workflow" => Ok(tickr_migrations::event_repository::EventCategory::Workflow),
         "Task" => Ok(tickr_migrations::event_repository::EventCategory::Task),
         "Gate" => Ok(tickr_migrations::event_repository::EventCategory::Gate),
+        "Loop" => Ok(tickr_migrations::event_repository::EventCategory::Loop),
         _ => Err("unknown category"),
     }
 }
@@ -4127,6 +4501,14 @@ fn parse_event_type(value: &str) -> Result<&'static str, &'static str> {
         "GateDispatched" => EventType::GateDispatched,
         "GateOutcome" => EventType::GateOutcome,
         "GateTimeoutFired" => EventType::GateTimeoutFired,
+        "LoopActivated" => EventType::LoopActivated,
+        "LoopIterationAdvanced" => EventType::LoopIterationAdvanced,
+        "LoopEntryCoalesced" => EventType::LoopEntryCoalesced,
+        "LoopSucceeded" => EventType::LoopSucceeded,
+        "LoopFailed" => EventType::LoopFailed,
+        "LoopExhausted" => EventType::LoopExhausted,
+        "LoopCancelled" => EventType::LoopCancelled,
+        "LoopControlIgnored" => EventType::LoopControlIgnored,
         _ => return Err("unknown event_type"),
     };
     Ok(value.as_str())
@@ -4224,6 +4606,7 @@ fn event_filter_fingerprint(
             tickr_migrations::event_repository::EventCategory::Workflow => "Workflow",
             tickr_migrations::event_repository::EventCategory::Task => "Task",
             tickr_migrations::event_repository::EventCategory::Gate => "Gate",
+            tickr_migrations::event_repository::EventCategory::Loop => "Loop",
         }).collect::<Vec<_>>(),
         "event_type": filter.event_types,
         "attention": filter.attention.iter().map(|value| match value {
@@ -4921,6 +5304,7 @@ fn documented_router() -> OpenApiRouter<Arc<AppState>> {
         .routes(routes!(register_handler))
         .routes(routes!(get_workflow_detail_handler))
         .routes(routes!(trigger_handler))
+        .routes(routes!(loop_control_handler))
         .routes(routes!(patch_instance_handler))
         .routes(routes!(replay_instance_handler))
         .routes(routes!(list_instance_replays_handler))
@@ -4934,6 +5318,7 @@ fn documented_router() -> OpenApiRouter<Arc<AppState>> {
         .routes(routes!(list_workflow_instances_handler))
         .routes(routes!(workflow_calendar_handler))
         .routes(routes!(get_workflow_instance_handler))
+        .routes(routes!(get_loop_history_handler))
         .routes(routes!(list_task_instances_handler))
         .routes(routes!(get_instance_context_handler))
         .routes(routes!(list_workflow_instance_events_handler))
@@ -5337,17 +5722,22 @@ pub async fn start_http_server_with_fleet_status(
 #[cfg(test)]
 mod tests {
     use super::{
-        decode_event_cursor, encode_event_cursor, event_filter_fingerprint, lite_admits_request,
-        logs_error_response, order_upcoming, parse_events_query, project_normalized_event_rows,
-        public_http_error, readiness_status, run_name_within_cap, EventCursorDirection,
-        PatchAcceptedResponse, PatchAcceptedStatus, PatchRejectedResponse, PatchRejectedStatus,
-        PatchStatusResponse, RegisterQueuedResponse, RegisterQueuedStatus, RegisterSettledResponse,
-        RegisterSettledStatus, ReplayBody, TenantInfoResponse, TriggerBody, RUN_NAME_MAX_CHARS,
+        build_loop_control_request_for_tenant, decode_event_cursor, encode_event_cursor,
+        event_filter_fingerprint, lite_admits_request, logs_error_response, order_upcoming,
+        parse_events_query, project_normalized_event_rows, public_http_error, readiness_status,
+        render_loop_control, run_name_within_cap, EventCursorDirection, LoopControlBody,
+        LoopControlCommandBody, PatchAcceptedResponse, PatchAcceptedStatus, PatchRejectedResponse,
+        PatchRejectedStatus, PatchStatusResponse, RegisterQueuedResponse, RegisterQueuedStatus,
+        RegisterSettledResponse, RegisterSettledStatus, ReplayBody, TenantInfoResponse,
+        TriggerBody, RUN_NAME_MAX_CHARS,
     };
     use crate::http::{
         dto::UpcomingInstanceResponse, event_enrichment::normalized_rows, logs_resolver::LogsError,
     };
-    use axum::{body::to_bytes, http::StatusCode};
+    use axum::{
+        body::to_bytes,
+        http::{HeaderMap, HeaderValue, StatusCode},
+    };
     use tickr_proto::tickr_api as api;
     use uuid::Uuid;
     #[test]
@@ -5370,6 +5760,18 @@ mod tests {
         ));
         let changed = parse_events_query(Some("category=Gate")).unwrap();
         assert!(decode_event_cursor(&encoded, event_filter_fingerprint(&changed.filter)).is_err());
+        let loops = parse_events_query(Some(
+            "category=Loop&event_type=LoopActivated&event_type=LoopControlIgnored",
+        ))
+        .unwrap();
+        assert_eq!(
+            loops.filter.categories,
+            vec![tickr_migrations::event_repository::EventCategory::Loop]
+        );
+        assert_eq!(
+            loops.filter.event_types,
+            vec!["LoopActivated", "LoopControlIgnored"]
+        );
     }
 
     #[derive(Clone, Copy)]
@@ -6018,5 +6420,183 @@ mod tests {
         let out = order_upcoming(rows, 10);
         let names: Vec<_> = out.iter().map(|r| r.workflow_name.as_str()).collect();
         assert_eq!(names, vec!["soon", "later", "none"]);
+    }
+
+    #[test]
+    fn loop_control_http_builds_one_tenant_scoped_command() {
+        let workflow_instance_id = Uuid::new_v4();
+        let activation_id = Uuid::new_v4();
+        let command_id = Uuid::new_v4();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "Idempotency-Key",
+            HeaderValue::from_str(&command_id.to_string()).unwrap(),
+        );
+
+        let tenant_id = tickr_proto::TenantId::from_slug("test");
+        let request = build_loop_control_request_for_tenant(
+            &workflow_instance_id.to_string(),
+            "review",
+            &headers,
+            LoopControlBody {
+                expected_activation_id: activation_id,
+                command: LoopControlCommandBody::Done,
+            },
+            tenant_id,
+        )
+        .expect("valid Loop-control request");
+
+        let Some(api::api_command_request::Body::LoopControl(request)) = request.body else {
+            panic!("Loop-control command body");
+        };
+        assert_eq!(request.tenant_id, tenant_id.to_string());
+        assert_eq!(
+            request.workflow_instance_id,
+            workflow_instance_id.to_string()
+        );
+        assert_eq!(request.loop_name, "review");
+        assert_eq!(request.expected_activation_id, activation_id.to_string());
+        assert_eq!(request.command, api::LoopControlCommand::Done as i32);
+        assert_eq!(request.idempotency_key, command_id.to_string());
+    }
+
+    #[test]
+    fn loop_control_http_rejects_missing_duplicate_or_invalid_input() {
+        let workflow_instance_id = Uuid::new_v4().to_string();
+        let activation_id = Uuid::new_v4();
+        let body = || LoopControlBody {
+            expected_activation_id: activation_id,
+            command: LoopControlCommandBody::Cancel,
+        };
+
+        assert!(build_loop_control_request_for_tenant(
+            &workflow_instance_id,
+            "review",
+            &HeaderMap::new(),
+            body(),
+            tickr_proto::TenantId::from_slug("test"),
+        )
+        .is_err());
+
+        let command_id = Uuid::new_v4().to_string();
+        let mut duplicate = HeaderMap::new();
+        duplicate.append(
+            "Idempotency-Key",
+            HeaderValue::from_str(&command_id).unwrap(),
+        );
+        duplicate.append(
+            "Idempotency-Key",
+            HeaderValue::from_str(&Uuid::new_v4().to_string()).unwrap(),
+        );
+        assert!(build_loop_control_request_for_tenant(
+            &workflow_instance_id,
+            "review",
+            &duplicate,
+            body(),
+            tickr_proto::TenantId::from_slug("test"),
+        )
+        .is_err());
+
+        let invalid_command = serde_json::from_value::<LoopControlBody>(serde_json::json!({
+            "expected_activation_id": activation_id,
+            "command": "continue"
+        }));
+        assert!(invalid_command.is_err());
+        assert!(build_loop_control_request_for_tenant(
+            "not-a-uuid",
+            "review",
+            &duplicate,
+            body(),
+            tickr_proto::TenantId::from_slug("test"),
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn loop_control_http_renders_logical_and_stable_error_outcomes() {
+        let command_id = Uuid::new_v4();
+        let loop_id = Uuid::new_v4();
+        let activation_id = Uuid::new_v4();
+
+        for (status, expected) in [
+            (api::LoopControlResultStatus::Applied, "applied"),
+            (api::LoopControlResultStatus::Deduplicated, "deduplicated"),
+            (api::LoopControlResultStatus::Ignored, "ignored"),
+        ] {
+            let response = render_loop_control(api::ApiCommandResponse {
+                status_code: 200,
+                payload: Some(api::api_command_response::Payload::LoopControl(
+                    api::LoopControlPayload {
+                        outcome: Some(api::loop_control_payload::Outcome::Result(
+                            api::loop_control_payload::Result {
+                                status: status as i32,
+                                command_id: command_id.to_string(),
+                                loop_id: loop_id.to_string(),
+                                activation_id: activation_id.to_string(),
+                                activation_state: api::LoopActivationState::Succeeded as i32,
+                                reason: (expected == "ignored")
+                                    .then(|| "first_terminal_wins".to_owned()),
+                            },
+                        )),
+                    },
+                )),
+            });
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = to_bytes(response.into_body(), 2048).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["status"], expected);
+            assert_eq!(body["command_id"], command_id.to_string());
+            assert_eq!(body["activation_state"], "succeeded");
+        }
+
+        let unknown = render_loop_control(api::ApiCommandResponse {
+            status_code: 404,
+            payload: Some(api::api_command_response::Payload::LoopControl(
+                api::LoopControlPayload {
+                    outcome: Some(api::loop_control_payload::Outcome::Unknown(
+                        api::loop_control_payload::Unknown {
+                            message: "Loop not found".to_owned(),
+                        },
+                    )),
+                },
+            )),
+        });
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+        let bytes = to_bytes(unknown.into_body(), 1024).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"], "loop_not_found");
+
+        let conflict = render_loop_control(api::ApiCommandResponse {
+            status_code: 409,
+            payload: Some(api::api_command_response::Payload::LoopControl(
+                api::LoopControlPayload {
+                    outcome: Some(api::loop_control_payload::Outcome::IdempotencyConflict(
+                        api::loop_control_payload::IdempotencyConflict {
+                            message: "Idempotency-Key conflict".to_owned(),
+                        },
+                    )),
+                },
+            )),
+        });
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+        let bytes = to_bytes(conflict.into_body(), 1024).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"], "idempotency_conflict");
+    }
+    #[test]
+    fn loop_history_http_contract_is_cursor_paginated() {
+        let document = super::openapi_value(super::openapi_document());
+        let operation = &document["paths"]["/api/workflows/instances/{id}/loops/history"]["get"];
+        let parameters = operation["parameters"].as_array().unwrap();
+        assert!(parameters
+            .iter()
+            .any(|parameter| parameter["name"] == "cursor"));
+        assert!(parameters
+            .iter()
+            .any(|parameter| parameter["name"] == "limit"));
+        assert_eq!(
+            operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/LoopHistoryPage"
+        );
     }
 }

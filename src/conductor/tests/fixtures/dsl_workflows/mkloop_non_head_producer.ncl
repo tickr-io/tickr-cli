@@ -1,8 +1,6 @@
-# A two-task sequential loop whose second task is the sole loop controller.
-# `inspect` must run first on every lap and remains a non-producer; `decide`
-# alone declares/emits `loop_control`. Both ring links remain kind=loop and
-# carry mkLoop's continue gate. The default whole-body done exit proves SCC
-# teardown, rather than ordinary producer dominance, makes both sources safe.
+# Compatibility fixture: deprecated `producer` remains accepted and retained
+# as legacy-control identity, but it emits no `loop_control` declaration,
+# predicate gate, or Loop scheduling edge.
 let utils = import "lib.ncl" in
 let inspect = utils.mkTask {
   name = "inspect",

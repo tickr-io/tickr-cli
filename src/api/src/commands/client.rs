@@ -188,6 +188,8 @@ pub struct CommandDeadlines {
     pub cancel: Duration,
     pub wakeup: Duration,
     pub compaction_redrive: Duration,
+    /// Live Loop-control settlement is a bounded authoritative mutation.
+    pub loop_control: Duration,
     /// Patch ingress: the conductor evaluates the raw Nickel document (a
     /// subprocess `nickel export`) before it acks, so this shares register's
     /// generous floor — it is a parse-and-open-row round-trip, not the apply,
@@ -212,6 +214,7 @@ impl Default for CommandDeadlines {
             cancel: Duration::from_secs(20),
             wakeup: Duration::from_secs(10),
             compaction_redrive: Duration::from_secs(5),
+            loop_control: Duration::from_secs(5),
             patch: Duration::from_secs(30),
             replay: Duration::from_secs(30),
             ping: Duration::from_secs(2),

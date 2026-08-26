@@ -20,11 +20,24 @@ use tickr_migrations::backend::{RepositoryError, WriterRepositoryBundle};
 use tickr_migrations::definition_repository::{
     DefinitionBuildTask, DefinitionRegistrationInput, DefinitionRegistrationOutcome,
 };
-use tickr_proto::TenantId;
+use tickr_proto::{task as tc, TenantId};
 use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::parser::Parser;
+
+pub fn validate_loop_region_registration_capability(
+    workflow: &tickr_proto::workflow::WorkflowDefinition,
+    capability: Option<&tc::LoopCapabilityDescriptor>,
+) -> Result<(), RegisterError> {
+    if workflow.loop_regions.is_empty() {
+        return Ok(());
+    }
+
+    tc::validate_loop_capability(capability).map_err(|error| {
+        RegisterError::Parse(format!("canonical Loop registration rejected: {error}"))
+    })
+}
 
 /// Nickel evaluation budget. A submitted source that doesn't evaluate within
 /// this window surfaces as [`RegisterError::Timeout`] (HTTP 408).
@@ -133,6 +146,8 @@ async fn process_register_with_notifier(
         Ok(Err(error)) => return Err(RegisterError::Parse(error.to_string())),
         Err(_) => return Err(RegisterError::Timeout),
     };
+    let loop_capability = tc::canonical_loop_capability();
+    validate_loop_region_registration_capability(&workflow, Some(&loop_capability))?;
 
     let name = workflow.name.clone();
     let incoming_hash = crate::content_hash::content_hash(&workflow);
@@ -233,5 +248,47 @@ async fn publish_build_tasks(nats: &NatsClient, tasks: Vec<DefinitionBuildTask>)
             }
             Err(error) => eprintln!("Failed to serialize TaskBuildJob notification: {}", error),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn loop_workflow() -> tickr_proto::workflow::WorkflowDefinition {
+        let mut workflow = tickr_proto::workflow::WorkflowDefinition::default();
+        workflow.loop_regions.extend([
+            tickr_proto::workflow::LoopRegionDefinition::default(),
+            tickr_proto::workflow::LoopRegionDefinition::default(),
+        ]);
+        workflow
+    }
+
+    #[test]
+    fn loop_capability_guard_rejects_absent_and_mixed_but_admits_complete_registration() {
+        let workflow = loop_workflow();
+
+        let absent = validate_loop_region_registration_capability(&workflow, None)
+            .expect_err("canonical Loop registration requires capability evidence");
+        assert!(absent.to_string().contains("descriptor is absent"));
+
+        let mut mixed = tc::canonical_loop_capability();
+        mixed.executor_protocol = "loop-regions-v2".to_owned();
+        let mixed = validate_loop_region_registration_capability(&workflow, Some(&mixed))
+            .expect_err("mixed-version fleet must fail closed");
+        assert!(mixed.to_string().contains("mixed Executor version"));
+
+        let complete = tc::canonical_loop_capability();
+        validate_loop_region_registration_capability(&workflow, Some(&complete))
+            .expect("complete capability evidence enables normal registration");
+    }
+
+    #[test]
+    fn ordinary_definitions_remain_registration_admissible() {
+        validate_loop_region_registration_capability(
+            &tickr_proto::workflow::WorkflowDefinition::default(),
+            None,
+        )
+        .expect("ordinary Workflow admission remains unchanged");
     }
 }

@@ -7,4 +7,5 @@
 pub mod archive;
 pub mod compaction;
 pub mod definition;
+pub mod loop_history;
 pub mod signal;

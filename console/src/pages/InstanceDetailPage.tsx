@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import {
   ArrowRight,
@@ -13,7 +13,13 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { useCancelRun, useInstanceReplays, useInstanceSnapshot, useTaskLogs } from '@/api/hooks';
+import {
+  useCancelRun,
+  useInstanceLoopHistory,
+  useInstanceReplays,
+  useInstanceSnapshot,
+  useTaskLogs,
+} from '@/api/hooks';
 import { normalizeState } from '@/api/normalize';
 import { ApiError, type InstanceSnapshot } from '@/api/client';
 import { replaySummary } from '@/lib/replay';
@@ -27,7 +33,12 @@ import { InstanceTimelineTab } from '@/components/InstanceTimelineTab';
 import { InstanceGatesTab } from '@/components/InstanceGatesTab';
 import { InstanceContextTab } from '@/components/InstanceContextTab';
 import { InstanceCodeTab } from '@/components/InstanceCodeTab';
+import { InstanceLoopActivationInspector } from '@/components/InstanceLoopActivationInspector';
 import { formatRunHandle, runHandleSource } from '@/lib/runHandle';
+import {
+  mergeLoopHistories,
+  resolveLoopActivationSelection,
+} from '@/lib/loopActivation';
 
 const INSTANCE_TABS = [
   'overview',
@@ -439,6 +450,86 @@ export function InstanceDetailPage() {
   // One polled query drives the whole page; the per-tab renderings below are
   // pure functions of this snapshot. Polling stops at terminal state.
   const inst = useInstanceSnapshot(instanceId);
+  const requestedActivationId = searchParams.get('activation');
+  const snapshotLoopHistory = inst.data?.loop_history ?? null;
+  const shouldFetchLoopHistory =
+    !!snapshotLoopHistory &&
+    (snapshotLoopHistory.activations_truncated ||
+      snapshotLoopHistory.records_truncated ||
+      requestedActivationId !== null);
+  const loopHistoryPages = useInstanceLoopHistory(instanceId, shouldFetchLoopHistory);
+  const historyPages = loopHistoryPages.data?.pages;
+  const loopHistory = useMemo(
+    () =>
+      snapshotLoopHistory
+        ? mergeLoopHistories([
+            snapshotLoopHistory,
+            ...(historyPages?.map((page) => page.history) ?? []),
+          ])
+        : null,
+    [historyPages, snapshotLoopHistory],
+  );
+  const activationHistoryComplete =
+    !snapshotLoopHistory?.activations_truncated ||
+    (loopHistoryPages.isSuccess && !loopHistoryPages.hasNextPage);
+  const loopSelection = useMemo(
+    () =>
+      loopHistory
+        ? resolveLoopActivationSelection(
+            loopHistory,
+            requestedActivationId,
+            activationHistoryComplete,
+          )
+        : null,
+    [activationHistoryComplete, loopHistory, requestedActivationId],
+  );
+  const loopTimelineSelection = useMemo(
+    () =>
+      loopHistory && loopSelection
+        ? { activation: loopSelection.selected, turns: loopHistory.turns }
+        : undefined,
+    [loopHistory, loopSelection],
+  );
+
+  useEffect(() => {
+    if (
+      !loopSelection?.needsMoreHistory ||
+      !loopHistoryPages.hasNextPage ||
+      loopHistoryPages.isFetchingNextPage
+    ) {
+      return;
+    }
+    void loopHistoryPages.fetchNextPage();
+  }, [
+    loopHistoryPages.fetchNextPage,
+    loopHistoryPages.hasNextPage,
+    loopHistoryPages.isFetchingNextPage,
+    loopSelection?.needsMoreHistory,
+  ]);
+
+  useEffect(() => {
+    if (!loopSelection?.invalidRequested || requestedActivationId === null) return;
+    const params = new URLSearchParams(searchParams);
+    params.delete('activation');
+    setSearchParams(params, { replace: true });
+  }, [
+    loopSelection?.invalidRequested,
+    requestedActivationId,
+    searchParams,
+    setSearchParams,
+  ]);
+
+  const selectLoopActivation = (activationId: string) => {
+    const params = new URLSearchParams(searchParams);
+    params.set('activation', activationId);
+    setSearchParams(params);
+  };
+
+  const followCurrentLoopActivation = () => {
+    const params = new URLSearchParams(searchParams);
+    params.delete('activation');
+    setSearchParams(params);
+  };
   const requestedTab = searchParams.get('tab');
   const tab =
     requestedTab && (INSTANCE_TABS as readonly string[]).includes(requestedTab)
@@ -574,12 +665,31 @@ export function InstanceDetailPage() {
 
         <TabsContent value="overview">
           {inst.data ? (
-            <OverviewTab
-              snapshot={inst.data}
-              workflowId={workflowId}
-              instanceId={instanceId}
-              onOpenContext={openContextAtTrigger}
-            />
+            <div className="space-y-4">
+              <OverviewTab
+                snapshot={inst.data}
+                workflowId={workflowId}
+                instanceId={instanceId}
+                onOpenContext={openContextAtTrigger}
+              />
+              {loopHistory && loopSelection && (
+                <InstanceLoopActivationInspector
+                  history={loopHistory}
+                  selection={loopSelection}
+                  loadingPinnedActivation={
+                    loopSelection.needsMoreHistory &&
+                    (loopHistoryPages.isLoading || loopHistoryPages.isFetchingNextPage)
+                  }
+                  canLoadOlder={!!loopHistoryPages.hasNextPage}
+                  loadingOlder={loopHistoryPages.isFetchingNextPage}
+                  onSelectActivation={selectLoopActivation}
+                  onFollowCurrent={followCurrentLoopActivation}
+                  onLoadOlder={() => {
+                    void loopHistoryPages.fetchNextPage();
+                  }}
+                />
+              )}
+            </div>
           ) : (
             !inst.error && <TableLoading rows={3} cols={3} />
           )}
@@ -597,6 +707,8 @@ export function InstanceDetailPage() {
           {inst.data ? (
             <InstanceGraphTab
               snapshot={inst.data}
+              loopHistory={loopHistory}
+              loopSelection={loopSelection}
               selectedVersion={selectedVersion}
               onSelectVersion={selectInstanceVersion}
               onActivatePatch={openPatchSource}
@@ -622,7 +734,10 @@ export function InstanceDetailPage() {
 
         <TabsContent value="timeline">
           {inst.data ? (
-            <InstanceTimelineTab snapshot={inst.data} />
+            <InstanceTimelineTab
+              snapshot={inst.data}
+              loopSelection={loopTimelineSelection}
+            />
           ) : (
             !inst.error && <TableLoading rows={4} cols={3} />
           )}

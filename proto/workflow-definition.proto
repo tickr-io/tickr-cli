@@ -44,6 +44,9 @@ message WorkflowDefinition {
   optional uint64 timeout_secs = 12;
   // Operator-meaningful labels copied onto every materialized instance.
   map<string, string> tags = 13;
+  // Explicit, parent-linked Loop regions in author declaration order.
+  // Admitted only when the complete loop-regions-v1 capability is active.
+  repeated LoopRegionDefinition loop_regions = 14;
 }
 
 // Activation status. Inactive is the constructed default, so it takes the
@@ -81,6 +84,43 @@ message TaskDefinition {
   repeated RoutingVarDecl routing_vars = 14;
   // True when this task is a source of a `kind = loop` edge.
   bool loop_participant = 15;
+  // Direct owning Loop region. Absent for tasks outside explicit regions and
+  // for legacy SCC-derived Loop definitions.
+  optional string direct_loop_id = 16;
+}
+
+// One explicit Loop region. Identity and parentage are stable definition
+// facts; member and entry ordering is author-significant.
+message LoopRegionDefinition {
+  string loop_id = 1;
+  string name = 2;
+  optional string parent_loop_id = 3;
+  repeated LoopMember members = 4;
+  repeated LoopEntryDefinition entries = 5;
+  uint64 max_iterations = 6;
+  // Successful and handled-exhaustion destinations. Absent means normal
+  // parent progression (nested region) or no ordinary continuation (root).
+  LoopMember exit_to = 7;
+  LoopMember exhausted_to = 8;
+  // Compatibility-only identity for an authored legacy `producer`.
+  // It grants no canonical control authority.
+  optional string legacy_control_task_id = 9;
+}
+
+// A direct member is either a Task or an immediate child Loop region.
+message LoopMember {
+  oneof member {
+    string task_id = 1;
+    string child_loop_id = 2;
+  }
+}
+
+// An authored boundary entry. Repeated-field order and ordinal both preserve
+// source order; `to` must name a direct member of the owning region.
+message LoopEntryDefinition {
+  string from_task_id = 1;
+  LoopMember to = 2;
+  uint32 ordinal = 3;
 }
 
 // The kind of a task. RegularTask is the default (executor-dispatched), so it

@@ -196,10 +196,12 @@ async fn durable_consumer_redelivers_on_unack_then_acks_on_forward_with_enrichme
         workflow_instance_id: run_id.to_string(),
         workflow_id: workflow_id.to_string(),
         executor_id: Some(Uuid::new_v4().to_string()),
+        loop_execution_context: None,
         kind: Some(tc::task_event::Kind::Completed(tc::task_event::Completed {
             routing_variables: std::collections::HashMap::new(),
             self_patch: None,
             self_patch_stall_ttl: None,
+            loop_control: None,
         })),
     };
     let js = jetstream::new(nats.clone());
@@ -330,6 +332,7 @@ async fn cancellation_ack_redelivers_after_forwarder_death_and_acks_on_forward()
         task_instance_id: Uuid::new_v4().to_string(),
         workflow_instance_id: Uuid::new_v4().to_string(),
         outcome: tc::KillOutcome::Killed as i32,
+        loop_execution_context: None,
     }
     .encode_to_vec();
     js.publish(TASK_CANCEL_ACK_SUBJECT, acknowledgement.clone().into())

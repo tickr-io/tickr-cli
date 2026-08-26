@@ -472,6 +472,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/workflows/instances/{id}/loops/history": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Loop history */
+        get: operations["get_loop_history_handler"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/workflows/instances/{id}/patch": {
         parameters: {
             query?: never;
@@ -583,6 +600,26 @@ export interface paths {
         get: operations["list_task_instance_events_handler"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/workflows/instances/{instance}/loops/{name}/control": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Control a live Loop activation
+         * @description Public API contract.
+         */
+        post: operations["loop_control_handler"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1043,9 +1080,9 @@ export interface components {
          * @description Public API contract.
          * @enum {string}
          */
-        EventCategory: "Workflow" | "Task" | "Gate";
+        EventCategory: "Workflow" | "Task" | "Gate" | "Loop";
         /** @enum {string} */
-        EventEntityKind: "Tenant" | "Workflow" | "WorkflowInstance" | "Task" | "TaskInstance" | "Edge" | "Signal" | "Executor" | "Patch" | "ExternalEvent";
+        EventEntityKind: "Tenant" | "Workflow" | "WorkflowInstance" | "Task" | "TaskInstance" | "Edge" | "Signal" | "Executor" | "Patch" | "ExternalEvent" | "Loop";
         EventFacts: {
             /** @enum {string} */
             kind: "create_workflow_instance";
@@ -1223,6 +1260,110 @@ export interface components {
             /** Format: uuid */
             workflow_instance_id: string;
         } | {
+            /** Format: uuid */
+            activation_id: string;
+            cause?: string | null;
+            command?: string | null;
+            /** Format: int32 */
+            iteration: number;
+            /** @enum {string} */
+            kind: "loop_activated";
+            /** Format: uuid */
+            parent_activation_id?: string | null;
+            /** Format: uuid */
+            workflow_instance_id: string;
+        } | {
+            /** Format: uuid */
+            activation_id: string;
+            cause?: string | null;
+            command?: string | null;
+            /** Format: int32 */
+            iteration: number;
+            /** @enum {string} */
+            kind: "loop_iteration_advanced";
+            /** Format: uuid */
+            parent_activation_id?: string | null;
+            /** Format: uuid */
+            workflow_instance_id: string;
+        } | {
+            /** Format: uuid */
+            activation_id: string;
+            cause?: string | null;
+            command?: string | null;
+            /** Format: int32 */
+            iteration: number;
+            /** @enum {string} */
+            kind: "loop_entry_coalesced";
+            /** Format: uuid */
+            parent_activation_id?: string | null;
+            /** Format: uuid */
+            workflow_instance_id: string;
+        } | {
+            /** Format: uuid */
+            activation_id: string;
+            cause?: string | null;
+            command?: string | null;
+            /** Format: int32 */
+            iteration: number;
+            /** @enum {string} */
+            kind: "loop_succeeded";
+            /** Format: uuid */
+            parent_activation_id?: string | null;
+            /** Format: uuid */
+            workflow_instance_id: string;
+        } | {
+            /** Format: uuid */
+            activation_id: string;
+            cause?: string | null;
+            command?: string | null;
+            /** Format: int32 */
+            iteration: number;
+            /** @enum {string} */
+            kind: "loop_failed";
+            /** Format: uuid */
+            parent_activation_id?: string | null;
+            /** Format: uuid */
+            workflow_instance_id: string;
+        } | {
+            /** Format: uuid */
+            activation_id: string;
+            cause?: string | null;
+            command?: string | null;
+            /** Format: int32 */
+            iteration: number;
+            /** @enum {string} */
+            kind: "loop_exhausted";
+            /** Format: uuid */
+            parent_activation_id?: string | null;
+            /** Format: uuid */
+            workflow_instance_id: string;
+        } | {
+            /** Format: uuid */
+            activation_id: string;
+            cause?: string | null;
+            command?: string | null;
+            /** Format: int32 */
+            iteration: number;
+            /** @enum {string} */
+            kind: "loop_cancelled";
+            /** Format: uuid */
+            parent_activation_id?: string | null;
+            /** Format: uuid */
+            workflow_instance_id: string;
+        } | {
+            /** Format: uuid */
+            activation_id: string;
+            cause?: string | null;
+            command?: string | null;
+            /** Format: int32 */
+            iteration: number;
+            /** @enum {string} */
+            kind: "loop_control_ignored";
+            /** Format: uuid */
+            parent_activation_id?: string | null;
+            /** Format: uuid */
+            workflow_instance_id: string;
+        } | {
             /** @enum {string} */
             kind: "unknown";
             raw_event_type: string;
@@ -1311,7 +1452,7 @@ export interface components {
          * @description Public API contract.
          * @enum {string}
          */
-        EventType: "CreateWorkflowInstance" | "CancelWorkflowInstance" | "WorkflowSubmitted" | "WorkflowInstanceCreated" | "WorkflowTriggered" | "WorkflowCompleted" | "WorkflowFailed" | "WorkflowCancelled" | "WorkflowInstancePatched" | "TaskInstanceCreated" | "TaskQueued" | "TaskDelivered" | "TaskAssigned" | "TaskStarted" | "TaskCompleted" | "TaskFailed" | "TaskParked" | "TaskCancelled" | "GateDispatched" | "GateOutcome" | "GateTimeoutFired";
+        EventType: "CreateWorkflowInstance" | "CancelWorkflowInstance" | "WorkflowSubmitted" | "WorkflowInstanceCreated" | "WorkflowTriggered" | "WorkflowCompleted" | "WorkflowFailed" | "WorkflowCancelled" | "WorkflowInstancePatched" | "TaskInstanceCreated" | "TaskQueued" | "TaskDelivered" | "TaskAssigned" | "TaskStarted" | "TaskCompleted" | "TaskFailed" | "TaskParked" | "TaskCancelled" | "GateDispatched" | "GateOutcome" | "GateTimeoutFired" | "LoopActivated" | "LoopIterationAdvanced" | "LoopEntryCoalesced" | "LoopSucceeded" | "LoopFailed" | "LoopExhausted" | "LoopCancelled" | "LoopControlIgnored";
         /**
          * @description Public API contract.
          * @enum {string}
@@ -1452,6 +1593,15 @@ export interface components {
             code: string;
             id: string;
         };
+        IgnoredLoopExecutionEventDoc: {
+            audit_id: string;
+            current?: null | components["schemas"]["LoopExecutionCoordinateDoc"];
+            event_kind: string;
+            reason: string;
+            received?: null | components["schemas"]["LoopExecutionCoordinateDoc"];
+            received_at: string;
+            task_instance_id: string;
+        };
         InputSourceViewDoc: {
             gate_edge_id?: string | null;
             kind: string;
@@ -1474,6 +1624,7 @@ export interface components {
             graph: components["schemas"]["SnapshotGraph"];
             id: string;
             lifetime_evidence_availability?: string | null;
+            loop_history?: null | components["schemas"]["LoopHistory"];
             name: string;
             routing_variables: {
                 [key: string]: components["schemas"]["RoutingValueView"];
@@ -1515,6 +1666,125 @@ export interface components {
             task_transition_boundaries: {
                 [key: string]: number;
             };
+        };
+        LoopActivationSummaryDoc: {
+            activation_id: string;
+            current_child_activation_id?: string | null;
+            current_member_id: string;
+            ended_at?: string | null;
+            entry_member_id: string;
+            failure_reason?: string | null;
+            /** Format: int32 */
+            iteration: number;
+            loop_id: string;
+            /** Format: int32 */
+            max_iterations: number;
+            name: string;
+            parent_activation_id?: string | null;
+            replaced_by_activation_id?: string | null;
+            replaces_activation_id?: string | null;
+            started_at: string;
+            state: string;
+            terminal_provenance?: string | null;
+        };
+        LoopCommandOutcomeDoc: {
+            activation_id: string;
+            activation_state: string;
+            command: string;
+            command_id: string;
+            expected_activation_id: string;
+            idempotency_key: string;
+            loop_id: string;
+            reason?: string | null;
+            requested_loop_id: string;
+            status: string;
+        };
+        /** @enum {string} */
+        LoopControlActivationState: "running" | "succeeded" | "failed" | "exhausted" | "cancelled";
+        LoopControlBody: {
+            command: components["schemas"]["LoopControlCommandBody"];
+            /** Format: uuid */
+            expected_activation_id: string;
+        };
+        /** @enum {string} */
+        LoopControlCommandBody: "done" | "fail" | "cancel";
+        /** @enum {string} */
+        LoopControlErrorCode: "invalid_request" | "loop_not_found" | "stale_activation" | "idempotency_conflict";
+        LoopControlErrorResponse: {
+            error: components["schemas"]["LoopControlErrorCode"];
+            message: string;
+        };
+        /** @enum {string} */
+        LoopControlResponseStatus: "applied" | "deduplicated" | "ignored";
+        LoopControlResult: {
+            /** Format: uuid */
+            activation_id: string;
+            activation_state: components["schemas"]["LoopControlActivationState"];
+            /** Format: uuid */
+            command_id: string;
+            /** Format: uuid */
+            loop_id: string;
+            reason?: string | null;
+            status: components["schemas"]["LoopControlResponseStatus"];
+        };
+        LoopEntryDefinitionDoc: {
+            from_task_id: string;
+            /** Format: int32 */
+            ordinal: number;
+            to: components["schemas"]["LoopMemberDoc"];
+        };
+        LoopExecutionCoordinateDoc: {
+            activation_id: string;
+            /** Format: int32 */
+            iteration: number;
+            loop_id: string;
+        };
+        LoopHistory: {
+            activations: components["schemas"]["LoopActivationSummaryDoc"][];
+            activations_truncated: boolean;
+            command_outcomes: components["schemas"]["LoopCommandOutcomeDoc"][];
+            definitions: components["schemas"]["LoopRegionDefinitionDoc"][];
+            ignored_events: components["schemas"]["IgnoredLoopExecutionEventDoc"][];
+            records_truncated: boolean;
+            turns: components["schemas"]["LoopTurnRecordDoc"][];
+        };
+        LoopHistoryPage: {
+            history: components["schemas"]["LoopHistory"];
+            next_cursor?: string | null;
+            storage: string;
+        };
+        LoopMemberDoc: {
+            member: unknown;
+        };
+        LoopRegionDefinitionDoc: {
+            entries: components["schemas"]["LoopEntryDefinitionDoc"][];
+            exhausted_to?: null | components["schemas"]["LoopMemberDoc"];
+            exit_to?: null | components["schemas"]["LoopMemberDoc"];
+            legacy_control_task_id: string;
+            loop_id: string;
+            /** Format: int64 */
+            max_iterations: number;
+            members: components["schemas"]["LoopMemberDoc"][];
+            name: string;
+            parent_loop_id?: string | null;
+        };
+        LoopTurnRecordDoc: {
+            activation_id: string;
+            /** Format: int32 */
+            attempt: number;
+            completion_id: string;
+            emitted_control: string;
+            ended_at: string;
+            /** Format: int32 */
+            iteration: number;
+            loop_id: string;
+            member_id: string;
+            member_kind: string;
+            outcome: string;
+            parent_activation_id?: string | null;
+            started_at: string;
+            task_instance_id: string;
+            turn_id: string;
         };
         NormalizedEvent: {
             facts: components["schemas"]["EventFacts"];
@@ -2957,6 +3227,61 @@ export interface operations {
             };
         };
     };
+    get_loop_history_handler: {
+        parameters: {
+            query?: {
+                /** @description Public API contract. */
+                cursor?: string;
+                /** @description Public API contract. */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Public API contract. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LoopHistoryPage"];
+                };
+            };
+            /** @description Public API contract. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Public API contract. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Public API contract. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Public API contract. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     patch_instance_handler: {
         parameters: {
             query?: never;
@@ -3271,6 +3596,86 @@ export interface operations {
             };
             /** @description Public API contract. */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    loop_control_handler: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Public API contract. */
+                "Idempotency-Key": string;
+            };
+            path: {
+                /** @description Public API contract. */
+                instance: string;
+                /** @description Public API contract. */
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LoopControlBody"];
+            };
+        };
+        responses: {
+            /** @description Public API contract. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LoopControlResult"];
+                };
+            };
+            /** @description Public API contract. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LoopControlErrorResponse"];
+                };
+            };
+            /** @description Public API contract. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LoopControlErrorResponse"];
+                };
+            };
+            /** @description Public API contract. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LoopControlErrorResponse"];
+                };
+            };
+            /** @description Public API contract. */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Public API contract. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Public API contract. */
+            504: {
                 headers: {
                     [name: string]: unknown;
                 };

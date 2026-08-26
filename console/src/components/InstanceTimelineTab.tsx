@@ -1,6 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
-import { buildTimelineModel, type TimelineRow } from '@/lib/timeline';
+import {
+  buildTimelineModel,
+  type LoopTimelineSelection,
+  type TimelineRow,
+} from '@/lib/timeline';
 import {
   GATE_STATE_TOKEN,
   normalizeState,
@@ -44,7 +48,13 @@ function fmtTick(epochMs: number): string {
  * from the snapshot's transition histories via the pure Timeline layout
  * model. No timing logic lives here; no separate endpoint exists.
  */
-export function InstanceTimelineTab({ snapshot }: { snapshot: InstanceSnapshot }) {
+export function InstanceTimelineTab({
+  snapshot,
+  loopSelection,
+}: {
+  snapshot: InstanceSnapshot;
+  loopSelection?: LoopTimelineSelection;
+}) {
   const live = snapshot.completed_at == null;
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -53,13 +63,17 @@ export function InstanceTimelineTab({ snapshot }: { snapshot: InstanceSnapshot }
     return () => clearInterval(t);
   }, [live]);
 
-  const model = useMemo(() => buildTimelineModel(snapshot, now), [snapshot, now]);
-
+  const model = useMemo(
+    () => buildTimelineModel(snapshot, now, loopSelection),
+    [snapshot, now, loopSelection],
+  );
   if (model.rows.length === 0) {
     return (
       <Card>
         <CardContent className="p-6 text-sm text-muted-foreground">
-          Nothing has run yet — the waterfall appears once the first task starts.
+          {loopSelection
+            ? 'No turns were recorded for the selected Loop activation.'
+            : 'Nothing has run yet — the waterfall appears once the first task starts.'}
         </CardContent>
       </Card>
     );
@@ -74,8 +88,9 @@ export function InstanceTimelineTab({ snapshot }: { snapshot: InstanceSnapshot }
       <CardHeader>
         <CardTitle className="text-base">Timeline</CardTitle>
         <CardDescription>
-          One bar per task attempt — width is duration, color is outcome. Gate waits render as
-          their own lanes; a diamond marks a branch cancelled before it ever started.
+          {loopSelection?.activation
+            ? `Authoritative turn records for ${loopSelection.activation.name} activation ${loopSelection.activation.activation_id}. Parked spans stop at the earliest recorded task transition, activation end, or workflow end.`
+            : 'One bar per task attempt — width is duration, color is outcome. Gate waits render as their own lanes; a diamond marks a branch cancelled before it ever started.'}
         </CardDescription>
       </CardHeader>
       <CardContent>

@@ -37,6 +37,7 @@ pub(crate) struct InstanceSnapshotDoc {
     version_snapshots: Option<HashMap<u32, SnapshotGraphDoc>>,
     version_closures: Option<HashMap<u32, InstanceVersionClosureDoc>>,
     lifetime_evidence_availability: Option<String>,
+    loop_history: Option<LoopHistoryDoc>,
 }
 
 #[derive(ToSchema)]
@@ -239,4 +240,119 @@ pub(crate) struct ReplayResultDoc {
 pub(crate) enum TaskLogsDocument {
     Full(super::dto::TaskLogResponse),
     Batch(super::dto::TaskLogBatchResponse),
+}
+
+#[derive(ToSchema)]
+#[schema(as = LoopHistoryPage)]
+pub(crate) struct LoopHistoryPageDoc {
+    history: LoopHistoryDoc,
+    storage: String,
+    next_cursor: Option<String>,
+}
+
+#[derive(ToSchema)]
+#[schema(as = LoopHistory)]
+pub(crate) struct LoopHistoryDoc {
+    definitions: Vec<LoopRegionDefinitionDoc>,
+    activations: Vec<LoopActivationSummaryDoc>,
+    turns: Vec<LoopTurnRecordDoc>,
+    ignored_events: Vec<IgnoredLoopExecutionEventDoc>,
+    command_outcomes: Vec<LoopCommandOutcomeDoc>,
+    activations_truncated: bool,
+    records_truncated: bool,
+}
+
+#[derive(ToSchema)]
+pub(crate) struct LoopRegionDefinitionDoc {
+    loop_id: String,
+    name: String,
+    parent_loop_id: Option<String>,
+    members: Vec<LoopMemberDoc>,
+    entries: Vec<LoopEntryDefinitionDoc>,
+    max_iterations: u64,
+    exit_to: Option<LoopMemberDoc>,
+    exhausted_to: Option<LoopMemberDoc>,
+    legacy_control_task_id: String,
+}
+
+#[derive(ToSchema)]
+pub(crate) struct LoopMemberDoc {
+    member: serde_json::Value,
+}
+
+#[derive(ToSchema)]
+pub(crate) struct LoopEntryDefinitionDoc {
+    from_task_id: String,
+    to: LoopMemberDoc,
+    ordinal: u32,
+}
+
+#[derive(ToSchema)]
+pub(crate) struct LoopActivationSummaryDoc {
+    loop_id: String,
+    name: String,
+    activation_id: String,
+    parent_activation_id: Option<String>,
+    replaces_activation_id: Option<String>,
+    replaced_by_activation_id: Option<String>,
+    entry_member_id: String,
+    current_member_id: String,
+    iteration: u32,
+    max_iterations: u32,
+    state: String,
+    failure_reason: Option<String>,
+    terminal_provenance: Option<String>,
+    current_child_activation_id: Option<String>,
+    started_at: String,
+    ended_at: Option<String>,
+}
+
+#[derive(ToSchema)]
+pub(crate) struct LoopTurnRecordDoc {
+    turn_id: String,
+    completion_id: String,
+    loop_id: String,
+    activation_id: String,
+    parent_activation_id: Option<String>,
+    iteration: u32,
+    member_id: String,
+    member_kind: String,
+    task_instance_id: String,
+    attempt: u32,
+    started_at: String,
+    ended_at: String,
+    outcome: String,
+    emitted_control: String,
+}
+
+#[derive(ToSchema)]
+pub(crate) struct LoopExecutionCoordinateDoc {
+    loop_id: String,
+    activation_id: String,
+    iteration: u32,
+}
+
+#[derive(ToSchema)]
+pub(crate) struct IgnoredLoopExecutionEventDoc {
+    audit_id: String,
+    task_instance_id: String,
+    event_kind: String,
+    received: Option<LoopExecutionCoordinateDoc>,
+    current: Option<LoopExecutionCoordinateDoc>,
+    reason: String,
+    received_at: String,
+}
+
+#[derive(ToSchema)]
+pub(crate) struct LoopCommandOutcomeDoc {
+    idempotency_key: String,
+    requested_loop_id: String,
+    expected_activation_id: String,
+    command: String,
+    status: String,
+    command_id: String,
+    loop_id: String,
+    activation_id: String,
+    activation_state: String,
+    reason: Option<String>,
 }

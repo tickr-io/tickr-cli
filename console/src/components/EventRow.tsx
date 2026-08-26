@@ -4,6 +4,7 @@
 
 import type { Event as ApiEvent } from '@/api/client';
 import { OperatorCode } from '@/components/OperatorCode';
+import { EventFactChips } from '@/components/EventFactChips';
 import {
   clockTime,
   describeEvent,
@@ -54,7 +55,7 @@ export function EventRow({
   variant?: 'compact' | 'ledger';
 }) {
   const token = eventToken(ev.event_type, ev.normalized.facts);
-  const { action, subject, context } = describeEvent(ev);
+  const { action, subject, context, chips } = describeEvent(ev);
   const subjectLabel = subject ? entityDisplay(subject) : ev.server_event_code;
   const ledger = variant === 'ledger';
   const taskScoped = subject?.kind === 'Task' || subject?.kind === 'TaskInstance';
@@ -63,11 +64,14 @@ export function EventRow({
       <span className="block min-w-0 truncate font-medium" title={subjectLabel}>
         {subjectLabel}
       </span>
-      <span className="block min-w-0 truncate">
-        <span>{action}</span>
-        {context.length > 0 && (
-          <span className="ml-2 text-xs text-muted-foreground">{context.join(' · ')}</span>
-        )}
+      <span className="block min-w-0">
+        <span className="block truncate">
+          <span>{action}</span>
+          {context.length > 0 && (
+            <span className="ml-2 text-xs text-muted-foreground">{context.join(' · ')}</span>
+          )}
+        </span>
+        <EventFactChips chips={chips} className="mt-1" />
       </span>
     </>
   );

@@ -692,6 +692,7 @@ mod tests {
                 b"durable local dispatch",
                 Some(&formation.fixture.task_instance_id.to_string()),
                 Some(&formation.fixture.workflow_instance_id.to_string()),
+                None,
                 now,
             )
             .await

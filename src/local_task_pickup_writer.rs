@@ -5,13 +5,14 @@
 //! TaskEvent staging without exposing SQLite or channel internals.
 
 use sha2::{Digest, Sha256};
+use std::num::NonZeroU32;
 use tickr_executor::local_pickup::{
     CancellationReconciliation, ClaimLocalPickup, ClaimWriteError, DueLocalPickup,
     LocalAttemptOutcome, LocalCancellationFence, LocalPickupClaim, PendingLocalDispatch,
     SafeAttemptOutcomeHandoff, SafeCancellationFence, SafeLivenessDeadlineSource, SafePickupWriter,
     TerminalElection,
 };
-use tickr_executor::wire::{decode_dispatch, CancelRequest};
+use tickr_executor::wire::{decode_dispatch, CancelRequest, LoopExecutionContext};
 use tickr_migrations::backend::WriterRepositoryBundle;
 use tickr_migrations::task_pickup_repository::{
     pickup_now, ClaimTaskPickupInput, ClaimTaskPickupOutcome, DueTaskPickup,
@@ -240,6 +241,9 @@ impl LocalTaskPickupWriter {
                 let workflow_instance_id = task
                     .as_ref()
                     .map(|task| task.workflow_instance_id.to_string());
+                let execution_coordinate = task
+                    .as_ref()
+                    .map(|task| loop_execution_coordinate(task.loop_execution_context.as_ref()));
                 let result = self
                     .repository
                     .stage_task_dispatch(
@@ -247,6 +251,7 @@ impl LocalTaskPickupWriter {
                         &payload,
                         task_instance_id.as_deref(),
                         workflow_instance_id.as_deref(),
+                        execution_coordinate.as_deref(),
                         pickup_now(),
                     )
                     .await
@@ -454,12 +459,15 @@ impl LocalTaskPickupWriter {
                 now,
                 response,
             } => {
+                let execution_coordinate =
+                    loop_execution_coordinate(request.loop_execution_context.as_ref());
                 let result = self
                     .repository
                     .commit_task_cancellation_fence(
                         &acknowledgement_identity,
                         &request.task_instance_id.to_string(),
                         &request.workflow_instance_id.to_string(),
+                        &execution_coordinate,
                         now,
                     )
                     .await
@@ -906,6 +914,15 @@ fn dispatch_key(payload: &[u8]) -> String {
     format!("task-dispatch-v1:{:x}", Sha256::digest(payload))
 }
 
+fn loop_execution_coordinate(context: Option<&LoopExecutionContext>) -> String {
+    context.map_or_else(String::new, |context| {
+        format!(
+            "{}:{}:{}",
+            context.loop_id, context.activation_id, context.iteration
+        )
+    })
+}
+
 fn local_claim(claim: TaskPickupClaim) -> LocalPickupClaim {
     LocalPickupClaim {
         dispatch_key: claim.dispatch_key,
@@ -992,6 +1009,9 @@ fn repository_cancellation_fence(fence: &LocalCancellationFence) -> TaskCancella
         acknowledgement_identity: fence.acknowledgement_identity.clone(),
         task_instance_id: fence.request.task_instance_id.to_string(),
         workflow_instance_id: fence.request.workflow_instance_id.to_string(),
+        execution_coordinate: loop_execution_coordinate(
+            fence.request.loop_execution_context.as_ref(),
+        ),
         dispatch_key: fence.dispatch_key.clone(),
         pickup_generation: fence.pickup_generation,
         owner: fence.owner.clone(),
@@ -1002,14 +1022,62 @@ fn repository_cancellation_fence(fence: &LocalCancellationFence) -> TaskCancella
 }
 
 fn cancellation_request(fence: &TaskCancellationFence) -> WriterResult<CancelRequest> {
+    let workflow_instance_id = fence
+        .workflow_instance_id
+        .parse()
+        .map_err(|error| format!("stored cancellation workflow identity is invalid: {error}"))?;
+    let task_instance_id = fence
+        .task_instance_id
+        .parse()
+        .map_err(|error| format!("stored cancellation task identity is invalid: {error}"))?;
+    let identity = fence
+        .acknowledgement_identity
+        .strip_prefix("cancel-task-ack-v1:")
+        .ok_or_else(|| "stored cancellation acknowledgement identity is invalid".to_owned())?;
+    let mut parts = identity.split(':');
+    let stored_workflow = parts
+        .next()
+        .ok_or_else(|| "stored cancellation acknowledgement identity is invalid".to_owned())?;
+    let stored_task = parts
+        .next()
+        .ok_or_else(|| "stored cancellation acknowledgement identity is invalid".to_owned())?;
+    if stored_workflow != fence.workflow_instance_id || stored_task != fence.task_instance_id {
+        return Err("stored cancellation acknowledgement identity conflicts with task".to_owned());
+    }
+    let loop_execution_context = match (parts.next(), parts.next(), parts.next()) {
+        (None, None, None) => None,
+        (Some(loop_id), Some(activation_id), Some(iteration)) => {
+            let iteration = iteration
+                .parse()
+                .ok()
+                .and_then(NonZeroU32::new)
+                .ok_or_else(|| "stored cancellation Loop iteration is invalid".to_owned())?;
+            Some(LoopExecutionContext {
+                loop_id: loop_id.parse().map_err(|error| {
+                    format!("stored cancellation loop identity is invalid: {error}")
+                })?,
+                activation_id: activation_id.parse().map_err(|error| {
+                    format!("stored cancellation activation identity is invalid: {error}")
+                })?,
+                iteration,
+            })
+        }
+        _ => {
+            return Err("stored cancellation acknowledgement identity is invalid".to_owned());
+        }
+    };
+    if parts.next().is_some() {
+        return Err("stored cancellation acknowledgement identity is invalid".to_owned());
+    }
+    if fence.execution_coordinate != loop_execution_coordinate(loop_execution_context.as_ref()) {
+        return Err(
+            "stored cancellation execution coordinate conflicts with acknowledgement".to_owned(),
+        );
+    }
     Ok(CancelRequest {
-        task_instance_id: fence
-            .task_instance_id
-            .parse()
-            .map_err(|error| format!("stored cancellation task identity is invalid: {error}"))?,
-        workflow_instance_id: fence.workflow_instance_id.parse().map_err(|error| {
-            format!("stored cancellation workflow identity is invalid: {error}")
-        })?,
+        task_instance_id,
+        workflow_instance_id,
+        loop_execution_context,
     })
 }
 
@@ -1196,6 +1264,8 @@ mod tests {
             originating_signal_id: None,
             gate_signal_ids: HashMap::new(),
             gate_signal_ids_ambient: HashSet::new(),
+            loop_execution_context: None,
+            active_loop_targets: Vec::new(),
         }
     }
 
@@ -1287,6 +1357,7 @@ mod tests {
         CancelRequest {
             task_instance_id: task.task_instance_id,
             workflow_instance_id: task.workflow_instance_id,
+            loop_execution_context: task.loop_execution_context,
         }
     }
 
@@ -2124,6 +2195,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_loop_execution_local_cancellation_fences_only_received_coordinate() {
+        let temp = TempDir::new().unwrap();
+        let repository = open_repository(&temp).await;
+        let runtime = WriterRuntime::normal(repository.clone());
+        let mut stale = valid_task();
+        let loop_id = new_pickup_identity();
+        let activation_id = new_pickup_identity();
+        stale.loop_execution_context = Some(LoopExecutionContext {
+            loop_id,
+            activation_id,
+            iteration: NonZeroU32::new(1).unwrap(),
+        });
+        stale.active_loop_targets = vec![tickr_executor::wire::ActiveLoopTarget {
+            name: "review".to_owned(),
+            loop_id,
+            activation_id,
+        }];
+        let mut replacement = stale.clone();
+        replacement.loop_execution_context = Some(LoopExecutionContext {
+            loop_id,
+            activation_id,
+            iteration: NonZeroU32::new(2).unwrap(),
+        });
+
+        let (stale_dispatch_key, stale_inserted) = runtime
+            .client
+            .stage_dispatch(&encode_dispatch(&stale))
+            .await
+            .unwrap();
+        let (replacement_dispatch_key, replacement_inserted) = runtime
+            .client
+            .stage_dispatch(&encode_dispatch(&replacement))
+            .await
+            .unwrap();
+        assert!(stale_inserted && replacement_inserted);
+        assert_ne!(stale_dispatch_key, replacement_dispatch_key);
+
+        let stale_request = cancel_request(&stale);
+        let stale_context = stale_request.loop_execution_context.unwrap();
+        let acknowledgement_identity = format!(
+            "cancel-task-ack-v1:{}:{}:{}:{}:{}",
+            stale_request.workflow_instance_id,
+            stale_request.task_instance_id,
+            stale_context.loop_id,
+            stale_context.activation_id,
+            stale_context.iteration
+        );
+        let fence = runtime
+            .client
+            .commit_cancellation_fence(&acknowledgement_identity, stale_request, pickup_now())
+            .await
+            .unwrap();
+        assert_eq!(
+            fence.dispatch_key.as_deref(),
+            Some(stale_dispatch_key.as_str())
+        );
+
+        let (replacement_claim, _) = claim_without_spawn(&runtime.client, &replacement).await;
+        assert_eq!(replacement_claim.dispatch_key, replacement_dispatch_key);
+
+        runtime.stop().await;
+    }
+
+    #[tokio::test]
     async fn cancellation_before_claim_fences_spawn_and_replays_ack_at_relay_boundary() {
         let temp = TempDir::new().unwrap();
         let repository = open_repository(&temp).await;
@@ -2175,11 +2310,7 @@ mod tests {
                 .cancellation_ack_forwarded
         );
 
-        let expected_ack = encode_cancel_ack(
-            task.task_instance_id,
-            task.workflow_instance_id,
-            KillOutcome::NoSuchTask,
-        );
+        let expected_ack = encode_cancel_ack(&cancel_request(&task), KillOutcome::NoSuchTask);
         let pending = runtime
             .client
             .next_cancellation_ack()
@@ -2358,11 +2489,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             pending.acknowledgement,
-            encode_cancel_ack(
-                task.task_instance_id,
-                task.workflow_instance_id,
-                KillOutcome::Killed,
-            )
+            encode_cancel_ack(&cancel_request(&task), KillOutcome::Killed)
         );
         runtime.stop().await;
     }
@@ -2497,11 +2624,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             acknowledgement.acknowledgement,
-            encode_cancel_ack(
-                task.task_instance_id,
-                task.workflow_instance_id,
-                KillOutcome::NoSuchTask,
-            )
+            encode_cancel_ack(&cancel_request(&task), KillOutcome::NoSuchTask)
         );
         restart.stop().await;
     }

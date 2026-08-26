@@ -27,6 +27,7 @@ use std::collections::BTreeMap;
 use tickr_ctx::envelope::{Envelope, Producer};
 use tickr_ctx::scope::sanitize_segment;
 use tickr_migrations::backend::WriterRepositoryBundle;
+use tickr_proto::coord::loop_control_output_name;
 use tickr_proto::task as tc;
 use tickr_proto::workflow::{RoutingValue, RoutingVarDecl};
 use uuid::Uuid;
@@ -67,6 +68,11 @@ pub enum EnrichmentError {
         task_id: Uuid,
         fault: DroppedDeclared,
     },
+    /// Typed Loop command could not be read or validated. The relay must not
+    /// forward a completion stripped of control; delayed redelivery preserves
+    /// the source event until the enrichment source is readable.
+    #[error("task {task_id}: Loop control enrichment failed closed: {message}")]
+    LoopControl { task_id: Uuid, message: String },
     /// Any other enrichment failure (emitted-bag read). The caller surfaces
     /// it loudly and forwards the un-enriched event, so a task completion is
     /// never dropped on a routing-variable bug.
@@ -150,31 +156,92 @@ pub async fn enrich_completed_task_event(
         return Ok(());
     }
 
-    // Identity rides the wire as UUID strings; parse the ids the enrichment
-    // looks up. A malformed id is a conductor-internal fault — surface it
-    // loudly and forward un-enriched rather than dropping the completion.
+    // Identity rides wire as UUID strings; parse only the ids enrichment
+    // looks up. A malformed id is a conductor-internal fault.
     let task_id = Uuid::parse_str(&event.task_id).context("task event task_id")?;
     let workflow_instance_id =
         Uuid::parse_str(&event.workflow_instance_id).context("task event workflow_instance_id")?;
     let task_instance_id =
         Uuid::parse_str(&event.task_instance_id).context("task event task_instance_id")?;
 
-    let declared = load_declared_specs(repositories, task_id).await?;
-    if declared.is_empty() {
-        // The task legitimately declares no routing variables → nothing to
-        // enrich; the bare event forwards unchanged.
-        return Ok(());
+    if let Some(Kind::Completed(completed)) = &event.kind {
+        if completed.loop_control.is_some() {
+            return Err(EnrichmentError::LoopControl {
+                task_id,
+                message: "executor supplied Loop control before conductor enrichment".to_owned(),
+            });
+        }
     }
 
-    let emitted = read_emitted_outputs(nats, workflow_instance_id, task_instance_id).await?;
+    let declared = load_declared_specs(repositories, task_id).await?;
+    let legacy_loop_id = if event.loop_execution_context.is_some() {
+        let workflow_id = Uuid::parse_str(&event.workflow_id).context("task event workflow_id")?;
+        load_legacy_control_loop_id(repositories, workflow_id, task_id).await?
+    } else {
+        None
+    };
+    let needs_emitted_bag = !declared.is_empty() || legacy_loop_id.is_some();
+    let mut emitted = if needs_emitted_bag {
+        read_emitted_outputs(nats, workflow_instance_id, task_instance_id).await?
+    } else {
+        BTreeMap::new()
+    };
 
+    let legacy_control = if let Some(loop_id) = legacy_loop_id.as_deref() {
+        let command = translate_legacy_loop_control(
+            &mut emitted,
+            task_instance_id,
+            loop_id,
+            event.loop_execution_context.as_ref(),
+        )
+        .map_err(|error| EnrichmentError::LoopControl {
+            task_id,
+            message: format!("{error:#}"),
+        })?;
+        if command.is_some() {
+            tracing::warn!(
+                workflow_instance_id = %workflow_instance_id,
+                task_id = %task_id,
+                loop_id,
+                "legacy `loop_control` output translated to typed Loop control; output is deprecated"
+            );
+        }
+        command
+    } else {
+        None
+    };
+
+    let declared_for_routing: Vec<RoutingVarDecl> = if legacy_loop_id.is_some() {
+        declared
+            .into_iter()
+            .filter(|variable| variable.name != "loop_control")
+            .collect()
+    } else {
+        declared
+    };
+    if !declared_for_routing.is_empty() {
+        if let Some(Kind::Completed(completed)) = &mut event.kind {
+            let mut routing_variables = BTreeMap::new();
+            stamp_routing_variables(&declared_for_routing, emitted, &mut routing_variables)
+                .map_err(|fault| EnrichmentError::SplitStageDrop { task_id, fault })?;
+            completed.routing_variables = routing_variables.into_iter().collect();
+        }
+    }
+
+    let typed_control = read_loop_control_output(nats, workflow_instance_id, task_instance_id)
+        .await
+        .map_err(|error| EnrichmentError::LoopControl {
+            task_id,
+            message: format!("{error:#}"),
+        })?;
+    if typed_control.is_some() && legacy_control.is_some() {
+        return Err(EnrichmentError::LoopControl {
+            task_id,
+            message: "task emitted both typed and deprecated legacy Loop control".to_owned(),
+        });
+    }
     if let Some(Kind::Completed(completed)) = &mut event.kind {
-        // Stamp on the conductor's scalar routing value, then project onto the
-        // published proto value model the wire event carries.
-        let mut routing_variables = BTreeMap::new();
-        stamp_routing_variables(&declared, emitted, &mut routing_variables)
-            .map_err(|fault| EnrichmentError::SplitStageDrop { task_id, fault })?;
-        completed.routing_variables = routing_variables.into_iter().map(|(k, v)| (k, v)).collect();
+        completed.loop_control = typed_control.or(legacy_control);
     }
     Ok(())
 }
@@ -204,6 +271,136 @@ async fn load_declared_specs(
         Some(specs) => Ok(specs),
         None => Err(EnrichmentError::LookupIntegrity { task_id, rows: 0 }),
     }
+}
+
+async fn load_legacy_control_loop_id(
+    repositories: &WriterRepositoryBundle,
+    workflow_id: Uuid,
+    task_id: Uuid,
+) -> Result<Option<String>, EnrichmentError> {
+    let definition = repositories
+        .live_workflow_definition(workflow_id)
+        .await
+        .map_err(|error| EnrichmentError::LoopControl {
+            task_id,
+            message: format!("read compatibility Workflow definition: {error}"),
+        })?;
+    let Some(definition) = definition else {
+        return Ok(None);
+    };
+
+    let task_id = task_id.to_string();
+    let mut matches = definition
+        .loop_regions
+        .iter()
+        .filter(|region| region.legacy_control_task_id.as_deref() == Some(task_id.as_str()));
+    let Some(region) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.next().is_some() {
+        return Err(EnrichmentError::LoopControl {
+            task_id: Uuid::parse_str(&task_id).expect("task id was a UUID"),
+            message: "compatibility Task resolves to more than one Loop region".to_owned(),
+        });
+    }
+    Ok(Some(region.loop_id.clone()))
+}
+
+fn translate_legacy_loop_control(
+    emitted: &mut BTreeMap<String, Value>,
+    task_instance_id: Uuid,
+    loop_id: &str,
+    execution_context: Option<&tc::LoopExecutionContext>,
+) -> Result<Option<tc::LoopControlCommand>> {
+    let Some(value) = emitted.remove("loop_control") else {
+        return Ok(None);
+    };
+    let value = value
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("legacy `loop_control` output must be a string"))?;
+    let outcome = match value {
+        "continue" => tc::LoopControlOutcome::Continue,
+        "done" => tc::LoopControlOutcome::Done,
+        "fail" => tc::LoopControlOutcome::Fail,
+        other => {
+            return Err(anyhow::anyhow!(
+                "legacy `loop_control` output `{other}` is not continue, done, or fail"
+            ));
+        }
+    };
+    let context = execution_context.ok_or_else(|| {
+        anyhow::anyhow!("legacy Loop control requires the completing turn's execution context")
+    })?;
+    if context.loop_id != loop_id {
+        return Err(anyhow::anyhow!(
+            "legacy control Task expected Loop `{loop_id}` but turn belongs to `{}`",
+            context.loop_id
+        ));
+    }
+    Uuid::parse_str(loop_id).context("legacy Loop id")?;
+    Uuid::parse_str(&context.activation_id).context("legacy Loop activation id")?;
+
+    Ok(Some(tc::LoopControlCommand {
+        command_id: Uuid::new_v5(&task_instance_id, b"legacy-loop-control").to_string(),
+        outcome: outcome as i32,
+        loop_id: loop_id.to_owned(),
+        expected_activation_id: context.activation_id.clone(),
+    }))
+}
+
+fn decode_loop_control_output(
+    bytes: &[u8],
+    task_instance_id: Uuid,
+) -> Result<tc::LoopControlCommand> {
+    let envelope: Envelope =
+        serde_json::from_slice(bytes).context("decode Loop control ctx envelope")?;
+    let producer_id = task_instance_id.to_string();
+    match &envelope.producer {
+        Producer::Task { task_id, .. } if task_id == &producer_id => {}
+        producer => {
+            return Err(anyhow::anyhow!(
+                "Loop control producer {producer:?} does not match completing task {producer_id}"
+            ));
+        }
+    }
+    let command: tc::LoopControlCommand =
+        serde_json::from_value(envelope.value).context("decode typed Loop control command")?;
+    Uuid::parse_str(&command.command_id).context("Loop control command_id")?;
+    Uuid::parse_str(&command.loop_id).context("Loop control loop_id")?;
+    Uuid::parse_str(&command.expected_activation_id)
+        .context("Loop control expected_activation_id")?;
+    match tc::LoopControlOutcome::try_from(command.outcome)
+        .context("Loop control outcome discriminant")?
+    {
+        tc::LoopControlOutcome::Unspecified => {
+            return Err(anyhow::anyhow!("Loop control outcome is unspecified"));
+        }
+        tc::LoopControlOutcome::Continue
+        | tc::LoopControlOutcome::Done
+        | tc::LoopControlOutcome::Fail
+        | tc::LoopControlOutcome::Cancel => {}
+    }
+    Ok(command)
+}
+
+async fn read_loop_control_output(
+    nats: &NatsClient,
+    run_id: Uuid,
+    task_instance_id: Uuid,
+) -> Result<Option<tc::LoopControlCommand>> {
+    let js = jetstream::new(nats.clone());
+    let bucket = tickr_ctx::scope::bucket_for_namespace(DEFAULT_CTX_NAMESPACE);
+    let kv = match js.get_key_value(&bucket).await {
+        Ok(kv) => kv,
+        // A task that never used tickr-ctx has no bucket and no command.
+        Err(_) => return Ok(None),
+    };
+    let output_name = loop_control_output_name(&task_instance_id.to_string());
+    let key = format!("{}/{}", sanitize_segment(&run_id.to_string()), output_name);
+    let Some(bytes) = kv.get(&key).await.context("read Loop control output")? else {
+        return Ok(None);
+    };
+    decode_loop_control_output(&bytes, task_instance_id).map(Some)
 }
 
 /// Read the completing task's reserved self-patch output
@@ -451,5 +648,140 @@ mod tests {
             declared,
             vec![spec("loop_control", Some("string")), spec("decision", None)]
         );
+    }
+
+    #[test]
+    fn loop_control_enrichment_decodes_one_typed_command_from_completing_task() {
+        let task_instance_id = Uuid::new_v4();
+        let command = tc::LoopControlCommand {
+            command_id: Uuid::new_v4().to_string(),
+            outcome: tc::LoopControlOutcome::Done as i32,
+            loop_id: Uuid::new_v4().to_string(),
+            expected_activation_id: Uuid::new_v4().to_string(),
+        };
+        let envelope = Envelope::new(
+            "json",
+            serde_json::to_value(&command).unwrap(),
+            false,
+            Producer::Task {
+                task_id: task_instance_id.to_string(),
+                task_name: "judge".to_owned(),
+            },
+        );
+        let decoded =
+            decode_loop_control_output(&serde_json::to_vec(&envelope).unwrap(), task_instance_id)
+                .unwrap();
+        assert_eq!(decoded, command);
+    }
+
+    #[test]
+    fn loop_control_enrichment_fails_closed_on_wrong_producer_or_untyped_outcome() {
+        let task_instance_id = Uuid::new_v4();
+        let command = tc::LoopControlCommand {
+            command_id: Uuid::new_v4().to_string(),
+            outcome: tc::LoopControlOutcome::Unspecified as i32,
+            loop_id: Uuid::new_v4().to_string(),
+            expected_activation_id: Uuid::new_v4().to_string(),
+        };
+        let wrong_producer = Envelope::new(
+            "json",
+            serde_json::to_value(&command).unwrap(),
+            false,
+            Producer::Task {
+                task_id: Uuid::new_v4().to_string(),
+                task_name: "other".to_owned(),
+            },
+        );
+        let error = decode_loop_control_output(
+            &serde_json::to_vec(&wrong_producer).unwrap(),
+            task_instance_id,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("does not match completing task"));
+
+        let matching_producer = Envelope::new(
+            "json",
+            serde_json::to_value(command).unwrap(),
+            false,
+            Producer::Task {
+                task_id: task_instance_id.to_string(),
+                task_name: "judge".to_owned(),
+            },
+        );
+        let error = decode_loop_control_output(
+            &serde_json::to_vec(&matching_producer).unwrap(),
+            task_instance_id,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("outcome is unspecified"));
+    }
+
+    #[test]
+    fn legacy_loop_control_translation_maps_only_resolved_output_and_removes_routing_value() {
+        let task_instance_id = Uuid::new_v4();
+        let loop_id = Uuid::new_v4().to_string();
+        let activation_id = Uuid::new_v4().to_string();
+        let context = tc::LoopExecutionContext {
+            loop_id: loop_id.clone(),
+            activation_id: activation_id.clone(),
+            iteration: 2,
+        };
+        let mut emitted = bag(&[
+            ("loop_control", Value::String("done".to_owned())),
+            ("decision", Value::String("approved".to_owned())),
+        ]);
+
+        let command =
+            translate_legacy_loop_control(&mut emitted, task_instance_id, &loop_id, Some(&context))
+                .unwrap()
+                .expect("legacy output translates");
+
+        assert_eq!(command.outcome, tc::LoopControlOutcome::Done as i32);
+        assert_eq!(command.loop_id, loop_id);
+        assert_eq!(command.expected_activation_id, activation_id);
+        assert_eq!(
+            command.command_id,
+            Uuid::new_v5(&task_instance_id, b"legacy-loop-control").to_string()
+        );
+        assert!(!emitted.contains_key("loop_control"));
+        assert_eq!(
+            emitted.get("decision"),
+            Some(&Value::String("approved".to_owned()))
+        );
+    }
+
+    #[test]
+    fn legacy_loop_control_translation_rejects_wrong_loop_and_unconvertible_value() {
+        let task_instance_id = Uuid::new_v4();
+        let loop_id = Uuid::new_v4().to_string();
+        let context = tc::LoopExecutionContext {
+            loop_id: Uuid::new_v4().to_string(),
+            activation_id: Uuid::new_v4().to_string(),
+            iteration: 1,
+        };
+        let mut wrong_loop = bag(&[("loop_control", Value::String("continue".to_owned()))]);
+        let error = translate_legacy_loop_control(
+            &mut wrong_loop,
+            task_instance_id,
+            &loop_id,
+            Some(&context),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("turn belongs"));
+
+        let mut invalid = bag(&[("loop_control", Value::String("cancel".to_owned()))]);
+        let matching_context = tc::LoopExecutionContext {
+            loop_id: loop_id.clone(),
+            activation_id: Uuid::new_v4().to_string(),
+            iteration: 1,
+        };
+        let error = translate_legacy_loop_control(
+            &mut invalid,
+            task_instance_id,
+            &loop_id,
+            Some(&matching_context),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("not continue, done, or fail"));
     }
 }

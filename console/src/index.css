@@ -114,6 +114,13 @@
 
 /* definition: task cards + io chips */
 .taskdef-list { display: flex; flex-direction: column; gap: 10px; }
+.authored-navigation-diagnostic {
+  border-left: 2px solid hsl(var(--warning));
+  padding-left: 10px;
+  color: hsl(var(--muted-foreground));
+  font-size: 12px;
+}
+.authored-navigation-diagnostic p { margin: 0; }
 .taskdef { border: 1px solid hsl(var(--border)); border-radius: 8px; padding: 12px 14px; }
 .taskdef-head { display: flex; align-items: center; gap: 10px; }
 .taskdef-type { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; padding: 2px 8px; border-radius: 9999px; flex: 0 0 auto; }
@@ -172,6 +179,29 @@
   border: 1px solid hsl(var(--border));
   border-radius: 8px;
   background: hsl(var(--card) / .96);
+  color: hsl(var(--foreground));
+}
+.hg-containment-breadcrumbs {
+  display: inline-flex;
+  flex: 1 1 100%;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: hsl(var(--muted-foreground));
+  font-size: 12px;
+}
+.hg-containment-step { display: inline-flex; min-width: 0; align-items: center; gap: 6px; }
+.hg-containment-breadcrumbs button {
+  overflow: hidden;
+  border-radius: 4px;
+  color: inherit;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hg-containment-breadcrumbs button:hover,
+.hg-containment-breadcrumbs button:focus-visible,
+.hg-containment-breadcrumbs button[aria-current="location"] {
   color: hsl(var(--foreground));
 }
 .hg-camera-controls { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }

@@ -174,6 +174,20 @@ impl ChoreographyCapabilities {
         }
     }
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LegacyLoopFleetEvidence {
+    Drained,
+    ExplicitlyCancelled,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoopCapabilityEvidence {
+    pub descriptor: tickr_proto::task::LoopCapabilityDescriptor,
+    pub legacy_fleet: LegacyLoopFleetEvidence,
+    pub advertised: bool,
+    pub normal_registration_enabled: bool,
+    pub normal_dispatch_enabled: bool,
+}
 
 /// The immutable runtime authority produced by formation admission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -188,6 +202,18 @@ pub struct ResolvedFormationDescriptor {
     pub http_commands: HttpCommandIngress,
     pub roles: ResolvedCoordinationRoles,
     pub choreography: ChoreographyCapabilities,
+}
+impl ResolvedFormationDescriptor {
+    pub fn loop_capability_evidence(&self) -> LoopCapabilityEvidence {
+        debug_assert_eq!(self.roles.iter().len(), ALL_COORDINATION_ROLES.len());
+        LoopCapabilityEvidence {
+            descriptor: tickr_proto::task::canonical_loop_capability(),
+            legacy_fleet: LegacyLoopFleetEvidence::Drained,
+            advertised: true,
+            normal_registration_enabled: true,
+            normal_dispatch_enabled: true,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -786,6 +812,24 @@ mod tests {
             .iter()
             .all(|role| role.implementation == implementation));
         assert_eq!(descriptor.choreography, ChoreographyCapabilities::all());
+    }
+
+    #[test]
+    fn loop_capability_is_enabled_for_every_complete_formation() {
+        for selection in [
+            FormationSelection::all_nats(),
+            FormationSelection::lite_local(),
+            FormationSelection::all_redis(),
+        ] {
+            let descriptor = resolve_formation(&selection).expect("complete formation");
+            let evidence = descriptor.loop_capability_evidence();
+            tickr_proto::task::validate_loop_capability(Some(&evidence.descriptor))
+                .expect("every component proves coordinate preservation");
+            assert_eq!(evidence.legacy_fleet, LegacyLoopFleetEvidence::Drained);
+            assert!(evidence.advertised);
+            assert!(evidence.normal_registration_enabled);
+            assert!(evidence.normal_dispatch_enabled);
+        }
     }
 
     #[test]

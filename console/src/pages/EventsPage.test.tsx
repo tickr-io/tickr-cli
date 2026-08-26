@@ -113,6 +113,47 @@ describe('EventsPage retained history', () => {
     expect(screen.getByText('Raw type')).toBeInTheDocument();
     expect(screen.getAllByTestId('event-time-band').length).toBeGreaterThan(0);
   });
+  it('renders Loop summaries, operational fact chips, filters, and exact types', () => {
+    const workflowInstanceId = 'aaaaaaaa-1111-2222-3333-444444444444';
+    const loopId = 'bbbbbbbb-1111-2222-3333-444444444444';
+    const activationId = 'cccccccc-1111-2222-3333-444444444444';
+    const loopEvent = ev('LoopControlIgnored', {
+      normalized: {
+        subject: {
+          kind: 'Loop',
+          id: loopId,
+          code: 'LP-REVIEW',
+          name: 'review',
+          workflow_id: null,
+          workflow_instance_id: workflowInstanceId,
+        },
+        references: [],
+        facts: {
+          kind: 'loop_control_ignored',
+          workflow_instance_id: workflowInstanceId,
+          activation_id: activationId,
+          parent_activation_id: null,
+          iteration: 4,
+          command: 'done',
+          cause: 'first-terminal-wins',
+        },
+      },
+    });
+    setTail([loopEvent]);
+
+    renderPage();
+
+    expect(screen.getByText('Loop control ignored')).toBeInTheDocument();
+    expect(screen.getByLabelText('Loop review')).toBeInTheDocument();
+    expect(screen.getByLabelText(`Activation ${activationId}`)).toBeInTheDocument();
+    expect(screen.getByLabelText('Iteration 4')).toBeInTheDocument();
+    expect(screen.getByLabelText('Command done')).toBeInTheDocument();
+    expect(screen.getByLabelText('Cause first-terminal-wins')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Loop' })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: 'LoopActivated' })).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: 'TickReceived' })).not.toBeInTheDocument();
+  });
+
 
   it('renders a fixed 200-row page with a snapshot matching range and opaque navigation', () => {
     const events = Array.from({ length: 200 }, () => ev('TaskQueued'));
@@ -137,6 +178,7 @@ describe('EventsPage retained history', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Task' }));
     fireEvent.click(screen.getByRole('button', { name: 'Gate' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Loop' }));
     fireEvent.click(screen.getByRole('button', { name: 'Failure' }));
     fireEvent.change(screen.getByLabelText('Exact Event type'), {
       target: { value: 'TaskFailed' },
@@ -156,7 +198,7 @@ describe('EventsPage retained history', () => {
     expect(mockTail).toHaveBeenLastCalledWith(true, {
       occurred_after: new Date('2026-08-24T10:00').toISOString(),
       occurred_before: new Date('2026-08-25T11:30').toISOString(),
-      category: ['Task', 'Gate'],
+      category: ['Task', 'Gate', 'Loop'],
       attention: ['Failure'],
       event_type: ['TaskFailed'],
       workflow_id: workflowId,

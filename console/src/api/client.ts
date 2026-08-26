@@ -11,6 +11,12 @@ export type AvailableVersion = components['schemas']['AvailableVersion'];
 export type Trigger = components['schemas']['Trigger'];
 export type WorkflowInstance = components['schemas']['WorkflowInstance'];
 export type InstanceSnapshot = components['schemas']['InstanceSnapshot'];
+export type LoopHistory = components['schemas']['LoopHistory'];
+export type LoopHistoryPage = components['schemas']['LoopHistoryPage'];
+export type LoopActivationSummary = components['schemas']['LoopActivationSummaryDoc'];
+export type LoopTurnRecord = components['schemas']['LoopTurnRecordDoc'];
+export type IgnoredLoopExecutionEvent =
+  components['schemas']['IgnoredLoopExecutionEventDoc'];
 export type AppliedPatchView = components['schemas']['AppliedPatchView'];
 export type PatchOpView = components['schemas']['PatchOpView'];
 export type PatchSource = components['schemas']['PatchSource'];

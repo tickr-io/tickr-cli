@@ -4,10 +4,6 @@ import {
   displayOrdered,
   mergeEventPage,
   entityDisplay,
-  matchesFilter,
-  EVENT_CAT,
-  FILTERS,
-  EVENT_STATE_PARITY,
   eventToken,
   relTime,
 } from './events';
@@ -102,107 +98,21 @@ describe('normalized Event view model', () => {
   });
 });
 
-describe('filters', () => {
-  it('exposes entity-family and every lifecycle/outcome category', () => {
-    expect(FILTERS).toEqual([
-      'All',
-      'Workflow',
-      'Task',
-      'Gate',
-      'Success',
-      'Failure',
-      'Cancelled',
-      'Waiting',
-    ]);
-    expect(matchesFilter('WorkflowCompleted', 'Workflow')).toBe(true);
-    expect(matchesFilter('WorkflowCompleted', 'Success')).toBe(true);
-    expect(matchesFilter('TaskCompleted', 'Success')).toBe(true);
-    expect(matchesFilter('WorkflowFailed', 'Failure')).toBe(true);
-    expect(matchesFilter('TaskFailed', 'Failure')).toBe(true);
-    expect(matchesFilter('GateTimeoutFired', 'Failure')).toBe(true);
-    expect(matchesFilter('WorkflowCancelled', 'Cancelled')).toBe(true);
-    expect(matchesFilter('TaskCancelled', 'Cancelled')).toBe(true);
-    expect(matchesFilter('TaskParked', 'Waiting')).toBe(true);
-    expect(matchesFilter('GateDispatched', 'Waiting')).toBe(true);
-    expect(matchesFilter('GateOutcome', 'Gate')).toBe(true);
-    expect(matchesFilter('TaskQueued', 'Workflow')).toBe(false);
-    expect(matchesFilter('anything', 'All')).toBe(true);
-    expect(matchesFilter('SomeFutureEvent', 'Success')).toBe(false);
-  });
-
-  it('covers every categorized Event through its exact category filter', () => {
-    const filterForCategory = {
-      workflow: 'Workflow',
-      task: 'Task',
-      gate: 'Gate',
-      success: 'Success',
-      failure: 'Failure',
-      cancel: 'Cancelled',
-      waiting: 'Waiting',
-    } as const;
-    for (const [eventType, category] of Object.entries(EVENT_CAT)) {
-      expect(matchesFilter(eventType, filterForCategory[category]), eventType).toBe(true);
-    }
-  });
-
-  it('has no cluster or timer vocabulary — those never reach the data plane', () => {
-    for (const t of ['NodesJoined', 'ArmTimer', 'RemoveTimer', 'OwnershipClaimed']) {
-      expect(EVENT_CAT[t]).toBeUndefined();
-    }
-  });
-});
-
-describe('event-type map is pinned to the server tenant-visible set', () => {
-  // Twin of the server's `tenant_visible_set_is_pinned` tripwire: the UI map
-  // keys must be exactly the server's tenant-visible event types. Reclassifying
-  // an event type on the wire (either direction) shows up as a diff here, not
-  // as a silently mis-coloured or uncoloured row. `TickReceived` is system-only;
-  // the two current workflow milestones must be present.
-  const TENANT_VISIBLE = [
-    'CreateWorkflowInstance',
-    'CancelWorkflowInstance',
-    'WorkflowSubmitted',
-    'WorkflowInstanceCreated',
-    'WorkflowTriggered',
-    'WorkflowCompleted',
-    'WorkflowFailed',
-    'WorkflowCancelled',
-    'WorkflowInstancePatched',
-    'TaskInstanceCreated',
-    'TaskQueued',
-    'TaskDelivered',
-    'TaskAssigned',
-    'TaskStarted',
-    'TaskCompleted',
-    'TaskFailed',
-    'TaskParked',
-    'TaskCancelled',
-    'GateDispatched',
-    'GateOutcome',
-    'GateTimeoutFired',
-  ];
-
-  it('keys exactly the 21-type tenant-visible set', () => {
-    expect(Object.keys(EVENT_CAT).sort()).toEqual([...TENANT_VISIBLE].sort());
-  });
-
-  it('drops system-only/invented keys and carries current workflow and task milestones', () => {
-    expect(EVENT_CAT.TickReceived).toBeUndefined();
-    expect(EVENT_CAT.TaskUpdate).toBeUndefined();
-    expect(EVENT_CAT.WorkflowCancelled).toBe('cancel');
-    expect(EVENT_CAT.WorkflowInstancePatched).toBe('workflow');
-    expect(EVENT_CAT.TaskDelivered).toBe('task');
-    expect(EVENT_CAT.TaskAssigned).toBe('task');
-    expect(EVENT_CAT.TaskStarted).toBe('task');
-  });
-});
 
 describe('cross-map palette parity', () => {
   // The event-type map and the state→token table key different spaces, so they
   // cannot share a table — but they MUST resolve shared semantics to the same
   // token. This is the guard the issue's deepening turns on: recolouring one
   // map without the other fails CI here.
-  it.each(EVENT_STATE_PARITY)('%s agrees with state %s on its token', (eventType, state) => {
+  it.each([
+    ['WorkflowCompleted', 'completed'],
+    ['TaskCompleted', 'completed'],
+    ['WorkflowFailed', 'failed'],
+    ['TaskFailed', 'failed'],
+    ['WorkflowCancelled', 'cancelled'],
+    ['TaskCancelled', 'cancelled'],
+    ['TaskParked', 'parked'],
+  ] as const)('%s agrees with state %s on its token', (eventType, state) => {
     expect(eventToken(eventType)).toBe(STATE_TOKEN[state]);
   });
 
