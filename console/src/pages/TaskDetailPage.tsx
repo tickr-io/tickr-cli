@@ -295,7 +295,9 @@ export function TaskDetailPage() {
   // cascade-Cancelled sibling is excluded); it fires `resume_from: [node_id]`.
   const navigate = useNavigate();
   const replayRun = useReplayRun(instanceId);
-  const [replayResult, setReplayResult] = useState<ReplayResult | null>(null);
+  const [replayResult, setReplayResult] = useState<
+    Extract<ReplayResult, { status: 'accepted' }> | null
+  >(null);
   const canResume =
     !!inst.data && !!taskInstance && canResumeFromTask(inst.data, taskInstance.task_id);
   const onResume = () => {
@@ -308,7 +310,7 @@ export function TaskDetailPage() {
           // A doom enumeration means a sibling failure's subtree stays blocked —
           // surface it as a confirmation with a link to the replay, rather than
           // silently navigating away. No doomed nodes → open the replay directly.
-          if (res.doomed && res.doomed.length > 0) {
+        if (res.status === 'accepted' && res.doomed.length > 0) {
             setReplayResult(res);
           } else {
             navigate(`/workflows/${workflowId}/instances/${res.replay_instance_id}`);

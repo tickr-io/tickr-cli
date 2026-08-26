@@ -306,6 +306,7 @@ pub struct PatchSettlementDiscrepancy {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PatchStatusRow {
     pub patch_id: Uuid,
+    pub patch_key: Uuid,
     pub workflow_instance_id: Uuid,
     pub status: PatchLifecycleStatus,
     pub outcome: Option<String>,
@@ -2205,6 +2206,7 @@ async fn patch_status_postgres(
     type Row = (
         Uuid,
         Uuid,
+        Uuid,
         String,
         Option<String>,
         Option<String>,
@@ -2212,16 +2214,26 @@ async fn patch_status_postgres(
         DateTime<Utc>,
     );
     let row: Option<Row> = sqlx::query_as(
-        "SELECT patch_id, workflow_instance_id, status, outcome, reason, applied_version, updated_at FROM workflow_patches WHERE patch_id = $1",
+        "SELECT patch_id, patch_key, workflow_instance_id, status, outcome, reason, applied_version, updated_at FROM workflow_patches WHERE patch_id = $1",
     )
     .bind(patch_id)
     .fetch_optional(pool)
     .await
     .map_err(repository_sqlx_error)?;
     row.map(
-        |(patch_id, workflow_instance_id, status, outcome, reason, applied_version, updated_at)| {
+        |(
+            patch_id,
+            patch_key,
+            workflow_instance_id,
+            status,
+            outcome,
+            reason,
+            applied_version,
+            updated_at,
+        )| {
             Ok(PatchStatusRow {
                 patch_id,
+                patch_key,
                 workflow_instance_id,
                 status: PatchLifecycleStatus::from_stored(&status)?,
                 outcome,
@@ -2242,22 +2254,33 @@ async fn patch_status_sqlite(
         String,
         String,
         String,
+        String,
         Option<String>,
         Option<String>,
         Option<i64>,
         i64,
     );
     let row: Option<Row> = sqlx::query_as(
-        "SELECT patch_id, workflow_instance_id, status, outcome, reason, applied_version, updated_at FROM workflow_patches WHERE patch_id = ?1",
+        "SELECT patch_id, patch_key, workflow_instance_id, status, outcome, reason, applied_version, updated_at FROM workflow_patches WHERE patch_id = ?1",
     )
     .bind(encode_uuid(patch_id))
     .fetch_optional(pool)
     .await
     .map_err(repository_sqlx_error)?;
     row.map(
-        |(patch_id, workflow_instance_id, status, outcome, reason, applied_version, updated_at)| {
+        |(
+            patch_id,
+            patch_key,
+            workflow_instance_id,
+            status,
+            outcome,
+            reason,
+            applied_version,
+            updated_at,
+        )| {
             Ok(PatchStatusRow {
                 patch_id: decode_uuid(&patch_id).map_err(corrupt_value)?,
+                patch_key: decode_uuid(&patch_key).map_err(corrupt_value)?,
                 workflow_instance_id: decode_uuid(&workflow_instance_id).map_err(corrupt_value)?,
                 status: PatchLifecycleStatus::from_stored(&status)?,
                 outcome,
@@ -3224,6 +3247,15 @@ mod tests {
                 .unwrap()
                 .status,
             PatchLifecycleStatus::Submitted
+        );
+        assert_eq!(
+            reopened_reader
+                .patch_status(external_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .patch_key,
+            patch_key(external_instance, external_id)
         );
 
         corrupt_read_values(&reopened_writer, external_id, self_id).await;

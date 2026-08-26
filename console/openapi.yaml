@@ -2762,10 +2762,13 @@ components:
       properties:
         patch_id:
           type: string
+        patch_key:
+          type: string
         status:
           $ref: '#/components/schemas/PatchAcceptedStatus'
       required:
       - patch_id
+      - patch_key
       - status
       type: object
     PatchAcceptedStatus:
@@ -2873,6 +2876,9 @@ components:
         patch_id:
           format: uuid
           type: string
+        patch_key:
+          format: uuid
+          type: string
         reason:
           type:
           - string
@@ -2890,6 +2896,7 @@ components:
       - applied_version
       - outcome
       - patch_id
+      - patch_key
       - reason
       - status
       - updated_at
@@ -2990,6 +2997,45 @@ components:
       - NoOp
       - Refreshed
       type: string
+    ReplayAcceptedResponse:
+      properties:
+        doomed:
+          items:
+            type: string
+          type: array
+        replay_instance_code:
+          type: string
+        replay_instance_id:
+          type: string
+        status:
+          $ref: '#/components/schemas/ReplayAcceptedStatus'
+      required:
+      - replay_instance_id
+      - replay_instance_code
+      - status
+      - doomed
+      type: object
+    ReplayAcceptedStatus:
+      enum:
+      - accepted
+      type: string
+    ReplayDeduplicatedResponse:
+      properties:
+        replay_instance_code:
+          type: string
+        replay_instance_id:
+          type: string
+        status:
+          $ref: '#/components/schemas/ReplayDeduplicatedStatus'
+      required:
+      - replay_instance_id
+      - replay_instance_code
+      - status
+      type: object
+    ReplayDeduplicatedStatus:
+      enum:
+      - deduplicated
+      type: string
     ReplayRequest:
       description: Public API contract.
       properties:
@@ -3011,25 +3057,6 @@ components:
           items:
             type: string
           type: array
-      type: object
-    ReplayResult:
-      properties:
-        deduplicated:
-          type:
-          - boolean
-          - 'null'
-        doomed:
-          items:
-            type: string
-          type: array
-        replay_instance_code:
-          type: string
-        replay_instance_id:
-          type: string
-      required:
-      - replay_instance_id
-      - replay_instance_code
-      - doomed
       type: object
     ReplayRow:
       description: Public API contract.
@@ -3068,6 +3095,26 @@ components:
       - shadowed_keys
       - created_at
       type: object
+    ReplayVersionUnresolvableResponse:
+      properties:
+        error:
+          type: string
+        replay_instance_code:
+          type: string
+        replay_instance_id:
+          type: string
+        status:
+          $ref: '#/components/schemas/ReplayVersionUnresolvableStatus'
+      required:
+      - replay_instance_id
+      - replay_instance_code
+      - status
+      - error
+      type: object
+    ReplayVersionUnresolvableStatus:
+      enum:
+      - version_unresolvable
+      type: string
     RoutingValueView:
       properties:
         kind:
@@ -4135,6 +4182,14 @@ paths:
         required: true
         schema:
           type: string
+      - description: Public API contract.
+        in: header
+        name: Idempotency-Key
+        required: true
+        schema:
+          maxLength: 200
+          minLength: 1
+          type: string
       responses:
         '200':
           content:
@@ -4835,13 +4890,21 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ReplayResult'
+                $ref: '#/components/schemas/ReplayDeduplicatedResponse'
           description: Public API contract.
         '202':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReplayAcceptedResponse'
           description: Public API contract.
         '400':
           description: Public API contract.
         '404':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReplayVersionUnresolvableResponse'
           description: Public API contract.
         '408':
           description: Public API contract.
@@ -4921,6 +4984,12 @@ paths:
       description: Public API contract.
       operationId: cancel_task_handler
       parameters:
+      - description: Public API contract.
+        in: header
+        name: Idempotency-Key
+        required: false
+        schema:
+          type: string
       - in: path
         name: id
         required: true
@@ -4954,7 +5023,7 @@ paths:
         '500':
           description: Public API contract.
       summary: API operation
-  /api/workflows/instances/{id}/tasks/{task_id}/events:
+  /api/workflows/instances/{workflow_instance_id}/tasks/{task_instance_id}/events:
     get:
       operationId: list_task_instance_events_handler
       parameters:
@@ -5024,15 +5093,19 @@ paths:
         required: false
         schema:
           type: string
-      - in: path
-        name: id
+      - description: Public API contract.
+        in: path
+        name: workflow_instance_id
         required: true
         schema:
+          format: uuid
           type: string
-      - in: path
-        name: task_id
+      - description: Public API contract.
+        in: path
+        name: task_instance_id
         required: true
         schema:
+          format: uuid
           type: string
       responses:
         '200':

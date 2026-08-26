@@ -22,6 +22,14 @@ A Patch follows the existing lifecycle:
 
 `Applied`, `Rejected`, and `BuildFailed` are terminal. A duplicate ingress returns the existing row. A late or duplicate outcome cannot reopen a terminal row.
 
+## Authored source and public identity projection
+
+Every externally accepted Patch retains the exact authored Nickel source and `nickel` source format on its durable lifecycle row. Self-Patch ingress retains the exact canonical JSON source and `json` source format. Source text is never normalized or reconstructed from lowered operations.
+
+The successful API submission acknowledgement exposes both conductor-minted `patch_id` and durable `patch_key`. The status projection selected by `patch_id` exposes the same `patch_key` beside Workflow-instance identity and code, lifecycle, applied version, outcome, reason, and update time. The source projection selected by `patch_key` exposes that key, Workflow-instance identity and code, applied version, exact retained source, and source format. Callers therefore address retained source using a returned durable key rather than reconstructing the UUIDv5 identity formula.
+
+Patch ingress remains asynchronous and non-idempotent at the external HTTP boundary. A fresh submission mints a fresh Patch identity. A 409 recorded rejection remains a failure response and does not become a successful structured Patch result.
+
 ## Formation-neutral selection and notifications
 
 Every Patch reconciler runs one startup scan before its steady-state loop and repeats bounded timer-led scans. NATS pointers or a bounded in-process notification may request an immediate scan after ingress commits, but loss, duplication, delay, reordering, a malformed or stale payload, a full or closed channel, and process exit affect only scan latency.

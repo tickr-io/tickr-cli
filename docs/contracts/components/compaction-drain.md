@@ -27,3 +27,11 @@ Fresh all-NATS scope sealing orders full keys, length-prefixes each opaque envel
 Missing, unreadable, corrupt, unknown-version, or digest-mismatched scope or Log state fails the drain; it is never replaced with an empty scope, empty Log, or synthetic terminal marker. Compaction opens only an existing generation-qualified Log journal, so a missing journal is not created as an empty substitute. A failed drain leaves the staged envelope durable for retry.
 
 Redelivery before or after staging, seal, final-file installation, archive commit, completion, or purge converges on one archive identity, one scope digest, one final-Log reference set, and one purged staging result.
+
+## Quarantine recovery through the API component
+
+The Tenant-scoped `compaction_quarantine` projection retains one current record per failed delivery and append-only lifecycle history. A public row contains quarantine identity, optional Workflow-instance identity and typed code, payload digest, formation source and source reference, bounded failure evidence, attempts, first/last observation times, lifecycle, and redrive fields. Exact retained `CompactionEnvelope` bytes remain repository-internal and are absent from list responses.
+
+`GET /api/compaction/quarantine` returns one page ordered by `(last_seen_at DESC, id DESC)`, accepts an optional canonical lifecycle filter, opaque continuation, and limit 1 through 100 defaulting to 50. `POST /api/compaction/quarantine/{id}/redrive` requires `Idempotency-Key` containing 1 through 200 characters. Same-key requests return the recorded redrive attempt; a competing key conflicts while an attempt is pending or redriving.
+
+The API component sends redrive through the canonical `Command` path. Only Conductor changes quarantine lifecycle, claims an attempt, and republishes exact retained bytes through the formation-selected Compaction staging adapter. MCP receives no quarantine repository, Command-bus, relay, or staging handle; one MCP redrive call sends one POST and performs no automatic retry or direct restaging.

@@ -779,6 +779,7 @@ async fn dispatch_patch(
                 202,
                 api::patch_payload::Outcome::Accepted(api::patch_payload::Accepted {
                     patch_id: patch_id.to_string(),
+                    patch_key: patch_key.to_string(),
                 }),
             )
         }
@@ -797,6 +798,7 @@ async fn dispatch_patch(
             202,
             api::patch_payload::Outcome::Accepted(api::patch_payload::Accepted {
                 patch_id: row.patch_id.to_string(),
+                patch_key: row.patch_key.to_string(),
             }),
         ),
         Err(e @ PatchError::Parse(_)) => {

@@ -305,7 +305,7 @@ describe('retained Event history hooks and instance tabs', () => {
     );
     await waitFor(() => expect(mockGet).toHaveBeenCalled());
     expect(mockGet.mock.calls[0][0]).toBe(
-      '/api/workflows/instances/{id}/tasks/{task_id}/events',
+      '/api/workflows/instances/{workflow_instance_id}/tasks/{task_instance_id}/events',
     );
   });
 

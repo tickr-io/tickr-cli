@@ -589,7 +589,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/workflows/instances/{id}/tasks/{task_id}/events": {
+    "/api/workflows/instances/{workflow_instance_id}/tasks/{task_instance_id}/events": {
         parameters: {
             query?: never;
             header?: never;
@@ -1854,6 +1854,7 @@ export interface components {
         };
         PatchAcceptedResponse: {
             patch_id: string;
+            patch_key: string;
             status: components["schemas"]["PatchAcceptedStatus"];
         };
         /** @enum {string} */
@@ -1897,6 +1898,8 @@ export interface components {
             outcome: string | null;
             /** Format: uuid */
             patch_id: string;
+            /** Format: uuid */
+            patch_key: string;
             reason: string | null;
             status: components["schemas"]["PatchLifecycleStatus"];
             updated_at: string;
@@ -1946,6 +1949,21 @@ export interface components {
         };
         /** @enum {string} */
         RegisterSettledStatus: "NoOp" | "Refreshed";
+        ReplayAcceptedResponse: {
+            doomed: string[];
+            replay_instance_code: string;
+            replay_instance_id: string;
+            status: components["schemas"]["ReplayAcceptedStatus"];
+        };
+        /** @enum {string} */
+        ReplayAcceptedStatus: "accepted";
+        ReplayDeduplicatedResponse: {
+            replay_instance_code: string;
+            replay_instance_id: string;
+            status: components["schemas"]["ReplayDeduplicatedStatus"];
+        };
+        /** @enum {string} */
+        ReplayDeduplicatedStatus: "deduplicated";
         /** @description Public API contract. */
         ReplayRequest: {
             idempotency_key?: string | null;
@@ -1955,12 +1973,6 @@ export interface components {
             };
             name?: string | null;
             resume_from?: string[];
-        };
-        ReplayResult: {
-            deduplicated?: boolean | null;
-            doomed: string[];
-            replay_instance_code: string;
-            replay_instance_id: string;
         };
         /** @description Public API contract. */
         ReplayRow: {
@@ -1974,6 +1986,14 @@ export interface components {
             source_instance_id: string;
             status: string;
         };
+        ReplayVersionUnresolvableResponse: {
+            error: string;
+            replay_instance_code: string;
+            replay_instance_id: string;
+            status: components["schemas"]["ReplayVersionUnresolvableStatus"];
+        };
+        /** @enum {string} */
+        ReplayVersionUnresolvableStatus: "version_unresolvable";
         RoutingValueView: {
             kind: string;
             value: unknown;
@@ -2527,7 +2547,10 @@ export interface operations {
     redrive_compaction_quarantine_handler: {
         parameters: {
             query?: never;
-            header?: never;
+            header: {
+                /** @description Public API contract. */
+                "Idempotency-Key": string;
+            };
             path: {
                 /** @description Public API contract. */
                 id: string;
@@ -3448,7 +3471,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ReplayResult"];
+                    "application/json": components["schemas"]["ReplayDeduplicatedResponse"];
                 };
             };
             /** @description Public API contract. */
@@ -3456,7 +3479,9 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ReplayAcceptedResponse"];
+                };
             };
             /** @description Public API contract. */
             400: {
@@ -3470,7 +3495,9 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ReplayVersionUnresolvableResponse"];
+                };
             };
             /** @description Public API contract. */
             408: {
@@ -3576,7 +3603,10 @@ export interface operations {
     cancel_task_handler: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Public API contract. */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
                 task_id: string;
@@ -3653,8 +3683,10 @@ export interface operations {
             };
             header?: never;
             path: {
-                id: string;
-                task_id: string;
+                /** @description Public API contract. */
+                workflow_instance_id: string;
+                /** @description Public API contract. */
+                task_instance_id: string;
             };
             cookie?: never;
         };

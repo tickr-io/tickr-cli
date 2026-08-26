@@ -38,7 +38,10 @@ const EXPECTED_OPERATIONS: &[(&str, &str)] = &[
     ("/api/workflows/instances/{id}/tasks", "get"),
     ("/api/workflows/instances/{id}/context", "get"),
     ("/api/workflows/instances/{id}/events", "get"),
-    ("/api/workflows/instances/{id}/tasks/{task_id}/events", "get"),
+    (
+        "/api/workflows/instances/{workflow_instance_id}/tasks/{task_instance_id}/events",
+        "get",
+    ),
     ("/api/tenant", "get"),
     ("/api/dashboard/clock", "get"),
     ("/api/dashboard/upcoming", "get"),
@@ -78,6 +81,74 @@ fn generated_openapi_covers_every_runtime_operation() {
         .collect();
     let expected: BTreeSet<_> = EXPECTED_OPERATIONS.iter().copied().collect();
     assert_eq!(actual, expected);
+}
+
+#[test]
+fn task_event_history_documents_authoritative_parent_scope() {
+    let document = serde_json::to_value(tickr_api::http::routes::openapi_document())
+        .expect("OpenAPI serializes");
+    let parameters = document
+        .pointer(
+            "/paths/~1api~1workflows~1instances~1{workflow_instance_id}~1tasks~1{task_instance_id}~1events/get/parameters",
+        )
+        .and_then(serde_json::Value::as_array)
+        .expect("Task-instance Event-history parameters");
+
+    for (name, description) in [
+        ("workflow_instance_id", "Workflow instance UUID"),
+        ("task_instance_id", "Task instance UUID"),
+    ] {
+        let parameter = parameters
+            .iter()
+            .find(|parameter| parameter["in"] == "path" && parameter["name"] == name)
+            .unwrap_or_else(|| panic!("missing authoritative {name} path parameter"));
+        assert_eq!(parameter["required"], true);
+        assert_eq!(parameter["description"], description);
+        assert_eq!(parameter["schema"]["type"], "string");
+        assert_eq!(parameter["schema"]["format"], "uuid");
+    }
+}
+
+#[test]
+fn task_cancel_documents_optional_idempotency_header() {
+    let document = serde_json::to_value(tickr_api::http::routes::openapi_document())
+        .expect("OpenAPI serializes");
+    let parameter = document
+        .pointer(
+            "/paths/~1api~1workflows~1instances~1{id}~1tasks~1{task_id}~1cancel/post/parameters",
+        )
+        .and_then(serde_json::Value::as_array)
+        .and_then(|parameters| {
+            parameters
+                .iter()
+                .find(|parameter| parameter["name"] == "Idempotency-Key")
+        })
+        .expect("Task Cancel Idempotency-Key parameter");
+
+    assert_eq!(parameter["in"], "header");
+    assert_eq!(parameter["required"], false);
+    assert_eq!(parameter["schema"]["type"], "string");
+}
+
+#[test]
+fn compaction_redrive_documents_required_bounded_idempotency_header() {
+    let document = serde_json::to_value(tickr_api::http::routes::openapi_document())
+        .expect("OpenAPI serializes");
+    let parameter = document
+        .pointer("/paths/~1api~1compaction~1quarantine~1{id}~1redrive/post/parameters")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|parameters| {
+            parameters
+                .iter()
+                .find(|parameter| parameter["name"] == "Idempotency-Key")
+        })
+        .expect("Compaction redrive Idempotency-Key parameter");
+
+    assert_eq!(parameter["in"], "header");
+    assert_eq!(parameter["required"], true);
+    assert_eq!(parameter["schema"]["type"], "string");
+    assert_eq!(parameter["schema"]["minLength"], 1);
+    assert_eq!(parameter["schema"]["maxLength"], 200);
 }
 
 #[test]
@@ -225,6 +296,17 @@ fn register_and_patch_success_schemas_are_closed_and_status_specific() {
         ])
     );
 
+    let accepted_required: BTreeSet<_> = schema("PatchAcceptedResponse")["required"]
+        .as_array()
+        .expect("PatchAcceptedResponse.required")
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert_eq!(
+        accepted_required,
+        BTreeSet::from(["patch_id", "patch_key", "status"])
+    );
+
     let required: BTreeSet<_> = schema("PatchStatusResponse")["required"]
         .as_array()
         .expect("PatchStatusResponse.required")
@@ -237,6 +319,7 @@ fn register_and_patch_success_schemas_are_closed_and_status_specific() {
             "applied_version",
             "outcome",
             "patch_id",
+            "patch_key",
             "reason",
             "status",
             "updated_at",
@@ -244,5 +327,88 @@ fn register_and_patch_success_schemas_are_closed_and_status_specific() {
             "workflow_instance_code",
         ]),
         "nullable Patch status fields are present, not optional"
+    );
+}
+
+#[test]
+fn replay_responses_are_status_specific_and_reverse_links_remain_typed() {
+    let document = serde_json::to_value(tickr_api::http::routes::openapi_document())
+        .expect("OpenAPI serializes");
+    let response_ref = |path: &str, method: &str, status: &str| {
+        document
+            .pointer(&format!(
+                "/paths/{}/{method}/responses/{status}/content/application~1json/schema/$ref",
+                path.replace('~', "~0").replace('/', "~1")
+            ))
+            .and_then(serde_json::Value::as_str)
+    };
+    assert_eq!(
+        response_ref("/api/workflows/instances/{id}/replay", "post", "200"),
+        Some("#/components/schemas/ReplayDeduplicatedResponse")
+    );
+    assert_eq!(
+        response_ref("/api/workflows/instances/{id}/replay", "post", "202"),
+        Some("#/components/schemas/ReplayAcceptedResponse")
+    );
+    assert_eq!(
+        response_ref("/api/workflows/instances/{id}/replay", "post", "404"),
+        Some("#/components/schemas/ReplayVersionUnresolvableResponse")
+    );
+    assert_eq!(
+        document
+            .pointer(
+                "/paths/~1api~1workflows~1instances~1{id}~1replays/get/responses/200/content/application~1json/schema/items/$ref"
+            )
+            .and_then(serde_json::Value::as_str),
+        Some("#/components/schemas/ReplayRow")
+    );
+
+    let schema = |name: &str| {
+        document
+            .pointer(&format!("/components/schemas/{name}"))
+            .unwrap_or_else(|| panic!("{name} schema"))
+    };
+    assert_eq!(
+        schema("ReplayAcceptedStatus")["enum"],
+        serde_json::json!(["accepted"])
+    );
+    assert_eq!(
+        schema("ReplayDeduplicatedStatus")["enum"],
+        serde_json::json!(["deduplicated"])
+    );
+    assert_eq!(
+        schema("ReplayVersionUnresolvableStatus")["enum"],
+        serde_json::json!(["version_unresolvable"])
+    );
+
+    let required = |name: &str| {
+        schema(name)["required"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{name}.required"))
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(
+        required("ReplayAcceptedResponse"),
+        BTreeSet::from([
+            "doomed",
+            "replay_instance_code",
+            "replay_instance_id",
+            "status",
+        ])
+    );
+    assert_eq!(
+        required("ReplayDeduplicatedResponse"),
+        BTreeSet::from(["replay_instance_code", "replay_instance_id", "status"])
+    );
+    assert_eq!(
+        required("ReplayVersionUnresolvableResponse"),
+        BTreeSet::from([
+            "error",
+            "replay_instance_code",
+            "replay_instance_id",
+            "status",
+        ])
     );
 }

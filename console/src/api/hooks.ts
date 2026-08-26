@@ -801,9 +801,15 @@ export function useTaskEventTail(
         });
       }
       return unwrap(
-        api.GET('/api/workflows/instances/{id}/tasks/{task_id}/events', {
-          params: { path: { id, task_id: taskId }, query },
-        }),
+        api.GET(
+          '/api/workflows/instances/{workflow_instance_id}/tasks/{task_instance_id}/events',
+          {
+            params: {
+              path: { workflow_instance_id: id, task_instance_id: taskId },
+              query,
+            },
+          },
+        ),
       );
     },
     [id, taskId],
