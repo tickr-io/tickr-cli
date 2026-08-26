@@ -152,6 +152,19 @@ message LoopControlPayload {
   }
 }
 
+// Correlated cross-plane request/reply carried inside ConductorRelayMessage.
+// The correlation id belongs only to the live transport wait; durable command
+// idempotency remains keyed by LoopControlRequest.idempotency_key.
+message LoopControlRelayRequest {
+  string correlation_id = 1;
+  LoopControlRequest request = 2;
+}
+
+message LoopControlRelayResponse {
+  string correlation_id = 1;
+  ApiCommandResponse response = 2;
+}
+
 // === Register ===
 
 message RegisterRequest {
