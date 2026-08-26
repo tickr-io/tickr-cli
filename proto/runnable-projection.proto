@@ -87,6 +87,7 @@ message RunnableEdge {
   repeated string targets = 3;
   tickr.workflow.EdgeKind kind = 4;
   repeated RunnableGate gates = 5;
+  tickr.workflow.LoopBoundary loop_boundary = 6;
 }
 
 // One gate: the workflow-definition declaration (subscription / predicate /
