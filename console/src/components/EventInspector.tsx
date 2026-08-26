@@ -3,6 +3,7 @@ import { Check, Copy, ExternalLink } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import type { Event } from '@/api/client';
 import { OperatorCode } from '@/components/OperatorCode';
+import { EventFactChips } from '@/components/EventFactChips';
 import {
   Sheet,
   SheetContent,
@@ -145,7 +146,7 @@ export function EventInspector({
         )
     : [];
   const hierarchy = identities.filter((item) =>
-    ['Workflow', 'WorkflowInstance', 'Task', 'TaskInstance'].includes(item.kind),
+    ['Workflow', 'WorkflowInstance', 'Loop', 'Task', 'TaskInstance'].includes(item.kind),
   );
   const facts = event
     ? Object.entries(event.normalized.facts).filter(([key]) => key !== 'kind')
@@ -168,6 +169,7 @@ export function EventInspector({
         {description.context.length > 0 && (
           <p className="mt-1 text-sm text-muted-foreground">{description.context.join(' · ')}</p>
         )}
+          <EventFactChips chips={description.chips} className="mt-3" />
         {subject && !subject.name && (
           <p className="mt-2 rounded border border-border bg-muted/30 px-2.5 py-2 text-xs text-muted-foreground">
             No human name was retained for this identity; the code and UUID remain authoritative.

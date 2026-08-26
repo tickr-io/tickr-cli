@@ -13,12 +13,21 @@ import {
   sameGraphSelection,
   type GraphSelectionSubject,
 } from '@/lib/graphSelection';
-import { GraphInspector, GraphSemanticFocusOrder } from '@/components/GraphSelectionUI';
+import {
+  GraphContainmentBreadcrumbs,
+  GraphInspector,
+  GraphSemanticFocusOrder,
+} from '@/components/GraphSelectionUI';
 import { useGraphInteraction } from '@/hooks/useGraphInteraction';
 import { formatLoopControlFact } from '@/lib/loopLane';
 import { GraphChrome } from '@/components/GraphChrome';
 import { GraphGateGlyph } from '@/components/GraphGateGlyph';
 import { useGraphCamera } from '@/hooks/useGraphCamera';
+import { LoopRegionLayer } from '@/components/LoopRegionLayer';
+import {
+  authoredTaskNavigation,
+  workflowLoopRegionDefinitions,
+} from '@/lib/loopRegionLayout';
 
 const cx = (...a: (string | false | null | undefined)[]) => a.filter(Boolean).join(' ');
 
@@ -44,16 +53,21 @@ function GateChip({ gate }: { gate: GateBadge }) {
  */
 export function TaskGraphTab({ definition }: { definition: Record<string, unknown> }) {
   const model = useMemo(() => buildHyperGraphModel(definition), [definition]);
-  const interactionModel = useMemo(
-    () => buildGraphInteractionModel(model.topology, { mode: 'static' }),
-    [model.topology],
+  const loopDefinitions = workflowLoopRegionDefinitions(definition);
+  const navigation = useMemo(
+    () => authoredTaskNavigation(loopDefinitions, model.topology),
+    [loopDefinitions, model.topology],
   );
-  const interaction = useGraphInteraction(interactionModel);
   const graphHost = useRef<HTMLDivElement>(null);
   const measuredWidth = useMeasuredWidth(graphHost);
   const layout = useMemo(
-    () => computeGraphLayout({ topology: model.topology, measuredWidth }),
-    [measuredWidth, model.topology],
+    () =>
+      computeGraphLayout({
+        topology: model.topology,
+        measuredWidth,
+        loopRegions: loopDefinitions,
+      }),
+    [loopDefinitions, measuredWidth, model.topology],
   );
   const {
     pos,
@@ -61,11 +75,36 @@ export function TaskGraphTab({ definition }: { definition: Record<string, unknow
     height,
     internalSeg,
     rings,
+    regions,
+    boundaryRoutes,
     edgeRoutes,
     routes,
     predicateDecisions,
     diagnostics,
   } = layout;
+  const visibleDiagnostics = [
+    ...diagnostics,
+    ...navigation.diagnostics.filter(
+      (item) =>
+        !diagnostics.some(
+          (existing) =>
+            existing.code === item.code &&
+            existing.subjectId === item.subjectId &&
+            existing.message === item.message,
+        ),
+    ),
+  ];
+  const interactionModel = useMemo(
+    () =>
+      buildGraphInteractionModel(model.topology, {
+        mode: 'static',
+        taskOrder: navigation.taskIds,
+        loopRegions: regions,
+        boundaryRoutes,
+      }),
+    [boundaryRoutes, model.topology, navigation.taskIds, regions],
+  );
+  const interaction = useGraphInteraction(interactionModel);
   const camera = useGraphCamera(measuredWidth, layout, interaction.selectedDescriptor);
 
   if (model.render.tasks.length === 0) {
@@ -73,8 +112,17 @@ export function TaskGraphTab({ definition }: { definition: Record<string, unknow
       <Card>
         <CardContent className="space-y-2 p-6 text-sm text-muted-foreground">
           <p>No task graph to display.</p>
-          {diagnostics.map((item, index) => (
-            <p key={`${item.code}:${item.subjectId ?? index}`} role="status">{item.message}</p>
+          {visibleDiagnostics.map((item, index) => (
+            <p
+              key={`${item.code}:${item.subjectId ?? 'graph'}:${index}`}
+              role="status"
+              tabIndex={0}
+              data-invalid-loop-metadata={
+                item.code === 'invalid-loop-region' ? 'true' : undefined
+              }
+            >
+              {item.message}
+            </p>
           ))}
         </CardContent>
       </Card>
@@ -112,6 +160,9 @@ export function TaskGraphTab({ definition }: { definition: Record<string, unknow
   const routingAliasByName = new Map(
     model.routingAliases.map((entry) => [entry.name, entry.alias]),
   );
+  const boundaryByRouteId = new Map(
+    boundaryRoutes.map((boundary) => [boundary.routeId, boundary]),
+  );
   const edgeSeg = (edge: { id: string }) => edgeRoutes.get(edge.id);
 
   return (
@@ -127,6 +178,14 @@ export function TaskGraphTab({ definition }: { definition: Record<string, unknow
         <GraphChrome
           camera={camera}
           routingAliases={model.routingAliases}
+          containmentBreadcrumbs={
+            <GraphContainmentBreadcrumbs
+              model={interactionModel}
+              regions={regions}
+              interaction={interaction}
+              camera={camera}
+            />
+          }
           selectionNotice={interaction.dismissalReason}
         />
         <GraphSemanticFocusOrder model={interactionModel} interaction={interaction} />
@@ -158,19 +217,32 @@ export function TaskGraphTab({ definition }: { definition: Record<string, unknow
                   <path d="M1 1 L7 4.5 L1 8" fill="none" stroke="hsl(var(--primary))" strokeWidth="1.5" />
                 </marker>
               </defs>
+              <LoopRegionLayer
+                regions={regions}
+                boundaryRoutes={boundaryRoutes}
+                routes={routes}
+                interactionModel={interactionModel}
+                interaction={interaction}
+                activeNodeIds={activeNodes}
+                activeEdgeIds={activeEdges}
+                hasSelection={hasSelection}
+              />
               {[...routes.values()].map((route) => {
                 const decision = decisionBySourceRoute.get(route.id);
                 const arm = decisionArmByRoute.get(route.id);
+                const boundary = boundaryByRouteId.get(route.id);
                 const hyperEdgeSubject: GraphSelectionSubject = interactionModel.byKey.has(
                   `hyperedge:${route.hyperEdgeId}`,
                 )
                   ? { kind: 'hyperedge', id: route.hyperEdgeId }
                   : { kind: 'route', id: route.hyperEdgeId };
-                const subject: GraphSelectionSubject = decision
-                  ? { kind: 'predicate-decision', id: decision.id }
-                  : arm
-                    ? { kind: 'predicate-arm', id: arm.arm.edgeId }
-                    : hyperEdgeSubject;
+                const subject: GraphSelectionSubject = boundary
+                  ? { kind: 'boundary-route', id: boundary.id }
+                  : decision
+                    ? { kind: 'predicate-decision', id: decision.id }
+                    : arm
+                      ? { kind: 'predicate-arm', id: arm.arm.edgeId }
+                      : hyperEdgeSubject;
                 return (
                   <path
                     key={`${route.id}-hit`}
@@ -616,10 +688,20 @@ export function TaskGraphTab({ definition }: { definition: Record<string, unknow
           </div>
         </div>
         <GraphInspector interaction={interaction} />
-        {diagnostics.length > 0 && (
-          <div className="hg-diagnostics" role="status" aria-label="Graph diagnostics">
-            {diagnostics.map((item, index) => (
-              <p key={`${item.code}:${item.subjectId ?? index}`}>{item.message}</p>
+        {visibleDiagnostics.length > 0 && (
+          <div
+            className="hg-diagnostics"
+            role="status"
+            aria-label="Graph diagnostics"
+            tabIndex={0}
+            data-invalid-loop-metadata={
+              visibleDiagnostics.some((item) => item.code === 'invalid-loop-region')
+                ? 'true'
+                : undefined
+            }
+          >
+            {visibleDiagnostics.map((item, index) => (
+              <p key={`${item.code}:${item.subjectId ?? 'graph'}:${index}`}>{item.message}</p>
             ))}
           </div>
         )}

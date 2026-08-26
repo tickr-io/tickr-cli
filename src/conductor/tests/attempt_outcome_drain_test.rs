@@ -74,6 +74,7 @@ fn dispatch() -> tc::TaskDispatch {
         gate_signal_ids_ambient: vec![],
         active_loop_targets: Vec::new(),
         loop_execution_context: None,
+        loop_capability: None,
     }
 }
 

@@ -968,7 +968,7 @@ const ENUMS: &[EnumSpec] = &[
     EnumSpec {
         table: "event_context",
         column: "category",
-        values: &["Workflow", "Task", "Gate"],
+        values: &["Workflow", "Task", "Gate", "Loop"],
     },
     EnumSpec {
         table: "event_context_backfill_state",

@@ -3729,6 +3729,7 @@ fn tracer_dispatch(run: &TracerRunProjection, task_name: &str) -> ConductorRelay
             gate_signal_ids_ambient: Vec::new(),
             active_loop_targets: Vec::new(),
             loop_execution_context: None,
+            loop_capability: None,
         }
         .encode_to_vec(),
         tenant_id: None,

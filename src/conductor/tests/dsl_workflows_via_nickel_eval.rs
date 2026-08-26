@@ -504,10 +504,10 @@ async fn signal_gate_fixture_emits_expected_json_shape() {
 }
 
 /// `mkLoop` end-to-end through the production Nickel path: the constructor
-/// exports one dormant canonical region without legacy control declarations,
-/// Loop scheduling edges, or predicate gates.
+/// exports one canonical region without legacy control declarations, Loop
+/// scheduling edges, or predicate gates.
 #[tokio::test]
-async fn mkloop_single_task_evaluates_and_parses_dormant_region() {
+async fn mkloop_single_task_evaluates_and_parses_canonical_region() {
     if !nickel_available() {
         eprintln!("skipping: `nickel` not on PATH");
         return;
@@ -560,7 +560,7 @@ async fn mkloop_single_task_evaluates_and_parses_dormant_region() {
 /// finite limit to ten, and projects an ordinary successful continuation
 /// without synthesizing the retired SCC/routing-control spine.
 #[tokio::test]
-async fn mkloop_multi_task_evaluates_and_parses_dormant_region() {
+async fn mkloop_multi_task_evaluates_and_parses_canonical_region() {
     if !nickel_available() {
         eprintln!("skipping: `nickel` not on PATH");
         return;

@@ -18,6 +18,7 @@ pub enum EventEntityKind {
     Executor,
     Patch,
     ExternalEvent,
+    Loop,
 }
 
 #[derive(Serialize, Deserialize, ToSchema, Debug, Clone, PartialEq, Eq)]
@@ -183,6 +184,70 @@ pub enum EventFacts {
         workflow_instance_id: Uuid,
         edge_id: Uuid,
     },
+    LoopActivated {
+        workflow_instance_id: Uuid,
+        activation_id: Uuid,
+        parent_activation_id: Option<Uuid>,
+        iteration: u32,
+        command: Option<String>,
+        cause: Option<String>,
+    },
+    LoopIterationAdvanced {
+        workflow_instance_id: Uuid,
+        activation_id: Uuid,
+        parent_activation_id: Option<Uuid>,
+        iteration: u32,
+        command: Option<String>,
+        cause: Option<String>,
+    },
+    LoopEntryCoalesced {
+        workflow_instance_id: Uuid,
+        activation_id: Uuid,
+        parent_activation_id: Option<Uuid>,
+        iteration: u32,
+        command: Option<String>,
+        cause: Option<String>,
+    },
+    LoopSucceeded {
+        workflow_instance_id: Uuid,
+        activation_id: Uuid,
+        parent_activation_id: Option<Uuid>,
+        iteration: u32,
+        command: Option<String>,
+        cause: Option<String>,
+    },
+    LoopFailed {
+        workflow_instance_id: Uuid,
+        activation_id: Uuid,
+        parent_activation_id: Option<Uuid>,
+        iteration: u32,
+        command: Option<String>,
+        cause: Option<String>,
+    },
+    LoopExhausted {
+        workflow_instance_id: Uuid,
+        activation_id: Uuid,
+        parent_activation_id: Option<Uuid>,
+        iteration: u32,
+        command: Option<String>,
+        cause: Option<String>,
+    },
+    LoopCancelled {
+        workflow_instance_id: Uuid,
+        activation_id: Uuid,
+        parent_activation_id: Option<Uuid>,
+        iteration: u32,
+        command: Option<String>,
+        cause: Option<String>,
+    },
+    LoopControlIgnored {
+        workflow_instance_id: Uuid,
+        activation_id: Uuid,
+        parent_activation_id: Option<Uuid>,
+        iteration: u32,
+        command: Option<String>,
+        cause: Option<String>,
+    },
     Unknown {
         raw_event_type: String,
     },
@@ -225,11 +290,19 @@ enum CurrentEventType {
     GateDispatched,
     GateOutcome,
     GateTimeoutFired,
+    LoopActivated,
+    LoopIterationAdvanced,
+    LoopEntryCoalesced,
+    LoopSucceeded,
+    LoopFailed,
+    LoopExhausted,
+    LoopCancelled,
+    LoopControlIgnored,
 }
 
 impl CurrentEventType {
     #[cfg(test)]
-    const ALL: [Self; 21] = [
+    const ALL: [Self; 29] = [
         Self::CreateWorkflowInstance,
         Self::CancelWorkflowInstance,
         Self::WorkflowSubmitted,
@@ -251,6 +324,14 @@ impl CurrentEventType {
         Self::GateDispatched,
         Self::GateOutcome,
         Self::GateTimeoutFired,
+        Self::LoopActivated,
+        Self::LoopIterationAdvanced,
+        Self::LoopEntryCoalesced,
+        Self::LoopSucceeded,
+        Self::LoopFailed,
+        Self::LoopExhausted,
+        Self::LoopCancelled,
+        Self::LoopControlIgnored,
     ];
 
     fn parse(value: &str) -> Option<Self> {
@@ -276,6 +357,14 @@ impl CurrentEventType {
             "GateDispatched" => Self::GateDispatched,
             "GateOutcome" => Self::GateOutcome,
             "GateTimeoutFired" => Self::GateTimeoutFired,
+            "LoopActivated" => Self::LoopActivated,
+            "LoopIterationAdvanced" => Self::LoopIterationAdvanced,
+            "LoopEntryCoalesced" => Self::LoopEntryCoalesced,
+            "LoopSucceeded" => Self::LoopSucceeded,
+            "LoopFailed" => Self::LoopFailed,
+            "LoopExhausted" => Self::LoopExhausted,
+            "LoopCancelled" => Self::LoopCancelled,
+            "LoopControlIgnored" => Self::LoopControlIgnored,
             _ => return None,
         })
     }
@@ -303,6 +392,14 @@ impl CurrentEventType {
             Self::GateDispatched => "GateDispatched",
             Self::GateOutcome => "GateOutcome",
             Self::GateTimeoutFired => "GateTimeoutFired",
+            Self::LoopActivated => "LoopActivated",
+            Self::LoopIterationAdvanced => "LoopIterationAdvanced",
+            Self::LoopEntryCoalesced => "LoopEntryCoalesced",
+            Self::LoopSucceeded => "LoopSucceeded",
+            Self::LoopFailed => "LoopFailed",
+            Self::LoopExhausted => "LoopExhausted",
+            Self::LoopCancelled => "LoopCancelled",
+            Self::LoopControlIgnored => "LoopControlIgnored",
         }
     }
 }
@@ -726,6 +823,14 @@ fn normalize_known(
                 },
             }
         }
+        CurrentEventType::LoopActivated
+        | CurrentEventType::LoopIterationAdvanced
+        | CurrentEventType::LoopEntryCoalesced
+        | CurrentEventType::LoopSucceeded
+        | CurrentEventType::LoopFailed
+        | CurrentEventType::LoopExhausted
+        | CurrentEventType::LoopCancelled
+        | CurrentEventType::LoopControlIgnored => loop_event(fields, event_type)?,
         CurrentEventType::GateDispatched => gate_event(fields, event_type, None)?,
         CurrentEventType::GateOutcome => {
             let signal_id = required_uuid(fields, "signal_id", event_type)?;
@@ -734,6 +839,63 @@ fn normalize_known(
         CurrentEventType::GateTimeoutFired => gate_event(fields, event_type, None)?,
     };
     Ok(normalized)
+}
+
+fn loop_event(
+    fields: &Map<String, Value>,
+    event_type: CurrentEventType,
+) -> Result<NormalizedEvent, EventNormalizationError> {
+    let workflow_instance_id = required_uuid(fields, "workflow_instance_id", event_type)?;
+    let loop_id = required_uuid(fields, "loop_id", event_type)?;
+    let loop_name = required_value(fields, "loop_name", event_type)?;
+    let activation_id = required_uuid(fields, "activation_id", event_type)?;
+    let parent_activation_id = optional_uuid(fields, "parent_activation_id", event_type)?;
+    let iteration = required_value(fields, "iteration", event_type)?;
+    let command = optional_string(fields, "command", event_type)?;
+    let cause = optional_string(fields, "cause", event_type)?;
+
+    macro_rules! facts {
+        ($variant:ident) => {
+            EventFacts::$variant {
+                workflow_instance_id,
+                activation_id,
+                parent_activation_id,
+                iteration,
+                command,
+                cause,
+            }
+        };
+    }
+
+    let facts = match event_type {
+        CurrentEventType::LoopActivated => facts!(LoopActivated),
+        CurrentEventType::LoopIterationAdvanced => facts!(LoopIterationAdvanced),
+        CurrentEventType::LoopEntryCoalesced => facts!(LoopEntryCoalesced),
+        CurrentEventType::LoopSucceeded => facts!(LoopSucceeded),
+        CurrentEventType::LoopFailed => facts!(LoopFailed),
+        CurrentEventType::LoopExhausted => facts!(LoopExhausted),
+        CurrentEventType::LoopCancelled => facts!(LoopCancelled),
+        CurrentEventType::LoopControlIgnored => facts!(LoopControlIgnored),
+        _ => unreachable!("loop_event only accepts Loop event types"),
+    };
+
+    Ok(NormalizedEvent {
+        subject: Some(subject(
+            EventEntityKind::Loop,
+            loop_id,
+            Some(loop_name),
+            None,
+            Some(workflow_instance_id),
+        )),
+        references: vec![reference(
+            EventEntityKind::WorkflowInstance,
+            workflow_instance_id,
+            None,
+            None,
+            None,
+        )],
+        facts,
+    })
 }
 
 fn workflow_milestone(
@@ -925,7 +1087,9 @@ pub(crate) fn entity_code(kind: EventEntityKind, id: Uuid) -> Option<String> {
         EventEntityKind::TaskInstance => Some(format!("TI-{}", tickr_proto::operator_code(&id))),
         EventEntityKind::Signal => Some(format!("SG-{}", tickr_proto::operator_code(&id))),
         EventEntityKind::ExternalEvent => Some(format!("EV-{}", tickr_proto::operator_code(&id))),
-        EventEntityKind::Task | EventEntityKind::Edge => Some(tickr_proto::identity_code(&id)),
+        EventEntityKind::Task | EventEntityKind::Edge | EventEntityKind::Loop => {
+            Some(tickr_proto::identity_code(&id))
+        }
         EventEntityKind::Workflow | EventEntityKind::Executor | EventEntityKind::Patch => None,
     }
 }
@@ -944,11 +1108,29 @@ fn payload_fields(
     payload: &Value,
     event_type: CurrentEventType,
 ) -> Result<&Map<String, Value>, EventNormalizationError> {
-    payload
+    let outer = payload
         .as_object()
-        .and_then(|outer| outer.get(event_type.name()))
-        .and_then(Value::as_object)
-        .ok_or_else(|| invalid(event_type, "expected externally tagged object payload"))
+        .ok_or_else(|| invalid(event_type, "expected object payload"))?;
+    if let Some(fields) = outer.get(event_type.name()).and_then(Value::as_object) {
+        return Ok(fields);
+    }
+    if matches!(
+        event_type,
+        CurrentEventType::LoopActivated
+            | CurrentEventType::LoopIterationAdvanced
+            | CurrentEventType::LoopEntryCoalesced
+            | CurrentEventType::LoopSucceeded
+            | CurrentEventType::LoopFailed
+            | CurrentEventType::LoopExhausted
+            | CurrentEventType::LoopCancelled
+            | CurrentEventType::LoopControlIgnored
+    ) {
+        return Ok(outer);
+    }
+    Err(invalid(
+        event_type,
+        "expected externally tagged object payload",
+    ))
 }
 
 fn required_uuid(
@@ -1070,8 +1252,8 @@ mod tests {
     }
 
     #[test]
-    fn current_event_type_parser_and_normalizer_are_exactly_the_twenty_one_type_matrix() {
-        assert_eq!(CurrentEventType::ALL.len(), 21);
+    fn current_event_type_parser_and_normalizer_cover_the_twenty_nine_type_matrix() {
+        assert_eq!(CurrentEventType::ALL.len(), 29);
         for event_type in CurrentEventType::ALL {
             assert_eq!(CurrentEventType::parse(event_type.name()), Some(event_type));
         }
@@ -1154,7 +1336,7 @@ mod tests {
     }
 
     #[test]
-    fn every_known_variant_has_an_exact_normalized_envelope() {
+    fn every_non_loop_variant_has_an_exact_normalized_envelope() {
         let ti = id(10);
         let wi = id(11);
         let task = id(12);
@@ -1524,13 +1706,80 @@ mod tests {
                 },
             ),
         ];
-        assert_eq!(fixtures.len(), CurrentEventType::ALL.len());
+        assert_eq!(fixtures.len() + 8, CurrentEventType::ALL.len());
         for (event_type, fields, expected) in fixtures {
             assert_eq!(
                 normalize_event(event_type, &payload(event_type, fields)).unwrap(),
                 expected,
                 "{event_type}"
             );
+        }
+    }
+
+    #[test]
+    fn every_loop_variant_has_an_exact_normalized_envelope() {
+        let workflow_instance_id = id(20);
+        let loop_id = id(21);
+        let activation_id = id(22);
+        let parent_activation_id = id(23);
+        let cases = [
+            ("LoopActivated", "loop_activated"),
+            ("LoopIterationAdvanced", "loop_iteration_advanced"),
+            ("LoopEntryCoalesced", "loop_entry_coalesced"),
+            ("LoopSucceeded", "loop_succeeded"),
+            ("LoopFailed", "loop_failed"),
+            ("LoopExhausted", "loop_exhausted"),
+            ("LoopCancelled", "loop_cancelled"),
+            ("LoopControlIgnored", "loop_control_ignored"),
+        ];
+
+        for (event_type, fact_kind) in cases {
+            let raw = json!({
+                "workflow_instance_id": workflow_instance_id,
+                "loop_id": loop_id,
+                "loop_name": "review",
+                "activation_id": activation_id,
+                "parent_activation_id": parent_activation_id,
+                "iteration": 3,
+                "command": "done",
+                "cause": "Timeout",
+            });
+            let normalized = normalize_event(event_type, &raw).unwrap();
+
+            assert_eq!(
+                normalized.subject,
+                Some(expected_subject(
+                    EventEntityKind::Loop,
+                    loop_id,
+                    Some("review"),
+                    None,
+                    Some(workflow_instance_id),
+                )),
+                "{event_type}"
+            );
+            assert_eq!(
+                normalized.references,
+                vec![expected_reference(
+                    EventEntityKind::WorkflowInstance,
+                    workflow_instance_id,
+                    None,
+                )],
+                "{event_type}"
+            );
+            let facts = serde_json::to_value(normalized.facts).unwrap();
+            assert_eq!(facts["kind"], fact_kind, "{event_type}");
+            assert_eq!(
+                facts["workflow_instance_id"],
+                workflow_instance_id.to_string()
+            );
+            assert_eq!(facts["activation_id"], activation_id.to_string());
+            assert_eq!(
+                facts["parent_activation_id"],
+                parent_activation_id.to_string()
+            );
+            assert_eq!(facts["iteration"], 3);
+            assert_eq!(facts["command"], "done");
+            assert_eq!(facts["cause"], "Timeout");
         }
     }
 

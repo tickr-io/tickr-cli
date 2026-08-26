@@ -373,6 +373,7 @@ pub enum EventCategory {
     Workflow,
     Task,
     Gate,
+    Loop,
 }
 
 /// Current Tenant-visible Event types accepted by exact type filtering.
@@ -399,6 +400,14 @@ pub enum EventType {
     GateDispatched,
     GateOutcome,
     GateTimeoutFired,
+    LoopActivated,
+    LoopIterationAdvanced,
+    LoopEntryCoalesced,
+    LoopSucceeded,
+    LoopFailed,
+    LoopExhausted,
+    LoopCancelled,
+    LoopControlIgnored,
 }
 
 impl EventType {
@@ -425,6 +434,14 @@ impl EventType {
             Self::GateDispatched => "GateDispatched",
             Self::GateOutcome => "GateOutcome",
             Self::GateTimeoutFired => "GateTimeoutFired",
+            Self::LoopActivated => "LoopActivated",
+            Self::LoopIterationAdvanced => "LoopIterationAdvanced",
+            Self::LoopEntryCoalesced => "LoopEntryCoalesced",
+            Self::LoopSucceeded => "LoopSucceeded",
+            Self::LoopFailed => "LoopFailed",
+            Self::LoopExhausted => "LoopExhausted",
+            Self::LoopCancelled => "LoopCancelled",
+            Self::LoopControlIgnored => "LoopControlIgnored",
         }
     }
 }

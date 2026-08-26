@@ -8,7 +8,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use chrono::Utc;
 use prost::Message;
 use tickr_migrations::backend::WriterRepositoryBundle;
@@ -16,7 +16,6 @@ use tickr_migrations::definition_repository::{
     DefinitionSubmissionLeaseRequest, DefinitionSubmissionSettlementOutcome,
     LeasedDefinitionSubmission, LeasedDefinitionSubmissionSettlementOutcome,
 };
-use tickr_proto::workflow as wf;
 use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
@@ -184,20 +183,10 @@ async fn scan_once_with_claim_admission(
     Ok(())
 }
 
-fn ensure_definition_dispatchable(definition: &wf::WorkflowDefinition) -> Result<()> {
-    if !definition.loop_regions.is_empty() {
-        bail!(
-            "canonical Loop-region dispatch is dormant until the loop-regions-v1 capability cutover"
-        );
-    }
-    Ok(())
-}
-
 async fn process_leased_submission(
     repositories: &WriterRepositoryBundle,
     lease: LeasedDefinitionSubmission,
 ) -> Result<()> {
-    ensure_definition_dispatchable(&lease.intent.definition)?;
     let payload = lease.intent.definition.encode_to_vec();
     if let Err(error) = forward_workflow_registration_bytes(payload).await {
         eprintln!(
@@ -239,26 +228,4 @@ async fn process_leased_submission(
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn canonical_loop_region_dispatch_fails_closed() {
-        let mut definition = wf::WorkflowDefinition::default();
-        definition
-            .loop_regions
-            .push(wf::LoopRegionDefinition::default());
-        let error = ensure_definition_dispatchable(&definition)
-            .expect_err("dormant canonical regions must not reach the relay");
-        assert!(error.to_string().contains("loop-regions-v1"));
-    }
-
-    #[test]
-    fn ordinary_definition_dispatch_remains_admissible() {
-        ensure_definition_dispatchable(&wf::WorkflowDefinition::default())
-            .expect("ordinary definition dispatch remains unchanged");
-    }
 }

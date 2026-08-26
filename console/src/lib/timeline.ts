@@ -7,7 +7,13 @@
  * logic of their own. `nowMs` is injected so the function stays pure.
  */
 
-import type { InstanceSnapshot, GateView, SnapshotTaskInstance } from '@/api/client';
+import type {
+  InstanceSnapshot,
+  GateView,
+  LoopActivationSummary,
+  LoopTurnRecord,
+  SnapshotTaskInstance,
+} from '@/api/client';
 import {
   normalizeState,
   semanticTokenForState,
@@ -68,6 +74,11 @@ export interface TimelineModel {
   max: number;
 }
 
+export interface LoopTimelineSelection {
+  activation: LoopActivationSummary | null;
+  turns: readonly LoopTurnRecord[];
+}
+
 function ms(iso: string | null | undefined): number | null {
   if (!iso) return null;
   const t = new Date(iso).getTime();
@@ -90,6 +101,112 @@ const TERMINAL_CANON = new Set<CanonicalState>([
 
 function isTerminalWord(raw: string): boolean {
   return TERMINAL_CANON.has(normalizeState(raw));
+}
+
+function turnOutcomeToken(outcome: string): SemanticToken {
+  const normalized = outcome.toLocaleLowerCase();
+  if (normalized.includes('cancel')) {
+    return semanticTokenForState('cancelled');
+  }
+  if (normalized.includes('timeout')) {
+    return semanticTokenForState('timed_out');
+  }
+  if (normalized.includes('kill')) {
+    return semanticTokenForState('killed');
+  }
+  if (
+    normalized.includes('fail') ||
+    normalized.includes('error') ||
+    normalized.includes('exhaust')
+  ) {
+    return semanticTokenForState('failed');
+  }
+  return semanticTokenForState('completed');
+}
+
+function firstTaskTransitionAfter(
+  task: SnapshotTaskInstance | undefined,
+  afterMs: number,
+): number | null {
+  if (!task) return null;
+  let earliest: number | null = null;
+  for (const transition of task.transitions) {
+    const at = ms(transition.at);
+    if (at == null || at <= afterMs) continue;
+    earliest = earliest == null ? at : Math.min(earliest, at);
+  }
+  return earliest;
+}
+
+function buildLoopTimelineModel(
+  snapshot: InstanceSnapshot,
+  nowMs: number,
+  selection: LoopTimelineSelection,
+): TimelineModel {
+  const activation = selection.activation;
+  if (!activation) return { rows: [], min: nowMs, max: nowMs };
+
+  const taskById = new Map(snapshot.task_instances.map((task) => [task.id, task]));
+  const activationEnd = ms(activation.ended_at);
+  const workflowEnd = ms(snapshot.completed_at);
+  const rows: TimelineRow[] = [];
+
+  for (const turn of selection.turns) {
+    if (turn.activation_id !== activation.activation_id) continue;
+    const start = ms(turn.started_at);
+    const end = ms(turn.ended_at);
+    if (start == null || end == null) continue;
+
+    const nextTransition = firstTaskTransitionAfter(taskById.get(turn.task_instance_id), end);
+    const parkedClamps = [nextTransition, activationEnd, workflowEnd].filter(
+      (value): value is number => value != null && value >= end,
+    );
+    const parkedEnd = parkedClamps.length > 0 ? Math.min(...parkedClamps) : null;
+    const segments: TimelineSegment[] = [
+      {
+        state: 'Running',
+        start,
+        end,
+        token: turnOutcomeToken(turn.outcome),
+        outcome: turn.outcome || 'Completed',
+      },
+    ];
+
+    if (parkedEnd == null || parkedEnd > end) {
+      segments.push({
+        state: 'Parked',
+        start: end,
+        end: parkedEnd,
+        token: semanticTokenForState('parked'),
+        outcome: 'Parked',
+      });
+    }
+
+    const taskName = taskById.get(turn.task_instance_id)?.name ?? turn.member_id;
+    rows.push({
+      key: `loop-turn:${turn.turn_id}`,
+      kind: 'task',
+      label: `${taskName} · iteration ${turn.iteration}`,
+      start,
+      end: parkedEnd == null ? null : Math.max(end, parkedEnd),
+      outcome: turn.outcome || 'Completed',
+      attempt: turn.attempt,
+      segments,
+    });
+  }
+
+  rows.sort(
+    (a, b) =>
+      a.start - b.start ||
+      a.label.localeCompare(b.label) ||
+      (a.attempt ?? 0) - (b.attempt ?? 0),
+  );
+  if (rows.length === 0) return { rows, min: nowMs, max: nowMs };
+  return {
+    rows,
+    min: Math.min(...rows.map((row) => row.start)),
+    max: Math.max(...rows.map((row) => row.end ?? nowMs)),
+  };
 }
 
 /**
@@ -187,7 +304,12 @@ function gateLane(gate: GateView, edgeId: string, index: number): TimelineRow | 
   };
 }
 
-export function buildTimelineModel(snapshot: InstanceSnapshot, nowMs: number): TimelineModel {
+export function buildTimelineModel(
+  snapshot: InstanceSnapshot,
+  nowMs: number,
+  loopSelection?: LoopTimelineSelection,
+): TimelineModel {
+  if (loopSelection) return buildLoopTimelineModel(snapshot, nowMs, loopSelection);
   const rows: TimelineRow[] = [];
 
   // One row per task attempt — retries are separate task instances, so they

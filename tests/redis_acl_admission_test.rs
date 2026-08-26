@@ -1675,6 +1675,7 @@ async fn all_redis_diagnostics_startup_smoke_has_no_nats_dependency() {
         gate_signal_ids_ambient: Vec::new(),
         active_loop_targets: Vec::new(),
         loop_execution_context: None,
+        loop_capability: None,
     };
     let dispatch_key = format!("dispatch:{}", task.task_instance_id);
     let publisher = bundle
@@ -1928,6 +1929,7 @@ fn recovery_task_dispatch(
         gate_signal_ids_ambient: Vec::new(),
         active_loop_targets: Vec::new(),
         loop_execution_context: None,
+        loop_capability: None,
     }
 }
 

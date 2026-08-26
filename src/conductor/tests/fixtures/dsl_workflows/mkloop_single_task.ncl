@@ -1,4 +1,4 @@
-# One dormant canonical Loop region authored with the historical single-member
+# One canonical Loop region authored with the historical single-member
 # `task` alias. It carries an explicit finite limit and emits no legacy
 # `loop_control` declaration, predicate gate, or Loop scheduling self-edge.
 let utils = import "lib.ncl" in

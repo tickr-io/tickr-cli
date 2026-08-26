@@ -12,6 +12,7 @@ import type { InstanceSnapshot } from '@/api/client';
 import {
   useCancelRun,
   useInstanceReplays,
+  useInstanceLoopHistory,
   useInstanceSnapshot,
 } from '@/api/hooks';
 import { InstanceDetailPage } from './InstanceDetailPage';
@@ -22,6 +23,7 @@ vi.mock('@/api/hooks', async (importOriginal) => {
     ...actual,
     useCancelRun: vi.fn(),
     useInstanceReplays: vi.fn(),
+    useInstanceLoopHistory: vi.fn(),
     useInstanceSnapshot: vi.fn(),
   };
 });
@@ -109,6 +111,14 @@ describe('Instance version URL navigation', () => {
       error: null,
       refetch: vi.fn(),
     } as never);
+  vi.mocked(useInstanceLoopHistory).mockReturnValue({
+    data: undefined,
+    isSuccess: true,
+    hasNextPage: false,
+    isFetchingNextPage: false,
+    isLoading: false,
+    fetchNextPage: vi.fn(),
+  } as never);
     vi.mocked(useInstanceReplays).mockReturnValue({
       data: [],
       isLoading: false,

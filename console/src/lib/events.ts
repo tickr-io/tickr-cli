@@ -2,198 +2,216 @@
 // identity fallback over the generated normalized contract. Raw Event payloads
 // remain inspector evidence and are never decoded by presentation code.
 
-import type { Event } from '@/api/client';
-import { semanticTokenForState, STATE_TOKEN, type SemanticToken } from '@/api/normalize';
+import type { Event, EventCategory, EventType } from '@/api/client';
+import { semanticTokenForState, type SemanticToken } from '@/api/normalize';
 
 /**
- * Display category — a key-space the event log owns (event-type, not state),
- * but every category resolves into the *same* `SemanticToken` vocabulary the
- * state palette uses (see `EVENT_TOKEN`), so the two surfaces speak one colour
- * language. `waiting` is the unresolved-amber bucket (a parked turn, a gate
- * dispatched and awaiting its signal); `cancel` is terminal-red, aligned with
- * the state map's `cancelled`.
- */
-export type EventCat =
-  | 'workflow'
-  | 'task'
-  | 'gate'
-  | 'success'
-  | 'failure'
-  | 'cancel'
-  | 'waiting';
-
-/**
- * Category per current Tenant-visible event type. Cluster and timer internals
- * never reach the data plane. A future type is deliberately uncategorized and
- * receives neutral styling without failing the row.
- */
-export const EVENT_CAT: Record<string, EventCat> = {
-  CreateWorkflowInstance: 'workflow',
-  CancelWorkflowInstance: 'cancel',
-  WorkflowSubmitted: 'workflow',
-  WorkflowInstanceCreated: 'workflow',
-  WorkflowTriggered: 'workflow',
-  WorkflowCompleted: 'success',
-  WorkflowFailed: 'failure',
-  WorkflowCancelled: 'cancel',
-  WorkflowInstancePatched: 'workflow',
-  TaskInstanceCreated: 'task',
-  TaskQueued: 'task',
-  TaskDelivered: 'task',
-  TaskAssigned: 'task',
-  TaskStarted: 'task',
-  TaskCompleted: 'success',
-  TaskFailed: 'failure',
-  TaskParked: 'waiting',
-  TaskCancelled: 'cancel',
-  GateDispatched: 'waiting',
-  GateOutcome: 'gate',
-  GateTimeoutFired: 'failure',
-};
-
-/**
- * The event-log-local colour vocabulary: the five shared `SemanticToken`s PLUS
- * two event-log-only lifecycle hues the shared status palette does not hold —
- * `workflow-lifecycle` (violet/indigo) and `task-lifecycle` (cyan). The event
- * log owns its category key-space, so it widens the token vocabulary *here*
- * without touching the closed shared status union (`SemanticToken`) that the
- * graph node, badge, and timeline all resolve through — those hues would
- * dead-end at the badge variant and pollute the fixed status palette. The
- * outcome and gate buckets still resolve through the shared status tokens, so
- * cross-map parity with the state palette is untouched.
+ * Event-log-local colour vocabulary: the five shared state tokens plus the
+ * two lifecycle hues owned by the Event log.
  */
 export type EventLogToken = SemanticToken | 'workflow-lifecycle' | 'task-lifecycle';
 
-/**
- * Category → event-log token. Outcome buckets use the shared status palette;
- * workflow/task lifecycle retain their event-log-local hues.
- */
-export const EVENT_TOKEN: Record<EventCat, EventLogToken> = {
-  workflow: 'workflow-lifecycle',
-  task: 'task-lifecycle',
-  gate: 'info',
-  success: 'success',
-  failure: 'destructive',
-  cancel: 'neutral',
-  waiting: 'warning',
+type EventClassification = {
+  category: EventCategory;
+  token: EventLogToken;
+  action: string;
+  reasonAwareCancellation?: true;
 };
+
+/**
+ * One exhaustive Console classification over the generated server
+ * Tenant-Event vocabulary. A server EventType addition fails TypeScript until
+ * this map supplies its category, summary, and canonical colour.
+ */
+export const EVENT_CLASSIFICATION = {
+  CreateWorkflowInstance: {
+    category: 'Workflow',
+    token: 'workflow-lifecycle',
+    action: 'workflow instance requested',
+  },
+  CancelWorkflowInstance: {
+    category: 'Workflow',
+    token: 'neutral',
+    action: 'cancel requested',
+    reasonAwareCancellation: true,
+  },
+  WorkflowSubmitted: {
+    category: 'Workflow',
+    token: 'workflow-lifecycle',
+    action: 'workflow definition submitted',
+  },
+  WorkflowInstanceCreated: {
+    category: 'Workflow',
+    token: 'workflow-lifecycle',
+    action: 'workflow instance created',
+  },
+  WorkflowTriggered: {
+    category: 'Workflow',
+    token: 'workflow-lifecycle',
+    action: 'workflow triggered',
+  },
+  WorkflowCompleted: {
+    category: 'Workflow',
+    token: 'success',
+    action: 'workflow completed',
+  },
+  WorkflowFailed: {
+    category: 'Workflow',
+    token: 'destructive',
+    action: 'workflow failed',
+  },
+  WorkflowCancelled: {
+    category: 'Workflow',
+    token: 'neutral',
+    action: 'workflow cancelled',
+    reasonAwareCancellation: true,
+  },
+  WorkflowInstancePatched: {
+    category: 'Workflow',
+    token: 'workflow-lifecycle',
+    action: 'workflow instance patched',
+  },
+  TaskInstanceCreated: {
+    category: 'Task',
+    token: 'task-lifecycle',
+    action: 'task instance minted',
+  },
+  TaskQueued: {
+    category: 'Task',
+    token: 'task-lifecycle',
+    action: 'task queued for execution',
+  },
+  TaskDelivered: {
+    category: 'Task',
+    token: 'task-lifecycle',
+    action: 'task delivered',
+  },
+  TaskAssigned: {
+    category: 'Task',
+    token: 'task-lifecycle',
+    action: 'task assigned to executor',
+  },
+  TaskStarted: {
+    category: 'Task',
+    token: 'task-lifecycle',
+    action: 'task execution started',
+  },
+  TaskCompleted: {
+    category: 'Task',
+    token: 'success',
+    action: 'task completed',
+  },
+  TaskFailed: {
+    category: 'Task',
+    token: 'destructive',
+    action: 'task failed',
+  },
+  TaskParked: {
+    category: 'Task',
+    token: 'warning',
+    action: 'task parked — loop turn',
+  },
+  TaskCancelled: {
+    category: 'Task',
+    token: 'neutral',
+    action: 'task cancelled',
+    reasonAwareCancellation: true,
+  },
+  GateDispatched: {
+    category: 'Gate',
+    token: 'warning',
+    action: 'edge gates dispatched',
+  },
+  GateOutcome: {
+    category: 'Gate',
+    token: 'info',
+    action: 'gate outcome received',
+  },
+  GateTimeoutFired: {
+    category: 'Gate',
+    token: 'destructive',
+    action: 'edge gates expired — no wakeup in time',
+  },
+  LoopActivated: {
+    category: 'Loop',
+    token: 'info',
+    action: 'Loop activation started',
+  },
+  LoopIterationAdvanced: {
+    category: 'Loop',
+    token: 'info',
+    action: 'Loop iteration advanced',
+  },
+  LoopEntryCoalesced: {
+    category: 'Loop',
+    token: 'info',
+    action: 'Loop entry coalesced',
+  },
+  LoopSucceeded: {
+    category: 'Loop',
+    token: 'success',
+    action: 'Loop succeeded',
+  },
+  LoopFailed: {
+    category: 'Loop',
+    token: 'destructive',
+    action: 'Loop failed',
+  },
+  LoopExhausted: {
+    category: 'Loop',
+    token: 'warning',
+    action: 'Loop exhausted',
+  },
+  LoopCancelled: {
+    category: 'Loop',
+    token: 'neutral',
+    action: 'Loop cancelled',
+    reasonAwareCancellation: true,
+  },
+  LoopControlIgnored: {
+    category: 'Loop',
+    token: 'neutral',
+    action: 'Loop control ignored',
+  },
+} satisfies Record<EventType, EventClassification>;
+
+export const TENANT_EVENT_TYPES = Object.keys(EVENT_CLASSIFICATION) as EventType[];
+export const EVENT_CATEGORY_OPTIONS = Object.values(EVENT_CLASSIFICATION).reduce<EventCategory[]>(
+  (categories, classification) => {
+    if (!categories.includes(classification.category)) categories.push(classification.category);
+    return categories;
+  },
+  [],
+);
 
 type EventFacts = Event['normalized']['facts'];
 type EventEntity = NonNullable<Event['normalized']['subject']>;
+const EVENT_ACTION_BY_FACT_KIND: Partial<Record<EventFacts['kind'], string>> =
+  Object.fromEntries(
+    Object.entries(EVENT_CLASSIFICATION).map(([eventType, classification]) => [
+      eventType.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase(),
+      classification.action,
+    ]),
+  );
 
-/** Resolve an event through its canonical category and payload-proven reason. */
+
+const EVENT_CLASSIFICATION_BY_TYPE: Partial<Record<string, EventClassification>> =
+  EVENT_CLASSIFICATION;
+
+/** Resolve cancellations through the shared reason-aware state resolver. */
 export function eventToken(eventType: string, facts?: EventFacts): EventLogToken {
-  const cat = EVENT_CAT[eventType];
-  if (cat === undefined) return 'neutral';
-  if (cat === 'cancel') {
-    const reason =
-      facts && 'reason' in facts && typeof facts.reason === 'string' ? facts.reason : null;
-    return semanticTokenForState('cancelled', reason);
+  const classification = EVENT_CLASSIFICATION_BY_TYPE[eventType];
+  if (!classification) return 'neutral';
+  if (!classification.reasonAwareCancellation) return classification.token;
+
+  let reason: string | null = null;
+  if (facts && 'reason' in facts && typeof facts.reason === 'string') {
+    reason = facts.reason;
+  } else if (facts && 'cause' in facts && typeof facts.cause === 'string') {
+    reason = facts.cause;
   }
-  return EVENT_TOKEN[cat];
+  return semanticTokenForState('cancelled', reason);
 }
-
-/**
- * Event types whose colour MUST track a canonical state's colour — the shared
- * semantics across the two key-spaces. The cross-map parity test asserts
- * `eventToken(type)` equals `STATE_TOKEN[state]` for each pair (reading the
- * real state table, not a copy), so recolouring one map without the other
- * fails CI.
- */
-export const EVENT_STATE_PARITY: ReadonlyArray<[string, keyof typeof STATE_TOKEN]> = [
-  ['WorkflowCompleted', 'completed'],
-  ['TaskCompleted', 'completed'],
-  ['WorkflowFailed', 'failed'],
-  ['TaskFailed', 'failed'],
-  ['WorkflowCancelled', 'cancelled'],
-  ['TaskCancelled', 'cancelled'],
-  ['TaskParked', 'parked'],
-];
-
-/**
- * Operator filters include both entity families and every lifecycle/outcome
- * category. Unknown future Events remain visible only under All.
- */
-export const FILTERS = [
-  'All',
-  'Workflow',
-  'Task',
-  'Gate',
-  'Success',
-  'Failure',
-  'Cancelled',
-  'Waiting',
-] as const;
-export type EventFilter = (typeof FILTERS)[number];
-const WORKFLOW_TYPES = new Set([
-  'CreateWorkflowInstance',
-  'CancelWorkflowInstance',
-  'WorkflowSubmitted',
-  'WorkflowInstanceCreated',
-  'WorkflowTriggered',
-  'WorkflowCompleted',
-  'WorkflowFailed',
-  'WorkflowCancelled',
-  'WorkflowInstancePatched',
-]);
-const TASK_TYPES = new Set([
-  'TaskInstanceCreated',
-  'TaskQueued',
-  'TaskDelivered',
-  'TaskAssigned',
-  'TaskStarted',
-  'TaskCompleted',
-  'TaskFailed',
-  'TaskCancelled',
-  'TaskParked',
-]);
-const GATE_TYPES = new Set(['GateDispatched', 'GateOutcome', 'GateTimeoutFired']);
-
-export function matchesFilter(eventType: string, filter: EventFilter): boolean {
-  switch (filter) {
-    case 'All':
-      return true;
-    case 'Workflow':
-      return WORKFLOW_TYPES.has(eventType);
-    case 'Task':
-      return TASK_TYPES.has(eventType);
-    case 'Gate':
-      return GATE_TYPES.has(eventType);
-    case 'Success':
-      return EVENT_CAT[eventType] === 'success';
-    case 'Failure':
-      return EVENT_CAT[eventType] === 'failure';
-    case 'Cancelled':
-      return EVENT_CAT[eventType] === 'cancel';
-    case 'Waiting':
-      return EVENT_CAT[eventType] === 'waiting';
-  }
-}
-
-const ACTION = {
-  create_workflow_instance: 'workflow instance requested',
-  cancel_workflow_instance: 'cancel requested',
-  workflow_submitted: 'workflow definition submitted',
-  workflow_instance_created: 'workflow instance created',
-  workflow_triggered: 'workflow triggered',
-  workflow_completed: 'workflow completed',
-  workflow_failed: 'workflow failed',
-  workflow_cancelled: 'workflow cancelled',
-  workflow_instance_patched: 'workflow instance patched',
-  task_instance_created: 'task instance minted',
-  task_queued: 'task queued for execution',
-  task_delivered: 'task delivered',
-  task_assigned: 'task assigned to executor',
-  task_started: 'task execution started',
-  task_completed: 'task completed',
-  task_failed: 'task failed',
-  task_parked: 'task parked — loop turn',
-  task_cancelled: 'task cancelled',
-  gate_dispatched: 'edge gates dispatched',
-  gate_outcome: 'gate outcome received',
-  gate_timeout_fired: 'edge gates expired — no wakeup in time',
-  unknown: 'event recorded',
-} satisfies Record<EventFacts['kind'], string>;
 
 const KIND_LABEL: Record<EventEntity['kind'], string> = {
   Tenant: 'Tenant',
@@ -206,6 +224,7 @@ const KIND_LABEL: Record<EventEntity['kind'], string> = {
   Executor: 'Executor',
   Patch: 'Patch',
   ExternalEvent: 'External Event',
+  Loop: 'Loop',
 };
 
 export function entityKindLabel(kind: EventEntity['kind']): string {
@@ -216,6 +235,27 @@ export function entityKindLabel(kind: EventEntity['kind']): string {
 export function entityDisplay(entity: EventEntity): string {
   return entity.name || entity.code || entity.id;
 }
+export type EventFactChip = {
+  label: 'Loop' | 'Activation' | 'Iteration' | 'Command' | 'Cause';
+  value: string;
+};
+
+function factChips(subject: EventEntity | null, facts: EventFacts): EventFactChip[] {
+  if (!('activation_id' in facts) || !('iteration' in facts)) return [];
+
+  const chips: EventFactChip[] = [];
+  if (subject?.kind === 'Loop') {
+    chips.push({ label: 'Loop', value: entityDisplay(subject) });
+  }
+  chips.push(
+    { label: 'Activation', value: facts.activation_id },
+    { label: 'Iteration', value: String(facts.iteration) },
+  );
+  if (facts.command) chips.push({ label: 'Command', value: facts.command });
+  if (facts.cause) chips.push({ label: 'Cause', value: facts.cause });
+  return chips;
+}
+
 
 function factContext(facts: EventFacts): string[] {
   const context: string[] = [];
@@ -252,6 +292,7 @@ export function describeEvent(ev: Pick<Event, 'normalized'>): {
   action: string;
   subject: EventEntity | null;
   context: string[];
+  chips: EventFactChip[];
 } {
   const subject = ev.normalized.subject ?? null;
   const related = ev.normalized.references
@@ -262,9 +303,10 @@ export function describeEvent(ev: Pick<Event, 'normalized'>): {
     .slice(0, 2)
     .map((reference) => `${entityKindLabel(reference.kind)} ${entityDisplay(reference)}`);
   return {
-    action: ACTION[ev.normalized.facts.kind],
+    action: EVENT_ACTION_BY_FACT_KIND[ev.normalized.facts.kind] ?? 'event recorded',
     subject,
     context: [...factContext(ev.normalized.facts), ...related],
+    chips: factChips(subject, ev.normalized.facts),
   };
 }
 

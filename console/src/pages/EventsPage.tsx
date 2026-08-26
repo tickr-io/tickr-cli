@@ -12,7 +12,7 @@ import type {
   EventHistoryQuery,
   EventType,
 } from '@/api/client';
-import { EVENT_CAT } from '@/lib/events';
+import { EVENT_CATEGORY_OPTIONS, TENANT_EVENT_TYPES } from '@/lib/events';
 import { EventRow } from '@/components/EventRow';
 import { EventInspector } from '@/components/EventInspector';
 import { OperatorCode } from '@/components/OperatorCode';
@@ -97,14 +97,13 @@ function ServerEventInspector({
   );
 }
 
-const CATEGORY_OPTIONS = ['Workflow', 'Task', 'Gate'] satisfies readonly EventCategory[];
 const ATTENTION_OPTIONS = [
   'Success',
   'Failure',
   'Cancellation',
   'Waiting',
 ] satisfies readonly EventAttention[];
-const EVENT_TYPE_OPTIONS = Object.keys(EVENT_CAT).sort() as EventType[];
+const EVENT_TYPE_OPTIONS = [...TENANT_EVENT_TYPES].sort();
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function toggleValue<T>(values: readonly T[], value: T): T[] {
@@ -344,7 +343,7 @@ export function EventsPage() {
               <fieldset className="min-w-0">
                 <legend className="mb-1.5 text-xs font-medium text-foreground">Category</legend>
                 <div className="flex flex-wrap gap-1.5">
-                  {CATEGORY_OPTIONS.map((category) => (
+                  {EVENT_CATEGORY_OPTIONS.map((category) => (
                     <button
                       key={category}
                       type="button"

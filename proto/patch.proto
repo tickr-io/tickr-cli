@@ -253,6 +253,7 @@ message PatchOutcomeKind {
   oneof kind {
     Applied applied = 1;
     Rejected rejected = 2;
+    Unsupported unsupported = 3;
   }
 
   // Apply succeeded; `version` is the Instance version the apply produced.
@@ -262,6 +263,12 @@ message PatchOutcomeKind {
 
   // Apply refused; `reason` is the human-readable cause.
   message Rejected {
+    string reason = 1;
+  }
+
+  // Apply refused because the complete footprint intersects protected
+  // canonical Loop-region structure. Distinct from ordinary conflicts.
+  message Unsupported {
     string reason = 1;
   }
 }

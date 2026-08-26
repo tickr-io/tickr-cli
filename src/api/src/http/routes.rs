@@ -2351,6 +2351,22 @@ fn build_loop_control_request(
     headers: &HeaderMap,
     body: LoopControlBody,
 ) -> Result<api::ApiCommandRequest, &'static str> {
+    build_loop_control_request_for_tenant(
+        workflow_instance_id,
+        loop_name,
+        headers,
+        body,
+        tickr_proto::TenantId::from_env(),
+    )
+}
+
+fn build_loop_control_request_for_tenant(
+    workflow_instance_id: &str,
+    loop_name: &str,
+    headers: &HeaderMap,
+    body: LoopControlBody,
+    tenant_id: tickr_proto::TenantId,
+) -> Result<api::ApiCommandRequest, &'static str> {
     let workflow_instance_id =
         Uuid::parse_str(workflow_instance_id).map_err(|_| "invalid Workflow-instance id")?;
     if loop_name.trim().is_empty() {
@@ -2368,7 +2384,7 @@ fn build_loop_control_request(
     Ok(api::ApiCommandRequest {
         body: Some(api::api_command_request::Body::LoopControl(
             api::LoopControlRequest {
-                tenant_id: tickr_proto::TenantId::from_env().to_string(),
+                tenant_id: tenant_id.to_string(),
                 workflow_instance_id: workflow_instance_id.to_string(),
                 loop_name: loop_name.to_owned(),
                 expected_activation_id: body.expected_activation_id.to_string(),
@@ -4444,6 +4460,7 @@ fn parse_event_category(
         "Workflow" => Ok(tickr_migrations::event_repository::EventCategory::Workflow),
         "Task" => Ok(tickr_migrations::event_repository::EventCategory::Task),
         "Gate" => Ok(tickr_migrations::event_repository::EventCategory::Gate),
+        "Loop" => Ok(tickr_migrations::event_repository::EventCategory::Loop),
         _ => Err("unknown category"),
     }
 }
@@ -4484,6 +4501,14 @@ fn parse_event_type(value: &str) -> Result<&'static str, &'static str> {
         "GateDispatched" => EventType::GateDispatched,
         "GateOutcome" => EventType::GateOutcome,
         "GateTimeoutFired" => EventType::GateTimeoutFired,
+        "LoopActivated" => EventType::LoopActivated,
+        "LoopIterationAdvanced" => EventType::LoopIterationAdvanced,
+        "LoopEntryCoalesced" => EventType::LoopEntryCoalesced,
+        "LoopSucceeded" => EventType::LoopSucceeded,
+        "LoopFailed" => EventType::LoopFailed,
+        "LoopExhausted" => EventType::LoopExhausted,
+        "LoopCancelled" => EventType::LoopCancelled,
+        "LoopControlIgnored" => EventType::LoopControlIgnored,
         _ => return Err("unknown event_type"),
     };
     Ok(value.as_str())
@@ -4581,6 +4606,7 @@ fn event_filter_fingerprint(
             tickr_migrations::event_repository::EventCategory::Workflow => "Workflow",
             tickr_migrations::event_repository::EventCategory::Task => "Task",
             tickr_migrations::event_repository::EventCategory::Gate => "Gate",
+            tickr_migrations::event_repository::EventCategory::Loop => "Loop",
         }).collect::<Vec<_>>(),
         "event_type": filter.event_types,
         "attention": filter.attention.iter().map(|value| match value {
@@ -5696,7 +5722,7 @@ pub async fn start_http_server_with_fleet_status(
 #[cfg(test)]
 mod tests {
     use super::{
-        build_loop_control_request, decode_event_cursor, encode_event_cursor,
+        build_loop_control_request_for_tenant, decode_event_cursor, encode_event_cursor,
         event_filter_fingerprint, lite_admits_request, logs_error_response, order_upcoming,
         parse_events_query, project_normalized_event_rows, public_http_error, readiness_status,
         render_loop_control, run_name_within_cap, EventCursorDirection, LoopControlBody,
@@ -5734,6 +5760,18 @@ mod tests {
         ));
         let changed = parse_events_query(Some("category=Gate")).unwrap();
         assert!(decode_event_cursor(&encoded, event_filter_fingerprint(&changed.filter)).is_err());
+        let loops = parse_events_query(Some(
+            "category=Loop&event_type=LoopActivated&event_type=LoopControlIgnored",
+        ))
+        .unwrap();
+        assert_eq!(
+            loops.filter.categories,
+            vec![tickr_migrations::event_repository::EventCategory::Loop]
+        );
+        assert_eq!(
+            loops.filter.event_types,
+            vec!["LoopActivated", "LoopControlIgnored"]
+        );
     }
 
     #[derive(Clone, Copy)]
@@ -6395,7 +6433,8 @@ mod tests {
             HeaderValue::from_str(&command_id.to_string()).unwrap(),
         );
 
-        let request = build_loop_control_request(
+        let tenant_id = tickr_proto::TenantId::from_slug("test");
+        let request = build_loop_control_request_for_tenant(
             &workflow_instance_id.to_string(),
             "review",
             &headers,
@@ -6403,16 +6442,14 @@ mod tests {
                 expected_activation_id: activation_id,
                 command: LoopControlCommandBody::Done,
             },
+            tenant_id,
         )
         .expect("valid Loop-control request");
 
         let Some(api::api_command_request::Body::LoopControl(request)) = request.body else {
             panic!("Loop-control command body");
         };
-        assert_eq!(
-            request.tenant_id,
-            tickr_proto::TenantId::from_env().to_string()
-        );
+        assert_eq!(request.tenant_id, tenant_id.to_string());
         assert_eq!(
             request.workflow_instance_id,
             workflow_instance_id.to_string()
@@ -6432,11 +6469,12 @@ mod tests {
             command: LoopControlCommandBody::Cancel,
         };
 
-        assert!(build_loop_control_request(
+        assert!(build_loop_control_request_for_tenant(
             &workflow_instance_id,
             "review",
             &HeaderMap::new(),
             body(),
+            tickr_proto::TenantId::from_slug("test"),
         )
         .is_err());
 
@@ -6450,17 +6488,28 @@ mod tests {
             "Idempotency-Key",
             HeaderValue::from_str(&Uuid::new_v4().to_string()).unwrap(),
         );
-        assert!(
-            build_loop_control_request(&workflow_instance_id, "review", &duplicate, body())
-                .is_err()
-        );
+        assert!(build_loop_control_request_for_tenant(
+            &workflow_instance_id,
+            "review",
+            &duplicate,
+            body(),
+            tickr_proto::TenantId::from_slug("test"),
+        )
+        .is_err());
 
         let invalid_command = serde_json::from_value::<LoopControlBody>(serde_json::json!({
             "expected_activation_id": activation_id,
             "command": "continue"
         }));
         assert!(invalid_command.is_err());
-        assert!(build_loop_control_request("not-a-uuid", "review", &duplicate, body()).is_err());
+        assert!(build_loop_control_request_for_tenant(
+            "not-a-uuid",
+            "review",
+            &duplicate,
+            body(),
+            tickr_proto::TenantId::from_slug("test"),
+        )
+        .is_err());
     }
 
     #[tokio::test]

@@ -316,7 +316,7 @@ async fn two_disjoint_loop_definition_registers_through_internal_seam() {
         "default",
     )
     .await
-    .expect("two canonical Loop regions parse through the dormant internal seam");
+    .expect("two canonical Loop regions parse through the admitted definition seam");
 
     assert_eq!(definition.loop_regions.len(), 2);
     let review = definition

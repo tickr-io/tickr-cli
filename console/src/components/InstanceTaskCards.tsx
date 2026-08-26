@@ -1,3 +1,4 @@
+import { useMemo } from 'react';
 import { ArrowDownLeft, ArrowUpRight, Key, Radio, Zap } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { Badge } from '@/components/ui/badge';
@@ -6,6 +7,8 @@ import { StateBadge } from '@/components/StateBadge';
 import { OperatorCode } from '@/components/OperatorCode';
 import { killConfirmationLabel } from '@/api/normalize';
 import { taskTypeView } from '@/lib/taskType';
+import { normalizeFlow, projectFlowTopology } from '@/lib/flowModel';
+import { authoredTaskNavigation } from '@/lib/loopRegionLayout';
 import type { InstanceSnapshot, SnapshotTaskDef, SnapshotTaskInstance } from '@/api/client';
 
 /**
@@ -150,6 +153,21 @@ export function InstanceTaskCards({
   onLogs: (taskInstance: SnapshotTaskInstance) => void;
 }) {
   const navigate = useNavigate();
+  const topology = useMemo(
+    () => projectFlowTopology(normalizeFlow({ kind: 'instance', snapshot })),
+    [snapshot],
+  );
+  const navigation = useMemo(
+    () => authoredTaskNavigation(snapshot.loop_history?.definitions, topology),
+    [snapshot.loop_history?.definitions, topology],
+  );
+  const taskById = new Map(snapshot.tasks.map((task) => [task.id, task]));
+  const orderedTasks = navigation.taskIds.flatMap((taskId) => {
+    const task = taskById.get(taskId);
+    return task ? [task] : [];
+  });
+  const orderedTaskIds = new Set(navigation.taskIds);
+  orderedTasks.push(...snapshot.tasks.filter((task) => !orderedTaskIds.has(task.id)));
   // Latest attempt per task definition — earlier attempts stay reachable
   // through the Timeline; the card overlays the current truth.
   const currentByTask = new Map<string, SnapshotTaskInstance>();
@@ -159,7 +177,19 @@ export function InstanceTaskCards({
   }
   return (
     <div className="taskdef-list">
-      {snapshot.tasks.map((def) => {
+      {navigation.diagnostics.length > 0 && (
+        <div
+          className="authored-navigation-diagnostic"
+          role="status"
+          tabIndex={0}
+          data-authored-navigation-diagnostic
+        >
+          {navigation.diagnostics.map((item, index) => (
+            <p key={`${item.code}:${item.subjectId ?? 'instance'}:${index}`}>{item.message}</p>
+          ))}
+        </div>
+      )}
+      {orderedTasks.map((def) => {
         const current = currentByTask.get(def.id);
         return (
           <InstanceTaskCard
@@ -175,7 +205,7 @@ export function InstanceTaskCards({
           />
         );
       })}
-      {snapshot.tasks.length === 0 && (
+      {orderedTasks.length === 0 && (
         <div className="text-sm text-muted-foreground">This workflow declares no tasks.</div>
       )}
     </div>

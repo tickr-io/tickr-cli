@@ -815,6 +815,7 @@ components:
       - Workflow
       - Task
       - Gate
+      - Loop
       type: string
     EventEntityKind:
       enum:
@@ -828,6 +829,7 @@ components:
       - Executor
       - Patch
       - ExternalEvent
+      - Loop
       type: string
     EventFacts:
       oneOf:
@@ -1245,6 +1247,278 @@ components:
         - kind
         type: object
       - properties:
+          activation_id:
+            format: uuid
+            type: string
+          cause:
+            type:
+            - string
+            - 'null'
+          command:
+            type:
+            - string
+            - 'null'
+          iteration:
+            format: int32
+            minimum: 0
+            type: integer
+          kind:
+            enum:
+            - loop_activated
+            type: string
+          parent_activation_id:
+            format: uuid
+            type:
+            - string
+            - 'null'
+          workflow_instance_id:
+            format: uuid
+            type: string
+        required:
+        - workflow_instance_id
+        - activation_id
+        - iteration
+        - kind
+        type: object
+      - properties:
+          activation_id:
+            format: uuid
+            type: string
+          cause:
+            type:
+            - string
+            - 'null'
+          command:
+            type:
+            - string
+            - 'null'
+          iteration:
+            format: int32
+            minimum: 0
+            type: integer
+          kind:
+            enum:
+            - loop_iteration_advanced
+            type: string
+          parent_activation_id:
+            format: uuid
+            type:
+            - string
+            - 'null'
+          workflow_instance_id:
+            format: uuid
+            type: string
+        required:
+        - workflow_instance_id
+        - activation_id
+        - iteration
+        - kind
+        type: object
+      - properties:
+          activation_id:
+            format: uuid
+            type: string
+          cause:
+            type:
+            - string
+            - 'null'
+          command:
+            type:
+            - string
+            - 'null'
+          iteration:
+            format: int32
+            minimum: 0
+            type: integer
+          kind:
+            enum:
+            - loop_entry_coalesced
+            type: string
+          parent_activation_id:
+            format: uuid
+            type:
+            - string
+            - 'null'
+          workflow_instance_id:
+            format: uuid
+            type: string
+        required:
+        - workflow_instance_id
+        - activation_id
+        - iteration
+        - kind
+        type: object
+      - properties:
+          activation_id:
+            format: uuid
+            type: string
+          cause:
+            type:
+            - string
+            - 'null'
+          command:
+            type:
+            - string
+            - 'null'
+          iteration:
+            format: int32
+            minimum: 0
+            type: integer
+          kind:
+            enum:
+            - loop_succeeded
+            type: string
+          parent_activation_id:
+            format: uuid
+            type:
+            - string
+            - 'null'
+          workflow_instance_id:
+            format: uuid
+            type: string
+        required:
+        - workflow_instance_id
+        - activation_id
+        - iteration
+        - kind
+        type: object
+      - properties:
+          activation_id:
+            format: uuid
+            type: string
+          cause:
+            type:
+            - string
+            - 'null'
+          command:
+            type:
+            - string
+            - 'null'
+          iteration:
+            format: int32
+            minimum: 0
+            type: integer
+          kind:
+            enum:
+            - loop_failed
+            type: string
+          parent_activation_id:
+            format: uuid
+            type:
+            - string
+            - 'null'
+          workflow_instance_id:
+            format: uuid
+            type: string
+        required:
+        - workflow_instance_id
+        - activation_id
+        - iteration
+        - kind
+        type: object
+      - properties:
+          activation_id:
+            format: uuid
+            type: string
+          cause:
+            type:
+            - string
+            - 'null'
+          command:
+            type:
+            - string
+            - 'null'
+          iteration:
+            format: int32
+            minimum: 0
+            type: integer
+          kind:
+            enum:
+            - loop_exhausted
+            type: string
+          parent_activation_id:
+            format: uuid
+            type:
+            - string
+            - 'null'
+          workflow_instance_id:
+            format: uuid
+            type: string
+        required:
+        - workflow_instance_id
+        - activation_id
+        - iteration
+        - kind
+        type: object
+      - properties:
+          activation_id:
+            format: uuid
+            type: string
+          cause:
+            type:
+            - string
+            - 'null'
+          command:
+            type:
+            - string
+            - 'null'
+          iteration:
+            format: int32
+            minimum: 0
+            type: integer
+          kind:
+            enum:
+            - loop_cancelled
+            type: string
+          parent_activation_id:
+            format: uuid
+            type:
+            - string
+            - 'null'
+          workflow_instance_id:
+            format: uuid
+            type: string
+        required:
+        - workflow_instance_id
+        - activation_id
+        - iteration
+        - kind
+        type: object
+      - properties:
+          activation_id:
+            format: uuid
+            type: string
+          cause:
+            type:
+            - string
+            - 'null'
+          command:
+            type:
+            - string
+            - 'null'
+          iteration:
+            format: int32
+            minimum: 0
+            type: integer
+          kind:
+            enum:
+            - loop_control_ignored
+            type: string
+          parent_activation_id:
+            format: uuid
+            type:
+            - string
+            - 'null'
+          workflow_instance_id:
+            format: uuid
+            type: string
+        required:
+        - workflow_instance_id
+        - activation_id
+        - iteration
+        - kind
+        type: object
+      - properties:
           kind:
             enum:
             - unknown
@@ -1487,6 +1761,14 @@ components:
       - GateDispatched
       - GateOutcome
       - GateTimeoutFired
+      - LoopActivated
+      - LoopIterationAdvanced
+      - LoopEntryCoalesced
+      - LoopSucceeded
+      - LoopFailed
+      - LoopExhausted
+      - LoopCancelled
+      - LoopControlIgnored
       type: string
     ExecutorCapacityInterpretation:
       description: Public API contract.

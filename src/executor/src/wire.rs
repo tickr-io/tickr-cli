@@ -122,6 +122,10 @@ pub fn encode_dispatch(task: &DispatchedTask) -> Vec<u8> {
             .loop_execution_context
             .as_ref()
             .map(execution_context_to_proto),
+        loop_capability: task
+            .loop_execution_context
+            .as_ref()
+            .map(|_| tc::canonical_loop_capability()),
         ..Default::default()
     }
     .encode_to_vec()
@@ -149,6 +153,10 @@ pub fn decode_dispatch(bytes: &[u8]) -> Result<DispatchedTask> {
         .loop_execution_context
         .map(|context| execution_context_from_proto(context, "TaskDispatch"))
         .transpose()?;
+    if loop_execution_context.is_some() {
+        tc::validate_loop_capability(p.loop_capability.as_ref())
+            .map_err(|error| anyhow!("TaskDispatch Loop capability rejected: {error}"))?;
+    }
     let mut target_names = HashSet::with_capacity(p.active_loop_targets.len());
     let mut active_loop_targets = Vec::with_capacity(p.active_loop_targets.len());
     for target in p.active_loop_targets {
@@ -359,6 +367,7 @@ mod tests {
             gate_signal_ids_ambient: vec![ambient.to_string()],
             active_loop_targets: Vec::new(),
             loop_execution_context: None,
+            loop_capability: None,
         };
 
         let decoded = decode_dispatch(&proto.encode_to_vec()).expect("decode");
@@ -430,6 +439,52 @@ mod tests {
             decoded.kind,
             Some(tc::task_event::Kind::Completed(_))
         ));
+    }
+
+    #[test]
+    fn loop_capability_guard_rejects_absent_mixed_and_context_losing_dispatch() {
+        let context = tc::LoopExecutionContext {
+            loop_id: Uuid::new_v4().to_string(),
+            activation_id: Uuid::new_v4().to_string(),
+            iteration: 1,
+        };
+        let dispatch = |capability| tc::TaskDispatch {
+            task_instance_id: Uuid::new_v4().to_string(),
+            task_id: Uuid::new_v4().to_string(),
+            workflow_instance_id: Uuid::new_v4().to_string(),
+            workflow_id: Uuid::new_v4().to_string(),
+            name: "loop-member".to_owned(),
+            nix_expression_path: "/p".to_owned(),
+            active_loop_targets: vec![tc::ActiveLoopTarget {
+                name: "review".to_owned(),
+                loop_id: context.loop_id.clone(),
+                activation_id: context.activation_id.clone(),
+            }],
+            loop_execution_context: Some(context.clone()),
+            loop_capability: capability,
+            ..Default::default()
+        };
+
+        let absent = decode_dispatch(&dispatch(None).encode_to_vec())
+            .expect_err("missing capability must reject before launch");
+        assert!(absent.to_string().contains("descriptor is absent"));
+
+        let mut mixed = tc::canonical_loop_capability();
+        mixed.conductor_protocol = "loop-regions-v2".to_owned();
+        let mixed = decode_dispatch(&dispatch(Some(mixed)).encode_to_vec())
+            .expect_err("mixed Conductor support must reject before launch");
+        assert!(mixed.to_string().contains("mixed Conductor version"));
+
+        let mut context_losing = tc::canonical_loop_capability();
+        context_losing.coordination_preserves_execution_context = false;
+        let context_losing = decode_dispatch(&dispatch(Some(context_losing)).encode_to_vec())
+            .expect_err("context-losing coordination must reject before launch");
+        assert!(context_losing
+            .to_string()
+            .contains("coordination execution-context"));
+
+        decode_dispatch(&dispatch(Some(tc::canonical_loop_capability())).encode_to_vec())
+            .expect("complete evidence preserves the internal Executor seam");
     }
 
     #[test]

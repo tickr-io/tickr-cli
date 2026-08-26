@@ -2224,6 +2224,7 @@ fn recovery_task_dispatch() -> tc::TaskDispatch {
         gate_signal_ids_ambient: Vec::new(),
         active_loop_targets: Vec::new(),
         loop_execution_context: None,
+        loop_capability: None,
     }
 }
 

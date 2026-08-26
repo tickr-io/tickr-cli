@@ -1,4 +1,5 @@
 import { Focus, Minus, Plus, ScanSearch } from 'lucide-react';
+import type { ReactNode } from 'react';
 import { GraphGateGlyph, type GraphGateKind } from '@/components/GraphGateGlyph';
 import { TaskKindMarker } from '@/components/TaskKindMarker';
 import type { GraphCameraController } from '@/hooks/useGraphCamera';
@@ -18,6 +19,7 @@ export interface GraphFreshness {
 interface GraphChromeProps {
   camera: GraphCameraController;
   routingAliases: readonly RoutingVariableAlias[];
+  containmentBreadcrumbs?: ReactNode;
   selectionNotice?: string | null;
   freshness?: GraphFreshness;
 }
@@ -158,11 +160,13 @@ function GraphLegend({ routingAliases }: { routingAliases: readonly RoutingVaria
 export function GraphChrome({
   camera,
   routingAliases,
+  containmentBreadcrumbs,
   selectionNotice,
   freshness,
 }: GraphChromeProps) {
   return (
     <div className="hg-chrome" data-graph-chrome>
+      {containmentBreadcrumbs}
       <div className="hg-camera-controls" role="toolbar" aria-label="Graph camera">
         <button type="button" onClick={camera.zoomOut} aria-label="Zoom out" title="Zoom out">
           <Minus size={14} aria-hidden />

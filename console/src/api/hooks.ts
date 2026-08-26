@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   useMutation,
+  useInfiniteQuery,
   useQuery,
   useQueryClient,
   type UseQueryOptions,
@@ -14,6 +15,7 @@ import type {
   WorkflowDetail,
   WorkflowInstance,
   InstanceSnapshot,
+  LoopHistoryPage,
   InstanceContext,
   TaskInstance,
   ClockResponse,
@@ -246,6 +248,30 @@ export function useInstanceSnapshot(instanceId: string | undefined, opts?: Opts<
     enabled: !!instanceId,
     refetchInterval: (query) => instanceSnapshotPollInterval(query.state.data?.state),
     ...opts,
+  });
+}
+
+/** Cursor pages extend the bounded Loop facts carried by the polled snapshot.
+ * The first page intentionally overlaps the snapshot; callers merge by record
+ * identity and keep the live snapshot copy. */
+export function useInstanceLoopHistory(instanceId: string | undefined, enabled: boolean) {
+  return useInfiniteQuery({
+    queryKey: ['loopHistory', instanceId],
+    queryFn: ({ pageParam }) =>
+      unwrap(
+        api.GET('/api/workflows/instances/{id}/loops/history', {
+          params: {
+            path: { id: instanceId! },
+            query: {
+              limit: 50,
+              ...(pageParam ? { cursor: pageParam } : {}),
+            },
+          },
+        }),
+      ) as Promise<LoopHistoryPage>,
+    initialPageParam: null as string | null,
+    getNextPageParam: (lastPage) => lastPage.next_cursor ?? undefined,
+    enabled: !!instanceId && enabled,
   });
 }
 

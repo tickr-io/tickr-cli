@@ -12,6 +12,7 @@ import {
   useCancelRun,
   useCancelTask,
   useInstanceSnapshot,
+  useInstanceLoopHistory,
   useInstanceReplays,
   useReplayRun,
   usePatchSource,
@@ -25,6 +26,7 @@ vi.mock('@/api/hooks', async (importOriginal) => {
   return {
     ...actual,
     useInstanceSnapshot: vi.fn(),
+    useInstanceLoopHistory: vi.fn(),
     useCancelRun: vi.fn(),
     useInstanceReplays: vi.fn(),
     useCancelTask: vi.fn(),
@@ -138,6 +140,14 @@ describe('detail-page URL tabs', () => {
       isLoading: false,
       error: null,
       refetch: vi.fn(),
+    } as never);
+    vi.mocked(useInstanceLoopHistory).mockReturnValue({
+      data: undefined,
+      isSuccess: true,
+      hasNextPage: false,
+      isFetchingNextPage: false,
+      isLoading: false,
+      fetchNextPage: vi.fn(),
     } as never);
     vi.mocked(useInstanceReplays).mockReturnValue({
       data: [],

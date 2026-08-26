@@ -100,6 +100,7 @@ fn encode_dispatch(
         gate_signal_ids_ambient: vec![],
         active_loop_targets,
         loop_execution_context,
+        loop_capability: Some(tc::canonical_loop_capability()),
     };
     dispatch.encode_to_vec()
 }
@@ -148,6 +149,7 @@ async fn delivered_is_emitted_only_after_the_publish_ack() {
         workflow_instance_id,
         workflow_id,
         Some(loop_execution_context.clone()),
+        Some(tc::canonical_loop_capability()),
     )
     .await
     .expect("publish dispatch and deliver");

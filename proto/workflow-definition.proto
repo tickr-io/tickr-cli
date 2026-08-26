@@ -45,7 +45,7 @@ message WorkflowDefinition {
   // Operator-meaningful labels copied onto every materialized instance.
   map<string, string> tags = 13;
   // Explicit, parent-linked Loop regions in author declaration order.
-  // Dormant until the full loop-regions capability is enabled.
+  // Admitted only when the complete loop-regions-v1 capability is active.
   repeated LoopRegionDefinition loop_regions = 14;
 }
 

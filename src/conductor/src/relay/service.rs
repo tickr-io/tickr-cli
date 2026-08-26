@@ -15,10 +15,10 @@ use async_nats::HeaderMap;
 use async_stream;
 use futures::{Stream, StreamExt};
 use prost::Message;
-use std::collections::{BTreeMap, Bound};
+use std::collections::{hash_map::Entry, BTreeMap, Bound, HashMap};
 use std::error::Error as StdError;
 use std::future::Future;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::Duration;
 use tickr_proto::codec::compaction::decode_envelope;
 use tickr_proto::coord::all_nats::{
@@ -38,9 +38,10 @@ use tickr_proto::coord::{
 use tickr_proto::patch as pp;
 use tickr_proto::signal as sp;
 use tickr_proto::task as tc;
+use tickr_proto::tickr_api as api;
 use tickr_proto::workflow as wf;
 use tickr_proto::TenantId;
-use tokio::sync::{mpsc, watch, Mutex};
+use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tokio_util::sync::CancellationToken;
 use tonic::transport::{Channel, ClientTlsConfig};
 use tonic::{Code, Request, Status, Streaming};
@@ -51,9 +52,13 @@ const FORMATION_PROFILE_METADATA: &str = "x-tickr-formation-profile";
 // Global channel for sending relay messages
 static RELAY_TX: LazyLock<Arc<Mutex<Option<mpsc::Sender<ConductorRelayMessage>>>>> =
     LazyLock::new(|| Arc::new(Mutex::new(None)));
+static LOOP_CONTROL_PENDING: LazyLock<
+    StdMutex<HashMap<Uuid, oneshot::Sender<api::ApiCommandResponse>>>,
+> = LazyLock::new(|| StdMutex::new(HashMap::new()));
 
 /// Prevent a durable completion-enrichment fault from hot-looping its
 /// TaskEvent while preserving fail-closed redelivery.
+const LOOP_CONTROL_RESPONSE_TIMEOUT: Duration = Duration::from_secs(4);
 const ENRICHMENT_RETRY_DELAY: Duration = Duration::from_secs(5);
 const OUTCOME_SWEEP_BATCH: usize = 64;
 const OUTCOME_ELECTION_RETRIES: usize = 8;
@@ -224,6 +229,86 @@ pub async fn probe_relay_admission(config: ControlPlaneRelayConfig) -> Result<()
 pub async fn init_relay_tx(tx: mpsc::Sender<ConductorRelayMessage>) {
     let mut guard = RELAY_TX.lock().await;
     *guard = Some(tx);
+}
+
+struct PendingLoopControl(Uuid);
+
+impl Drop for PendingLoopControl {
+    fn drop(&mut self) {
+        LOOP_CONTROL_PENDING
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.0);
+    }
+}
+
+/// Relay one validated Loop-control command to the authoritative Server and
+/// wait for its typed response. Correlation is transport-local; command
+/// idempotency is enforced independently by the Server.
+pub async fn request_loop_control(
+    request: api::LoopControlRequest,
+) -> Result<api::ApiCommandResponse> {
+    let correlation_id = Uuid::new_v4();
+    let (response_tx, response_rx) = oneshot::channel();
+    {
+        let mut pending = LOOP_CONTROL_PENDING
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Loop-control pending map poisoned"))?;
+        match pending.entry(correlation_id) {
+            Entry::Vacant(entry) => {
+                entry.insert(response_tx);
+            }
+            Entry::Occupied(_) => {
+                anyhow::bail!("Loop-control relay correlation collision");
+            }
+        }
+    }
+    let _pending = PendingLoopControl(correlation_id);
+
+    let relay_tx = RELAY_TX
+        .lock()
+        .await
+        .as_ref()
+        .cloned()
+        .context("Relay channel not initialized")?;
+    let payload = api::LoopControlRelayRequest {
+        correlation_id: correlation_id.to_string(),
+        request: Some(request),
+    }
+    .encode_to_vec();
+    relay_tx
+        .send(ConductorRelayMessage {
+            entity_type: EntityType::LoopControlRequest as i32,
+            payload,
+            tenant_id: None,
+            tenant_slug: None,
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("send LoopControlRequest: {error}"))?;
+
+    match tokio::time::timeout(LOOP_CONTROL_RESPONSE_TIMEOUT, response_rx).await {
+        Ok(Ok(response)) => Ok(response),
+        Ok(Err(_)) => anyhow::bail!("Loop-control relay response channel closed"),
+        Err(_) => anyhow::bail!("Loop-control relay response timed out"),
+    }
+}
+
+fn settle_loop_control_response(payload: &[u8]) -> Result<bool> {
+    let envelope = api::LoopControlRelayResponse::decode(payload)
+        .context("decode LoopControlRelayResponse")?;
+    let correlation_id =
+        Uuid::parse_str(&envelope.correlation_id).context("invalid Loop-control correlation id")?;
+    let response = envelope
+        .response
+        .context("LoopControlRelayResponse missing response")?;
+    let Some(waiter) = LOOP_CONTROL_PENDING
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Loop-control pending map poisoned"))?
+        .remove(&correlation_id)
+    else {
+        return Ok(false);
+    };
+    Ok(waiter.send(response).is_ok())
 }
 
 #[cfg(test)]
@@ -1138,6 +1223,16 @@ pub async fn drain_cancellation_ack_source(
 /// executor": the `TaskDelivered` milestone the server publishes from this
 /// event now means the work won't be lost even if no executor is up yet.
 /// `delivered` carries no `executor_id` — no executor has picked it up.
+fn validate_loop_dispatch_capability(
+    loop_execution_context: Option<&tc::LoopExecutionContext>,
+    capability: Option<&tc::LoopCapabilityDescriptor>,
+) -> Result<()> {
+    if loop_execution_context.is_none() {
+        return Ok(());
+    }
+    tc::validate_loop_capability(capability).map_err(anyhow::Error::new)
+}
+
 pub async fn publish_dispatch_and_deliver(
     task_dispatch: &dyn TaskDispatchPublisher,
     relay_tx: &mpsc::Sender<ConductorRelayMessage>,
@@ -1147,14 +1242,16 @@ pub async fn publish_dispatch_and_deliver(
     workflow_instance_id: Uuid,
     workflow_id: Uuid,
     loop_execution_context: Option<tc::LoopExecutionContext>,
+    loop_capability: Option<tc::LoopCapabilityDescriptor>,
 ) -> Result<()> {
+    validate_loop_dispatch_capability(loop_execution_context.as_ref(), loop_capability.as_ref())?;
     let identity = format!("dispatch:{task_instance_id}");
     task_dispatch
         .stage(&identity, &payload)
         .await
         .map_err(anyhow::Error::msg)?;
 
-    // Post-ack: emit the `delivered` hand-off so the server publishes the
+    // Post-ack: emit `delivered` hand-off so the server publishes the
     // `TaskDelivered` milestone (durably-staged semantics). Authored directly on
     // the published task-coordination contract — no executor has picked the task
     // up yet, so `executor_id` is absent.
@@ -1169,17 +1266,17 @@ pub async fn publish_dispatch_and_deliver(
             tc::task_event::Delivered {},
         )),
     };
-    let update_payload = delivered.encode_to_vec();
+    let bytes = delivered.encode_to_vec();
     let update_msg = ConductorRelayMessage {
         entity_type: EntityType::TaskEvent as i32,
-        payload: update_payload,
+        payload: bytes,
         tenant_id: None,
         tenant_slug: None,
     };
     relay_tx
         .send(update_msg)
         .await
-        .map_err(|e| anyhow::anyhow!("send delivered task event: {}", e))?;
+        .map_err(|_| anyhow::anyhow!("relay update channel closed"))?;
     Ok(())
 }
 
@@ -2761,6 +2858,7 @@ async fn try_run_streaming(
                                         Uuid::parse_str(&task_queue_item.workflow_instance_id)?,
                                         Uuid::parse_str(&task_queue_item.workflow_id)?,
                             task_queue_item.loop_execution_context,
+                                        task_queue_item.loop_capability,
                                     ).await {
                                         eprintln!("Failed to dispatch task into work queue: {}", e);
                                         continue;
@@ -2960,6 +3058,17 @@ async fn try_run_streaming(
                                     }
                                     Err(e) => {
                                         eprintln!("Failed to deserialize PatchOutcome: {}", e);
+                                    }
+                                }
+                            },
+                            Ok(EntityType::LoopControlResponse) => {
+                                match settle_loop_control_response(&msg.payload) {
+                                    Ok(true) => {}
+                                    Ok(false) => {
+                                        eprintln!("LoopControlResponse arrived after its waiter closed");
+                                    }
+                                    Err(error) => {
+                                        eprintln!("Failed to settle LoopControlResponse: {error}");
                                     }
                                 }
                             },
@@ -3234,6 +3343,17 @@ async fn try_run_streaming_lite(
                             &outcome,
                         )
                         .await?;
+                    }
+                    Ok(EntityType::LoopControlResponse) => {
+                        match settle_loop_control_response(&message.payload) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                eprintln!("LoopControlResponse arrived after its waiter closed");
+                            }
+                            Err(error) => {
+                                eprintln!("Failed to settle LoopControlResponse: {error}");
+                            }
+                        }
                     }
                     Ok(other) => {
                         println!("Tickr Lite relay received unexpected entity type: {other:?}");
@@ -4196,6 +4316,39 @@ mod lite_relay_tests {
     const TEST_BEARER_TOKEN: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
     static ENVIRONMENT_LOCK: Mutex<()> = Mutex::new(());
+    #[test]
+    fn loop_capability_guard_rejects_absent_mixed_and_context_losing_dispatch() {
+        let context = tc::LoopExecutionContext {
+            loop_id: Uuid::new_v4().to_string(),
+            activation_id: Uuid::new_v4().to_string(),
+            iteration: 1,
+        };
+
+        let absent = validate_loop_dispatch_capability(Some(&context), None)
+            .expect_err("Loop dispatch requires capability evidence");
+        assert!(absent.to_string().contains("descriptor is absent"));
+
+        let mut mixed = tc::canonical_loop_capability();
+        mixed.server_protocol = "loop-regions-v0".to_owned();
+        let mixed = validate_loop_dispatch_capability(Some(&context), Some(&mixed))
+            .expect_err("mixed server support must fail before publication");
+        assert!(mixed.to_string().contains("mixed Server version"));
+
+        let mut context_losing = tc::canonical_loop_capability();
+        context_losing.relay_preserves_execution_context = false;
+        let context_losing =
+            validate_loop_dispatch_capability(Some(&context), Some(&context_losing))
+                .expect_err("context-losing relay must fail before publication");
+        assert!(context_losing
+            .to_string()
+            .contains("relay execution-context"));
+
+        let complete = tc::canonical_loop_capability();
+        validate_loop_dispatch_capability(Some(&context), Some(&complete))
+            .expect("complete evidence admits only the internal dispatch seam");
+        validate_loop_dispatch_capability(None, None)
+            .expect("ordinary dispatch remains capability-neutral");
+    }
 
     struct RelayEnvironment {
         previous: [(&'static str, Option<OsString>); 5],
@@ -4516,6 +4669,7 @@ mod lite_relay_tests {
             gate_signal_ids_ambient: vec![],
             active_loop_targets: Vec::new(),
             loop_execution_context: None,
+            loop_capability: None,
         };
         let message = ConductorRelayMessage {
             entity_type: EntityType::TaskQueueItem as i32,
@@ -4622,5 +4776,35 @@ mod lite_relay_tests {
             Some(loop_execution_context),
             "the relay must not infer or replace a stale execution coordinate"
         );
+    }
+    #[test]
+    fn loop_control_response_settles_only_its_correlated_waiter() {
+        let correlation_id = Uuid::new_v4();
+        let (waiter, mut response_rx) = oneshot::channel();
+        LOOP_CONTROL_PENDING
+            .lock()
+            .unwrap()
+            .insert(correlation_id, waiter);
+        let response = api::ApiCommandResponse {
+            status_code: 404,
+            payload: Some(api::api_command_response::Payload::LoopControl(
+                api::LoopControlPayload {
+                    outcome: Some(api::loop_control_payload::Outcome::Unknown(
+                        api::loop_control_payload::Unknown {
+                            message: "Loop not found".to_owned(),
+                        },
+                    )),
+                },
+            )),
+        };
+        let payload = api::LoopControlRelayResponse {
+            correlation_id: correlation_id.to_string(),
+            response: Some(response.clone()),
+        }
+        .encode_to_vec();
+
+        assert!(settle_loop_control_response(&payload).unwrap());
+        assert_eq!(response_rx.try_recv().unwrap(), response);
+        assert!(!settle_loop_control_response(&payload).unwrap());
     }
 }

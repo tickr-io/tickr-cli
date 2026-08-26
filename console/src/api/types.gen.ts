@@ -1080,9 +1080,9 @@ export interface components {
          * @description Public API contract.
          * @enum {string}
          */
-        EventCategory: "Workflow" | "Task" | "Gate";
+        EventCategory: "Workflow" | "Task" | "Gate" | "Loop";
         /** @enum {string} */
-        EventEntityKind: "Tenant" | "Workflow" | "WorkflowInstance" | "Task" | "TaskInstance" | "Edge" | "Signal" | "Executor" | "Patch" | "ExternalEvent";
+        EventEntityKind: "Tenant" | "Workflow" | "WorkflowInstance" | "Task" | "TaskInstance" | "Edge" | "Signal" | "Executor" | "Patch" | "ExternalEvent" | "Loop";
         EventFacts: {
             /** @enum {string} */
             kind: "create_workflow_instance";
@@ -1260,6 +1260,110 @@ export interface components {
             /** Format: uuid */
             workflow_instance_id: string;
         } | {
+            /** Format: uuid */
+            activation_id: string;
+            cause?: string | null;
+            command?: string | null;
+            /** Format: int32 */
+            iteration: number;
+            /** @enum {string} */
+            kind: "loop_activated";
+            /** Format: uuid */
+            parent_activation_id?: string | null;
+            /** Format: uuid */
+            workflow_instance_id: string;
+        } | {
+            /** Format: uuid */
+            activation_id: string;
+            cause?: string | null;
+            command?: string | null;
+            /** Format: int32 */
+            iteration: number;
+            /** @enum {string} */
+            kind: "loop_iteration_advanced";
+            /** Format: uuid */
+            parent_activation_id?: string | null;
+            /** Format: uuid */
+            workflow_instance_id: string;
+        } | {
+            /** Format: uuid */
+            activation_id: string;
+            cause?: string | null;
+            command?: string | null;
+            /** Format: int32 */
+            iteration: number;
+            /** @enum {string} */
+            kind: "loop_entry_coalesced";
+            /** Format: uuid */
+            parent_activation_id?: string | null;
+            /** Format: uuid */
+            workflow_instance_id: string;
+        } | {
+            /** Format: uuid */
+            activation_id: string;
+            cause?: string | null;
+            command?: string | null;
+            /** Format: int32 */
+            iteration: number;
+            /** @enum {string} */
+            kind: "loop_succeeded";
+            /** Format: uuid */
+            parent_activation_id?: string | null;
+            /** Format: uuid */
+            workflow_instance_id: string;
+        } | {
+            /** Format: uuid */
+            activation_id: string;
+            cause?: string | null;
+            command?: string | null;
+            /** Format: int32 */
+            iteration: number;
+            /** @enum {string} */
+            kind: "loop_failed";
+            /** Format: uuid */
+            parent_activation_id?: string | null;
+            /** Format: uuid */
+            workflow_instance_id: string;
+        } | {
+            /** Format: uuid */
+            activation_id: string;
+            cause?: string | null;
+            command?: string | null;
+            /** Format: int32 */
+            iteration: number;
+            /** @enum {string} */
+            kind: "loop_exhausted";
+            /** Format: uuid */
+            parent_activation_id?: string | null;
+            /** Format: uuid */
+            workflow_instance_id: string;
+        } | {
+            /** Format: uuid */
+            activation_id: string;
+            cause?: string | null;
+            command?: string | null;
+            /** Format: int32 */
+            iteration: number;
+            /** @enum {string} */
+            kind: "loop_cancelled";
+            /** Format: uuid */
+            parent_activation_id?: string | null;
+            /** Format: uuid */
+            workflow_instance_id: string;
+        } | {
+            /** Format: uuid */
+            activation_id: string;
+            cause?: string | null;
+            command?: string | null;
+            /** Format: int32 */
+            iteration: number;
+            /** @enum {string} */
+            kind: "loop_control_ignored";
+            /** Format: uuid */
+            parent_activation_id?: string | null;
+            /** Format: uuid */
+            workflow_instance_id: string;
+        } | {
             /** @enum {string} */
             kind: "unknown";
             raw_event_type: string;
@@ -1348,7 +1452,7 @@ export interface components {
          * @description Public API contract.
          * @enum {string}
          */
-        EventType: "CreateWorkflowInstance" | "CancelWorkflowInstance" | "WorkflowSubmitted" | "WorkflowInstanceCreated" | "WorkflowTriggered" | "WorkflowCompleted" | "WorkflowFailed" | "WorkflowCancelled" | "WorkflowInstancePatched" | "TaskInstanceCreated" | "TaskQueued" | "TaskDelivered" | "TaskAssigned" | "TaskStarted" | "TaskCompleted" | "TaskFailed" | "TaskParked" | "TaskCancelled" | "GateDispatched" | "GateOutcome" | "GateTimeoutFired";
+        EventType: "CreateWorkflowInstance" | "CancelWorkflowInstance" | "WorkflowSubmitted" | "WorkflowInstanceCreated" | "WorkflowTriggered" | "WorkflowCompleted" | "WorkflowFailed" | "WorkflowCancelled" | "WorkflowInstancePatched" | "TaskInstanceCreated" | "TaskQueued" | "TaskDelivered" | "TaskAssigned" | "TaskStarted" | "TaskCompleted" | "TaskFailed" | "TaskParked" | "TaskCancelled" | "GateDispatched" | "GateOutcome" | "GateTimeoutFired" | "LoopActivated" | "LoopIterationAdvanced" | "LoopEntryCoalesced" | "LoopSucceeded" | "LoopFailed" | "LoopExhausted" | "LoopCancelled" | "LoopControlIgnored";
         /**
          * @description Public API contract.
          * @enum {string}
