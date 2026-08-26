@@ -13,8 +13,7 @@ use chrono::Utc;
 use prost::Message;
 use tickr_migrations::backend::WriterRepositoryBundle;
 use tickr_migrations::definition_repository::{
-    DefinitionSubmissionLeaseRequest, DefinitionSubmissionSettlementOutcome,
-    LeasedDefinitionSubmission, LeasedDefinitionSubmissionSettlementOutcome,
+    DefinitionSubmissionLeaseRequest, LeasedDefinitionSubmission,
 };
 use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
@@ -184,48 +183,18 @@ async fn scan_once_with_claim_admission(
 }
 
 async fn process_leased_submission(
-    repositories: &WriterRepositoryBundle,
+    _repositories: &WriterRepositoryBundle,
     lease: LeasedDefinitionSubmission,
 ) -> Result<()> {
     let payload = lease.intent.definition.encode_to_vec();
     if let Err(error) = forward_workflow_registration_bytes(payload).await {
         eprintln!(
-            "definition submission worker: relay unavailable for ({}, {}): {error}",
+            "definition submission driver: relay unavailable for ({}, {}): {error}",
             lease.intent.workflow_id, lease.intent.workflow_version
         );
-        return Ok(());
     }
-
-    match repositories
-        .settle_leased_definition_submission(&lease, Utc::now())
-        .await
-        .context("settle leased definition submission")?
-    {
-        LeasedDefinitionSubmissionSettlementOutcome::Settled(
-            DefinitionSubmissionSettlementOutcome::Submitted,
-        ) => {}
-        LeasedDefinitionSubmissionSettlementOutcome::Settled(
-            DefinitionSubmissionSettlementOutcome::AlreadySettled(status),
-        ) => {
-            eprintln!(
-                "definition submission worker: ({}, {}) already settled as {status:?}",
-                lease.intent.workflow_id, lease.intent.workflow_version
-            );
-        }
-        LeasedDefinitionSubmissionSettlementOutcome::Settled(
-            DefinitionSubmissionSettlementOutcome::Absent,
-        ) => {
-            eprintln!(
-                "definition submission worker: ({}, {}) disappeared after relay forward",
-                lease.intent.workflow_id, lease.intent.workflow_version
-            );
-        }
-        LeasedDefinitionSubmissionSettlementOutcome::LeaseLost => {
-            eprintln!(
-                "definition submission worker: lease expired for ({}, {}) after relay forward; leaving Ready for re-drive",
-                lease.intent.workflow_id, lease.intent.workflow_version
-            );
-        }
-    }
+    // Forwarding is not settlement. The Ready row and its expiring lease remain
+    // durable source state; a terminal RelaySettlement performs the only
+    // Ready -> Submitted transition and restart/no-stream scans re-drive it.
     Ok(())
 }

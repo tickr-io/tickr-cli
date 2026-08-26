@@ -177,9 +177,27 @@ message GateOutcome {
 }
 
 // Server -> conductor: relay-back recording the materialized impact of a signal
-// after the dispatcher resolves it. Today it covers ByTag-cancel fan-out — the
-// count of live instances the filter matched.
+// after the Workflow authority has durably admitted or rejected it.
 message SignalApplied {
   string signal_id = 1;
   uint32 matched_count = 2;
+  optional string workflow_instance_id = 3;
+  optional InstanceAdmissionRejection instance_admission_rejection = 4;
+}
+
+message InstanceAdmissionRejection {
+  InstanceAdmissionRejectionReason reason = 1;
+  optional string lease_deadline = 2;
+  optional string tenant_lifecycle = 3;
+  optional int64 workflow_version = 4;
+  optional uint32 limit = 5;
+}
+
+enum InstanceAdmissionRejectionReason {
+  INSTANCE_ADMISSION_REJECTION_REASON_UNSPECIFIED = 0;
+  LEASE_EXPIRED = 1;
+  TENANT_LIFECYCLE = 2;
+  WORKFLOW_INACTIVE = 3;
+  WORKFLOW_CONCURRENCY_LIMIT = 4;
+  TENANT_CONCURRENCY_LIMIT = 5;
 }

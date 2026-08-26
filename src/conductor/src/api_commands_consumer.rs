@@ -118,6 +118,7 @@ pub struct ApiCommandsState {
 #[derive(Clone)]
 pub struct LiteApiCommandsState {
     pub definition_repository: Arc<tickr_migrations::backend::WriterRepositoryBundle>,
+    pub trigger_scope_store: Arc<dyn tickr_migrations::scope_repository::ScopeStore>,
     pub relay_sender: Arc<dyn WakeupRelaySender>,
     pub patch_relay_sender: Arc<dyn crate::patch_pipeline::PatchRelaySender>,
     pub replay_relay_sender: Arc<dyn crate::replay_pipeline::ReplayRelaySender>,
@@ -184,7 +185,7 @@ impl ApiCommandDispatchState for LiteApiCommandsState {
         None
     }
     fn trigger_scope_store(&self) -> Option<&dyn tickr_migrations::scope_repository::ScopeStore> {
-        None
+        Some(self.trigger_scope_store.as_ref())
     }
 
     fn relay_sender(&self) -> &Arc<dyn WakeupRelaySender> {
@@ -485,6 +486,40 @@ async fn handle(state: &impl ApiCommandDispatchState, payload: &[u8]) -> api::Ap
         }
     };
 
+    let is_mutation = is_mutating_request(&request.body);
+    if is_mutation {
+        use tickr_migrations::definition_repository::GuestMutationAdmission;
+
+        match state
+            .repositories()
+            .guest_mutation_admission(Utc::now())
+            .await
+        {
+            Ok(GuestMutationAdmission::Allowed) => {}
+            Ok(GuestMutationAdmission::LeaseExpired { lease_deadline }) => {
+                return error_response(
+                    409,
+                    api::CommandErrorCode::GuestLeaseExpired,
+                    format!("Guest lease expired at {lease_deadline}"),
+                );
+            }
+            Ok(GuestMutationAdmission::TenantLifecycle { lifecycle }) => {
+                return error_response(
+                    409,
+                    api::CommandErrorCode::GuestTenantLifecycle,
+                    format!("Guest Tenant lifecycle is {}", lifecycle.as_str()),
+                );
+            }
+            Err(_) => {
+                return error_response(
+                    503,
+                    api::CommandErrorCode::Internal,
+                    "Guest mutation admission authority unavailable".to_owned(),
+                );
+            }
+        }
+    }
+
     match request.body {
         Some(api::api_command_request::Body::Register(req)) => dispatch_register(state, req).await,
         Some(api::api_command_request::Body::Trigger(req)) => dispatch_trigger(state, req).await,
@@ -497,8 +532,15 @@ async fn handle(state: &impl ApiCommandDispatchState, payload: &[u8]) -> api::Ap
         Some(api::api_command_request::Body::CompactionRedrive(req)) => {
             dispatch_compaction_redrive(state, req).await
         }
+        Some(api::api_command_request::Body::SetWorkflowStatus(req)) => {
+            dispatch_set_workflow_status(state, req).await
+        }
         None => unsupported_response(),
     }
+}
+
+fn is_mutating_request(body: &Option<api::api_command_request::Body>) -> bool {
+    !matches!(body, Some(api::api_command_request::Body::Ping(_)) | None)
 }
 
 /// Dispatch one encoded production Command envelope without selecting a
@@ -899,6 +941,133 @@ async fn dispatch_replay(
     }
 }
 
+async fn dispatch_set_workflow_status(
+    state: &impl ApiCommandDispatchState,
+    request: api::SetWorkflowStatusRequest,
+) -> api::ApiCommandResponse {
+    use std::time::Duration;
+    use tickr_migrations::backend::RepositoryErrorKind;
+    use tickr_migrations::definition_repository::{
+        DefinitionApplicationResult, DefinitionStatusTarget,
+    };
+    use tickr_proto::workflow::WorkflowStatus;
+
+    let workflow_id = match Uuid::parse_str(&request.workflow_id) {
+        Ok(id) => id,
+        Err(error) => {
+            return error_response(
+                400,
+                api::CommandErrorCode::BadRequest,
+                format!("invalid Workflow id: {error}"),
+            );
+        }
+    };
+    let target = match WorkflowStatus::try_from(request.target) {
+        Ok(WorkflowStatus::Active) => DefinitionStatusTarget::Active,
+        Ok(WorkflowStatus::Inactive) => DefinitionStatusTarget::Inactive,
+        Err(_) => {
+            return error_response(
+                400,
+                api::CommandErrorCode::BadRequest,
+                "invalid Workflow status".to_owned(),
+            );
+        }
+    };
+    let version = match state
+        .repositories()
+        .create_definition_status_version(workflow_id, target)
+        .await
+    {
+        Ok(Some(version)) => version,
+        Ok(None) => {
+            return error_response(
+                404,
+                api::CommandErrorCode::NotFound,
+                "Workflow not found".to_owned(),
+            );
+        }
+        Err(error) => {
+            let (status, code) = match error.kind() {
+                RepositoryErrorKind::ConstraintConflict => (409, api::CommandErrorCode::BadRequest),
+                _ => (500, api::CommandErrorCode::Internal),
+            };
+            return error_response(status, code, error.to_string());
+        }
+    };
+
+    let application = if version.application == DefinitionApplicationResult::Pending {
+        let repositories = Arc::clone(state.repositories());
+        let wait = async {
+            loop {
+                match repositories
+                    .definition_application_result(workflow_id, version.workflow_version)
+                    .await
+                    .map_err(|error| error.to_string())?
+                {
+                    Some(DefinitionApplicationResult::Pending) => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    Some(result) => return Ok::<_, String>(result),
+                    None => {
+                        return Err(
+                            "Workflow status version disappeared before application".to_owned()
+                        );
+                    }
+                }
+            }
+        };
+        match tokio::time::timeout(Duration::from_secs(30), wait).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => {
+                return error_response(500, api::CommandErrorCode::Internal, error.to_string());
+            }
+            Err(_) => {
+                return error_response(
+                    503,
+                    api::CommandErrorCode::Unavailable,
+                    "Workflow status application is still pending".to_owned(),
+                );
+            }
+        }
+    } else {
+        version.application.clone()
+    };
+
+    let application = match application {
+        DefinitionApplicationResult::Applied => {
+            api::set_workflow_status_payload::Application::Applied(
+                api::set_workflow_status_payload::Applied {},
+            )
+        }
+        DefinitionApplicationResult::Superseded { current_version } => {
+            api::set_workflow_status_payload::Application::Superseded(
+                api::set_workflow_status_payload::Superseded { current_version },
+            )
+        }
+        DefinitionApplicationResult::TenantExpired => {
+            return error_response(
+                410,
+                api::CommandErrorCode::BadRequest,
+                "Tenant expired before workflow status application".to_owned(),
+            );
+        }
+        DefinitionApplicationResult::Pending => unreachable!("wait returned a terminal result"),
+    };
+    api::ApiCommandResponse {
+        status_code: 200,
+        payload: Some(api::api_command_response::Payload::SetWorkflowStatus(
+            api::SetWorkflowStatusPayload {
+                workflow_id: workflow_id.to_string(),
+                workflow_version: version.workflow_version,
+                status: request.target,
+                effect_id: version.effect_id,
+                created: version.created,
+                application: Some(application),
+            },
+        )),
+    }
+}
+
 /// Run the register pipeline and project its outcome onto the wire envelope.
 /// The error `Display` strings are the exact HTTP messages today's handler
 /// returns; the API renders them into register's historical body shape.
@@ -978,10 +1147,108 @@ async fn dispatch_register(
         Err(e @ RegisterError::Timeout) => {
             error_response(408, api::CommandErrorCode::ParseTimeout, e.to_string())
         }
-        Err(e @ RegisterError::Persist(_)) => {
-            error_response(500, api::CommandErrorCode::Internal, e.to_string())
+        Err(RegisterError::Persist(error)) => {
+            if error.kind() == tickr_migrations::backend::RepositoryErrorKind::ConstraintConflict {
+                error_response(409, api::CommandErrorCode::BadRequest, error.to_string())
+            } else {
+                error_response(500, api::CommandErrorCode::Internal, error.to_string())
+            }
         }
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+enum InstanceAdmissionWaitError {
+    #[error("Workflow instance admission is still pending")]
+    Timeout,
+    #[error("{0}")]
+    Repository(String),
+}
+
+async fn await_instance_admission(
+    repositories: &tickr_migrations::backend::WriterRepositoryBundle,
+    signal_id: Uuid,
+) -> Result<
+    tickr_migrations::activity_repository::InstanceAdmissionResult,
+    InstanceAdmissionWaitError,
+> {
+    let wait = async {
+        loop {
+            match repositories
+                .instance_admission_result(signal_id)
+                .await
+                .map_err(|error| InstanceAdmissionWaitError::Repository(error.to_string()))?
+            {
+                Some(result) => return Ok(result),
+                None => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+            }
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), wait)
+        .await
+        .map_err(|_| InstanceAdmissionWaitError::Timeout)?
+}
+
+fn instance_admission_rejection_response(
+    rejection: tickr_migrations::activity_repository::InstanceAdmissionRejectionRecord,
+) -> api::ApiCommandResponse {
+    let (code, message) = match rejection.code.as_str() {
+        "LEASE_EXPIRED" => (
+            api::CommandErrorCode::GuestLeaseExpired,
+            format!(
+                "Guest lease expired at {}",
+                rejection
+                    .lease_deadline
+                    .as_deref()
+                    .unwrap_or("unknown deadline")
+            ),
+        ),
+        "TENANT_LIFECYCLE" => (
+            api::CommandErrorCode::GuestTenantLifecycle,
+            format!(
+                "Guest Tenant lifecycle is {}",
+                rejection.tenant_lifecycle.as_deref().unwrap_or("unknown")
+            ),
+        ),
+        "WORKFLOW_INACTIVE" => (
+            api::CommandErrorCode::WorkflowInactive,
+            format!(
+                "Workflow latest version {} is Inactive",
+                rejection
+                    .workflow_version
+                    .map(|version| version.to_string())
+                    .unwrap_or_else(|| "unknown".to_owned())
+            ),
+        ),
+        "WORKFLOW_CONCURRENCY_LIMIT" => (
+            api::CommandErrorCode::WorkflowConcurrencyLimit,
+            format!(
+                "Workflow concurrent instance limit {} reached",
+                rejection
+                    .limit
+                    .map(|limit| limit.to_string())
+                    .unwrap_or_else(|| "unknown".to_owned())
+            ),
+        ),
+        "TENANT_CONCURRENCY_LIMIT" => (
+            api::CommandErrorCode::TenantConcurrencyLimit,
+            format!(
+                "Tenant concurrent instance limit {} reached",
+                rejection
+                    .limit
+                    .map(|limit| limit.to_string())
+                    .unwrap_or_else(|| "unknown".to_owned())
+            ),
+        ),
+        _ => {
+            return error_response(
+                500,
+                api::CommandErrorCode::Internal,
+                "unknown Workflow instance admission rejection".to_owned(),
+            )
+        }
+    };
+    error_response(409, code, message)
 }
 
 /// Run the trigger pipeline and project its outcome onto the wire envelope.
@@ -1111,6 +1378,8 @@ async fn dispatch_trigger(
             return error_response(500, api::CommandErrorCode::Internal, e.to_string())
         }
     };
+    let await_server_admission =
+        std::env::var_os(tickr_proto::installation::GUEST_EXPIRY_OPERATION_ID_ENV).is_some();
 
     match outcome {
         TriggerOutcome::Fresh {
@@ -1151,6 +1420,30 @@ async fn dispatch_trigger(
                     format!("relay unreachable: {}", e),
                 );
             }
+            if await_server_admission {
+                match await_instance_admission(state.repositories().as_ref(), signal_id).await {
+                    Ok(
+                        tickr_migrations::activity_repository::InstanceAdmissionResult::Admitted {
+                            ..
+                        },
+                    ) => {}
+                    Ok(
+                        tickr_migrations::activity_repository::InstanceAdmissionResult::Rejected(
+                            rejection,
+                        ),
+                    ) => return instance_admission_rejection_response(rejection),
+                    Err(InstanceAdmissionWaitError::Timeout) => {
+                        return error_response(
+                            503,
+                            api::CommandErrorCode::Unavailable,
+                            "Workflow instance admission is still pending".to_owned(),
+                        )
+                    }
+                    Err(InstanceAdmissionWaitError::Repository(error)) => {
+                        return error_response(500, api::CommandErrorCode::Internal, error)
+                    }
+                }
+            }
             trigger_response(
                 200,
                 api::trigger_payload::Outcome::Fresh(api::trigger_payload::Fresh {
@@ -1163,14 +1456,42 @@ async fn dispatch_trigger(
         TriggerOutcome::Deduplicated {
             original_signal_id,
             event_id,
-        } => trigger_response(
-            200,
-            api::trigger_payload::Outcome::Deduplicated(api::trigger_payload::Deduplicated {
-                original_signal_id: original_signal_id.to_string(),
-                scheduled_at: scheduled_at_str,
-                event_id: event_id.map(|id| id.to_string()),
-            }),
-        ),
+        } => {
+            if await_server_admission {
+                match await_instance_admission(state.repositories().as_ref(), original_signal_id)
+                    .await
+                {
+                    Ok(
+                        tickr_migrations::activity_repository::InstanceAdmissionResult::Admitted {
+                            ..
+                        },
+                    ) => {}
+                    Ok(
+                        tickr_migrations::activity_repository::InstanceAdmissionResult::Rejected(
+                            rejection,
+                        ),
+                    ) => return instance_admission_rejection_response(rejection),
+                    Err(InstanceAdmissionWaitError::Timeout) => {
+                        return error_response(
+                            503,
+                            api::CommandErrorCode::Unavailable,
+                            "Workflow instance admission is still pending".to_owned(),
+                        )
+                    }
+                    Err(InstanceAdmissionWaitError::Repository(error)) => {
+                        return error_response(500, api::CommandErrorCode::Internal, error)
+                    }
+                }
+            }
+            trigger_response(
+                200,
+                api::trigger_payload::Outcome::Deduplicated(api::trigger_payload::Deduplicated {
+                    original_signal_id: original_signal_id.to_string(),
+                    scheduled_at: scheduled_at_str,
+                    event_id: event_id.map(|id| id.to_string()),
+                }),
+            )
+        }
         TriggerOutcome::Conflict {
             original_signal_id,
             original_hash,

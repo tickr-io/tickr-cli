@@ -1,5 +1,8 @@
 use prost::Message;
-use tickr_proto::{ConductorRelayMessage, EntityType};
+use tickr_proto::{
+    relay_domain_result, ConductorRelayMessage, EntityType, GuestAdmission, RelayAccepted,
+    RelayDomainResult, RelayHandshake, RelaySettlement, RelaySettlementState, WorkflowSuperseded,
+};
 
 #[test]
 fn relay_envelope_has_golden_wire_tags() {
@@ -53,6 +56,10 @@ fn entity_type_numbers_are_stable() {
         (EntityType::PatchOutcome, 15),
         (EntityType::CancelTask, 16),
         (EntityType::CancelTaskAck, 17),
+        (EntityType::RelayDelivery, 18),
+        (EntityType::RelaySettlement, 19),
+        (EntityType::RelayAccepted, 20),
+        (EntityType::RelayHandshake, 21),
     ];
     for (value, number) in expected {
         assert_eq!(value as i32, number);
@@ -60,6 +67,56 @@ fn entity_type_numbers_are_stable() {
     for reserved in [4, 5, 6] {
         assert!(EntityType::try_from(reserved).is_err());
     }
+}
+
+#[test]
+fn terminal_settlement_and_accepted_receipt_round_trip_typed_outcomes() {
+    let settlement = RelaySettlement {
+        effect_id: "workflow-definition:4d6d3d1f-7596-548c-a49c-aed687d5fe0b:2".to_owned(),
+        source_adapter: "workflow-definition".to_owned(),
+        effect_kind: EntityType::SubmitWorkflow as i32,
+        state: RelaySettlementState::Applied as i32,
+        domain_result: Some(RelayDomainResult {
+            result: Some(relay_domain_result::Result::WorkflowSuperseded(
+                WorkflowSuperseded { current_version: 3 },
+            )),
+        }),
+    };
+    assert_eq!(
+        RelaySettlement::decode(settlement.encode_to_vec().as_slice()).unwrap(),
+        settlement
+    );
+
+    let accepted = RelayAccepted {
+        effect_id: settlement.effect_id,
+        source_adapter: settlement.source_adapter,
+        effect_kind: settlement.effect_kind,
+        tenant_slug: Some("steady-orbit".to_owned()),
+        tenant_id: Some("4d6d3d1f-7596-548c-a49c-aed687d5fe0b".to_owned()),
+        formation_profile: Some("lite-local".to_owned()),
+        expiry_operation_id: Some("1e76ee95-fd22-4a2a-b1a6-c87fc93848db".to_owned()),
+        drain_deadline: Some("2030-01-01T00:05:00Z".to_owned()),
+        fence_generation: Some(4),
+    };
+    assert_eq!(
+        RelayAccepted::decode(accepted.encode_to_vec().as_slice()).unwrap(),
+        accepted
+    );
+
+    let handshake = RelayHandshake {
+        guest_admission: Some(GuestAdmission {
+            expiry_operation_id: "1e76ee95-fd22-4a2a-b1a6-c87fc93848db".to_owned(),
+            lease_deadline: "2030-01-01T00:00:00Z".to_owned(),
+            drain_deadline: "2030-01-01T00:05:00Z".to_owned(),
+            active_definition_limit: 10,
+            concurrent_workflow_instance_limit: 10,
+            concurrent_tenant_instance_limit: 20,
+        }),
+    };
+    assert_eq!(
+        RelayHandshake::decode(handshake.encode_to_vec().as_slice()).unwrap(),
+        handshake
+    );
 }
 
 #[test]

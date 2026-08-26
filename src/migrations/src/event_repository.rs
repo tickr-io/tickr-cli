@@ -1651,7 +1651,14 @@ async fn insert_context_sqlite(
 fn derive_event_context(event: &EventProjectionInput) -> EventContext {
     EventContext {
         category: category_for_event_type(&event.event_type),
-        workflow_id: find_uuid(&event.payload, "workflow_id"),
+        workflow_id: find_uuid(&event.payload, "workflow_id").or_else(|| {
+            matches!(
+                event.event_type.as_str(),
+                "WorkflowSubmitted" | "WorkflowActive" | "WorkflowInactive"
+            )
+            .then(|| find_uuid(&event.payload, "id"))
+            .flatten()
+        }),
         workflow_instance_id: find_uuid(&event.payload, "workflow_instance_id")
             .or_else(|| find_uuid(&event.payload, "provided_instance_id")),
         task_instance_id: find_uuid(&event.payload, "task_instance_id"),
@@ -1666,6 +1673,8 @@ fn category_for_event_type(event_type: &str) -> Option<EventCategory> {
         "CreateWorkflowInstance"
         | "CancelWorkflowInstance"
         | "WorkflowSubmitted"
+        | "WorkflowActive"
+        | "WorkflowInactive"
         | "WorkflowInstanceCreated"
         | "WorkflowTriggered"
         | "WorkflowCompleted"
@@ -2130,6 +2139,30 @@ mod tests {
             archived_at: instant(archived_at),
         }
         .with_derived_context()
+    }
+
+    #[test]
+    fn definition_status_events_project_workflow_context() {
+        let workflow_id = Uuid::new_v4();
+        for event_type in ["WorkflowActive", "WorkflowInactive"] {
+            let projected = event(
+                1,
+                "2030-01-01T00:00:00Z",
+                "2030-01-01T00:00:01Z",
+                event_type,
+                serde_json::json!({
+                    "WorkflowSubmitted": {
+                        "workflow": {
+                            "id": workflow_id,
+                            "version": 2,
+                            "status": if event_type == "WorkflowActive" { "Active" } else { "Inactive" }
+                        }
+                    }
+                }),
+            );
+            assert_eq!(projected.context.category, Some(EventCategory::Workflow));
+            assert_eq!(projected.context.workflow_id, Some(workflow_id));
+        }
     }
 
     async fn install_failure_trigger(writer: &WriterRepositoryBundle) {

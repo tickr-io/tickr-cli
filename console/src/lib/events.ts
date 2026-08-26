@@ -40,6 +40,16 @@ export const EVENT_CLASSIFICATION = {
     token: 'workflow-lifecycle',
     action: 'workflow definition submitted',
   },
+  WorkflowActive: {
+    category: 'Workflow',
+    token: 'workflow-lifecycle',
+    action: 'workflow definition activated',
+  },
+  WorkflowInactive: {
+    category: 'Workflow',
+    token: 'workflow-lifecycle',
+    action: 'workflow definition deactivated',
+  },
   WorkflowInstanceCreated: {
     category: 'Workflow',
     token: 'workflow-lifecycle',
@@ -212,6 +222,7 @@ export function eventToken(eventType: string, facts?: EventFacts): EventLogToken
   }
   return semanticTokenForState('cancelled', reason);
 }
+
 
 const KIND_LABEL: Record<EventEntity['kind'], string> = {
   Tenant: 'Tenant',

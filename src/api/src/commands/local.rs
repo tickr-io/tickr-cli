@@ -130,7 +130,8 @@ mod tests {
     use tickr_proto::tickr_api::{
         api_command_request, api_command_response, CancelRequest, CompactionRedrivePayload,
         CompactionRedriveRequest, ErrorPayload, PatchRequest, PingPayload, PingRequest,
-        RegisterRequest, ReplayRequest, TriggerRequest, WakeupRequest,
+        RegisterRequest, ReplayRequest, SetWorkflowStatusPayload, SetWorkflowStatusRequest,
+        TriggerRequest, WakeupRequest,
     };
 
     fn metadata(deadline: Duration) -> CommandRequestMetadata {
@@ -148,6 +149,7 @@ mod tests {
             api_command_request::Body::Ping(PingRequest {}),
             api_command_request::Body::CompactionRedrive(CompactionRedriveRequest::default()),
             api_command_request::Body::LoopControl(api::LoopControlRequest::default()),
+            api_command_request::Body::SetWorkflowStatus(SetWorkflowStatusRequest::default()),
         ]
     }
 
@@ -162,6 +164,7 @@ mod tests {
             api_command_request::Body::Ping(_) => 7,
             api_command_request::Body::CompactionRedrive(_) => 9,
             api_command_request::Body::LoopControl(_) => 10,
+            api_command_request::Body::SetWorkflowStatus(_) => 11,
         }
     }
 
@@ -177,6 +180,7 @@ mod tests {
             api_command_response::Payload::Error(_) => 8,
             api_command_response::Payload::CompactionRedrive(_) => 9,
             api_command_response::Payload::LoopControl(_) => 10,
+            api_command_response::Payload::SetWorkflowStatus(_) => 11,
         }
     }
 
@@ -227,6 +231,11 @@ mod tests {
                         api_command_request::Body::LoopControl(_) => {
                             api_command_response::Payload::LoopControl(
                                 api::LoopControlPayload::default(),
+                            )
+                        }
+                        api_command_request::Body::SetWorkflowStatus(_) => {
+                            api_command_response::Payload::SetWorkflowStatus(
+                                SetWorkflowStatusPayload::default(),
                             )
                         }
                     };

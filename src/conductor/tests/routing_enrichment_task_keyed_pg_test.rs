@@ -55,8 +55,10 @@ use testcontainers_modules::nats::{Nats, NatsServerCmd};
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use testcontainers_modules::testcontainers::ImageExt;
 use tickr_conductor::patch_pipeline::PatchProvenance;
-use tickr_conductor::proto::{ConductorRelayMessage, EntityType};
-use tickr_conductor::relay::{drain_task_events, task_event_consumer};
+use tickr_conductor::proto::{
+    ConductorRelayMessage, EntityType, RelayDelivery, RelaySettlement, RelaySettlementState,
+};
+use tickr_conductor::relay::{drain_task_events, record_relay_settlement, task_event_consumer};
 use tickr_proto::coord::{TASK_EVENT_CONSUMER, TASK_EVENT_STREAM, TASK_EVENT_SUBJECT};
 use tickr_proto::patch as pp;
 use tickr_proto::task as tc;
@@ -423,12 +425,24 @@ fn spawn_drain(
 }
 
 fn completed_routing_vars(msg: &ConductorRelayMessage) -> HashMap<String, wf::RoutingValue> {
-    assert_eq!(msg.entity_type, EntityType::TaskEvent as i32);
-    let forwarded = tc::TaskEvent::decode(&msg.payload[..]).expect("decode forwarded event");
-    match forwarded.kind {
+    assert_eq!(msg.entity_type, EntityType::RelayDelivery as i32);
+    let delivery = RelayDelivery::decode(msg.payload.as_slice()).expect("decode RelayDelivery");
+    assert_eq!(delivery.effect_kind, EntityType::TaskEvent as i32);
+    let forwarded =
+        tc::TaskEvent::decode(delivery.payload.as_slice()).expect("decode forwarded event");
+    let routing_variables = match forwarded.kind {
         Some(tc::task_event::Kind::Completed(completed)) => completed.routing_variables,
         other => panic!("expected Completed, got {:?}", other),
-    }
+    };
+    record_relay_settlement(&RelaySettlement {
+        effect_id: delivery.effect_id,
+        source_adapter: delivery.source_adapter,
+        effect_kind: delivery.effect_kind,
+        state: RelaySettlementState::Applied as i32,
+        domain_result: None,
+    })
+    .expect("settle TaskEvent application");
+    routing_variables
 }
 
 fn routing_string(value: Option<&wf::RoutingValue>) -> Option<&str> {
@@ -726,8 +740,11 @@ async fn emitted_but_dropped_routing_variable_escalates_to_task_failure() {
         .await
         .expect("escalated failure did not arrive in time")
         .expect("relay channel closed");
-    assert_eq!(msg.entity_type, EntityType::TaskEvent as i32);
-    let forwarded = tc::TaskEvent::decode(&msg.payload[..]).expect("decode forwarded event");
+    assert_eq!(msg.entity_type, EntityType::RelayDelivery as i32);
+    let delivery = RelayDelivery::decode(msg.payload.as_slice()).expect("decode RelayDelivery");
+    assert_eq!(delivery.effect_kind, EntityType::TaskEvent as i32);
+    let forwarded =
+        tc::TaskEvent::decode(delivery.payload.as_slice()).expect("decode forwarded event");
     assert_eq!(forwarded.task_instance_id, task_instance_id.to_string());
     assert!(
         matches!(forwarded.kind, Some(tc::task_event::Kind::Failed(_))),
@@ -735,6 +752,14 @@ async fn emitted_but_dropped_routing_variable_escalates_to_task_failure() {
          to a terminal task failure, not forward un-enriched; got {:?}",
         forwarded.kind
     );
+    record_relay_settlement(&RelaySettlement {
+        effect_id: delivery.effect_id,
+        source_adapter: delivery.source_adapter,
+        effect_kind: delivery.effect_kind,
+        state: RelaySettlementState::Applied as i32,
+        domain_result: None,
+    })
+    .expect("settle escalated TaskEvent application");
     // Escalation is terminal, not a retry loop: the completion was consumed
     // (acked), not left in the durable queue for redelivery.
     await_stream_drained(&nats).await;
@@ -1170,8 +1195,10 @@ async fn self_patch_output_is_detected_stamped_and_forked_on_the_drain() {
     // completion, before its cascade walk.
     let expected_key = patch_key(run_id, emitter_id);
     let first = recv(&mut rx).await;
-    assert_eq!(first.entity_type, EntityType::TaskEvent as i32);
-    let forwarded = tc::TaskEvent::decode(&first.payload[..]).expect("decode completion");
+    assert_eq!(first.entity_type, EntityType::RelayDelivery as i32);
+    let first_delivery = RelayDelivery::decode(&first.payload[..]).expect("decode RelayDelivery");
+    assert_eq!(first_delivery.effect_kind, EntityType::TaskEvent as i32);
+    let forwarded = tc::TaskEvent::decode(&first_delivery.payload[..]).expect("decode completion");
     assert_eq!(forwarded.task_instance_id, task_instance_id.to_string());
     match forwarded.kind {
         Some(tc::task_event::Kind::Completed(completed)) => {
@@ -1183,15 +1210,25 @@ async fn self_patch_output_is_detected_stamped_and_forked_on_the_drain() {
         }
         other => panic!("expected Completed, got {:?}", other),
     }
+    record_relay_settlement(&RelaySettlement {
+        effect_id: first_delivery.effect_id,
+        source_adapter: first_delivery.source_adapter,
+        effect_kind: first_delivery.effect_kind,
+        state: RelaySettlementState::Applied as i32,
+        domain_result: None,
+    })
+    .expect("settle completion application");
 
     // Second on the wire (FIFO — after the Stall-arming completion): the
     // forked patch envelope for the same key.
     let second = recv(&mut rx).await;
     assert_eq!(
         second.entity_type,
-        EntityType::PatchWorkflowInstance as i32,
-        "the pipeline fork relays only after the completion forwarded"
+        EntityType::RelayDelivery as i32,
+        "the pipeline fork relays only after the completion application settles"
     );
+    let second = RelayDelivery::decode(&second.payload[..]).expect("decode RelayDelivery");
+    assert_eq!(second.effect_kind, EntityType::PatchWorkflowInstance as i32);
     let envelope = <pp::PatchEnvelope as prost::Message>::decode(&second.payload[..])
         .expect("decode patch envelope");
     assert_eq!(envelope.patch_key, expected_key.to_string());

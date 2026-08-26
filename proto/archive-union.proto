@@ -103,8 +103,8 @@ message CompactionEnvelope {
   optional string shipped_at = 3;
 }
 
-// The data plane's acknowledgement that a compaction payload is durably staged.
-// Echoes the opaque correlation; carries no archive data and is never persisted.
+// The data plane's acknowledgement that terminal archive commit and exact
+// read-back succeeded. Its durable source settles only after Server application.
 message CompactionAck {
   string workflow_instance_id = 1;
   // The envelope's opaque routing correlation, echoed verbatim.

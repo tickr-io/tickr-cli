@@ -8,9 +8,12 @@ status-level = "pass"
 final-status-level = "fail"
 failure-output = "immediate-final"
 success-output = "never"
+# A stuck test must fail the gate instead of holding an issue agent until its
+# outer runner deadline. Two periods preserve a slow warning before termination.
+slow-timeout = { period = "120s", terminate-after = 2 }
 
 [test-groups.formation]
-max-threads = 2
+max-threads = 1
 
 [test-groups.local-process]
 max-threads = 2
@@ -22,10 +25,20 @@ max-threads = 1
 filter = "binary_id(=tickr::mcp_stdio_test) & test(/^(tickr_lite|all_nats)_mcp_tracer/)"
 test-group = "formation"
 
+slow-timeout = { period = "300s", terminate-after = 2 }
+
+[[profile.bounded.overrides]]
+filter = "binary_id(=tickr_conductor::all_nats_formation_test)"
+test-group = "formation"
+slow-timeout = { period = "300s", terminate-after = 2 }
 [[profile.bounded.overrides]]
 filter = "test(/relay::service::active_reconciliation_tests::/)"
 test-group = "shared-clock"
 
+
+[[profile.bounded.overrides]]
+filter = "binary_id(=tickr_conductor::dsl_workflows_via_nickel_eval)"
+slow-timeout = { period = "300s", terminate-after = 2 }
 
 [[profile.bounded.overrides]]
 filter = "package(tickr) & kind(test)"

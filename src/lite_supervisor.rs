@@ -219,6 +219,23 @@ impl LiteSupervisor {
     pub async fn run(self) -> Result<()> {
         let relay_config = tickr_conductor::config::ControlPlaneRelayConfig::from_env()
             .context("validating Tickr Lite Control-plane relay client")?;
+        let guest_deadlines = tickr_conductor::relay::authoritative_guest_admission()
+            .context("reading Tickr Lite Guest deadlines")?
+            .map(|guest| {
+                let lease_deadline = chrono::DateTime::parse_from_rfc3339(&guest.lease_deadline)
+                    .context("Guest lease deadline is malformed")?
+                    .with_timezone(&Utc);
+                let drain_deadline = chrono::DateTime::parse_from_rfc3339(&guest.drain_deadline)
+                    .context("Guest drain deadline is malformed")?
+                    .with_timezone(&Utc);
+                Ok::<_, anyhow::Error>((lease_deadline, drain_deadline))
+            })
+            .transpose()?;
+        let local_admission_open = Arc::new(AtomicBool::new(
+            guest_deadlines
+                .as_ref()
+                .is_none_or(|(lease_deadline, _)| Utc::now() < *lease_deadline),
+        ));
         let selection =
             tickr_proto::config::data_plane_sql().context("resolving Tickr Lite data-plane SQL")?;
         let DataPlaneSql::Sqlite { url } = &selection else {
@@ -330,6 +347,7 @@ impl LiteSupervisor {
         });
         let command_state = LiteApiCommandsState {
             definition_repository: writer.clone(),
+            trigger_scope_store: scope_store.clone(),
             relay_sender: Arc::new(DefaultRelaySender),
             patch_relay_sender: patch_sender.clone(),
             replay_relay_sender: replay_sender.clone(),
@@ -356,13 +374,15 @@ impl LiteSupervisor {
         ))?
         .expect("Control-plane endpoint was supplied");
         let tenant = tickr_proto::TenantId::from_env().as_uuid();
-        tickr_conductor::system_tasks::backfill_event_contexts(
-            writer.as_ref(),
-            &events_pull_client,
-            tenant,
-        )
-        .await
-        .context("backfilling Tickr Lite retained Event context before readiness")?;
+        if local_admission_open.load(Ordering::Acquire) {
+            tickr_conductor::system_tasks::backfill_event_contexts(
+                writer.as_ref(),
+                &events_pull_client,
+                tenant,
+            )
+            .await
+            .context("backfilling Tickr Lite retained Event context before readiness")?;
+        }
         let (events_pull_health_tx, mut events_pull_health_rx) =
             tickr_conductor::system_tasks::events_pull_health_channel();
         let events_pull_diagnostics_rx = events_pull_health_rx.clone();
@@ -395,6 +415,7 @@ impl LiteSupervisor {
 
         let (work_admission_tx, work_admission_rx) = watch::channel(false);
         let (relay_readiness_tx, mut relay_readiness_rx) = watch::channel(false);
+        let executor_cancel = self.cancel.child_token();
         spawn_child(
             &mut children,
             "command-writer",
@@ -501,10 +522,23 @@ impl LiteSupervisor {
         spawn_child(
             &mut children,
             "executor",
-            after_admission(
+            run_guest_executor(
                 work_admission_rx.clone(),
+                executor,
+                executor_cancel.clone(),
                 self.cancel.child_token(),
-                run_executor(executor, self.cancel.child_token()),
+            ),
+        );
+        spawn_child(
+            &mut children,
+            "guest-deadline-fence",
+            run_guest_deadline_fence(
+                guest_deadlines,
+                local_admission_open.clone(),
+                self.ready.clone(),
+                ctx_handle.clone(),
+                executor_cancel,
+                self.cancel.child_token(),
             ),
         );
         spawn_child(
@@ -532,6 +566,7 @@ impl LiteSupervisor {
             &mut events_pull_health_rx,
             &self.cancel,
             &mut children,
+            local_admission_open.load(Ordering::Acquire),
         )
         .await
         {
@@ -555,28 +590,35 @@ impl LiteSupervisor {
             return shutdown_children(&mut children).await;
         }
 
-        ctx_handle.mark_ready();
-        if work_admission_tx.send(true).is_err() {
-            self.ready.store(false, Ordering::Release);
-            ctx_handle.clear_ready();
-            self.cancel.cancel();
-            shutdown_children(&mut children)
-                .await
-                .context("tearing down after work-admission failure")?;
-            bail!("Tickr Lite work-admission gate has no critical children");
+        if local_admission_open.load(Ordering::Acquire) {
+            ctx_handle.mark_ready();
+            if work_admission_tx.send(true).is_err() {
+                self.ready.store(false, Ordering::Release);
+                ctx_handle.clear_ready();
+                self.cancel.cancel();
+                shutdown_children(&mut children)
+                    .await
+                    .context("tearing down after work-admission failure")?;
+                bail!("Tickr Lite work-admission gate has no critical children");
+            }
+            self.ready.store(true, Ordering::Release);
         }
-        self.ready.store(true, Ordering::Release);
         spawn_child(
             &mut children,
             "formation-readiness",
             mirror_lite_readiness(
                 relay_readiness_rx,
                 events_pull_health_rx,
+                local_admission_open,
                 self.ready.clone(),
                 self.cancel.child_token(),
             ),
         );
-        println!("Tickr Lite ready");
+        if self.ready.load(Ordering::Acquire) {
+            println!("Tickr Lite ready");
+        } else {
+            println!("Tickr Lite drain-only relay available");
+        }
 
         let failure = tokio::select! {
             biased;
@@ -996,14 +1038,69 @@ where
     future.await
 }
 
+async fn wait_until_guest_deadline(
+    deadline: chrono::DateTime<Utc>,
+    cancel: &CancellationToken,
+) -> bool {
+    let delay = (deadline - Utc::now()).to_std().unwrap_or_default();
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => true,
+        _ = cancel.cancelled() => false,
+    }
+}
+
+async fn run_guest_deadline_fence(
+    deadlines: Option<(chrono::DateTime<Utc>, chrono::DateTime<Utc>)>,
+    local_admission_open: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
+    ctx_handle: TickrCtxEndpointHandle,
+    executor_cancel: CancellationToken,
+    cancel: CancellationToken,
+) -> Result<()> {
+    if let Some((lease_deadline, drain_deadline)) = deadlines {
+        if !wait_until_guest_deadline(lease_deadline, &cancel).await {
+            return Ok(());
+        }
+        local_admission_open.store(false, Ordering::Release);
+        ready.store(false, Ordering::Release);
+        ctx_handle.clear_ready();
+
+        if !wait_until_guest_deadline(drain_deadline, &cancel).await {
+            return Ok(());
+        }
+        executor_cancel.cancel();
+    }
+    cancel.cancelled().await;
+    Ok(())
+}
+
+async fn run_guest_executor(
+    admission: watch::Receiver<bool>,
+    executor: Arc<SafePickupExecutor<LocalTaskPickupWriterClient, LiteTaskProcessLauncher>>,
+    executor_cancel: CancellationToken,
+    cancel: CancellationToken,
+) -> Result<()> {
+    after_admission(
+        admission,
+        executor_cancel.clone(),
+        run_executor(executor, executor_cancel.clone()),
+    )
+    .await?;
+    if executor_cancel.is_cancelled() && !cancel.is_cancelled() {
+        cancel.cancelled().await;
+    }
+    Ok(())
+}
+
 async fn await_initial_lite_readiness(
     relay: &mut watch::Receiver<bool>,
     event_pull: &mut watch::Receiver<tickr_conductor::system_tasks::EventsPullHealth>,
     cancel: &CancellationToken,
     children: &mut JoinSet<(&'static str, Result<()>)>,
+    require_event_pull: bool,
 ) -> Result<bool> {
     loop {
-        if *relay.borrow() && event_pull.borrow().is_healthy() {
+        if *relay.borrow() && (!require_event_pull || event_pull.borrow().is_healthy()) {
             return Ok(true);
         }
         tokio::select! {
@@ -1023,12 +1120,15 @@ async fn await_initial_lite_readiness(
 async fn mirror_lite_readiness(
     mut relay: watch::Receiver<bool>,
     mut event_pull: watch::Receiver<tickr_conductor::system_tasks::EventsPullHealth>,
+    local_admission_open: Arc<AtomicBool>,
     ready: Arc<AtomicBool>,
     cancel: CancellationToken,
 ) -> Result<()> {
     loop {
         ready.store(
-            *relay.borrow() && event_pull.borrow().is_healthy(),
+            local_admission_open.load(Ordering::Acquire)
+                && *relay.borrow()
+                && event_pull.borrow().is_healthy(),
             Ordering::Release,
         );
         tokio::select! {
@@ -1111,8 +1211,15 @@ async fn run_executor(
             biased;
             _ = cancel.cancelled() => {
                 let task_handler = executor.task_handler();
-                let stop_all = task_handler.stop_all();
-                let _ = tokio::join!(stop_all, &mut outcome);
+                tokio::time::timeout(SHUTDOWN_DEADLINE, async {
+                    let stop_all = task_handler.stop_all();
+                    let _ = tokio::join!(stop_all, &mut outcome);
+                })
+                .await
+                .map_err(|_| anyhow!(
+                    "Tickr Lite Executor exceeded the {:?} Guest drain deadline",
+                    SHUTDOWN_DEADLINE
+                ))?;
                 return Ok(());
             }
             outcome = &mut outcome => outcome?,
@@ -1483,8 +1590,13 @@ mod tests {
             Ok(())
         });
         {
-            let wait =
-                await_initial_lite_readiness(&mut relay, &mut event_pull, &cancel, &mut children);
+            let wait = await_initial_lite_readiness(
+                &mut relay,
+                &mut event_pull,
+                &cancel,
+                &mut children,
+                true,
+            );
             tokio::pin!(wait);
 
             accepted.send(true).unwrap();
@@ -1519,6 +1631,7 @@ mod tests {
         let task = tokio::spawn(mirror_lite_readiness(
             relay,
             event_pull,
+            Arc::new(AtomicBool::new(true)),
             ready.clone(),
             cancel.clone(),
         ));
@@ -1539,6 +1652,59 @@ mod tests {
         cancel.cancel();
         task.await.unwrap().unwrap();
         assert!(!ready.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn drain_only_startup_requires_relay_but_not_event_pull_health() {
+        let (accepted, mut relay) = watch::channel(false);
+        let (_pull_health, mut event_pull) =
+            tickr_conductor::system_tasks::events_pull_health_channel();
+        let cancel = CancellationToken::new();
+        let mut children = JoinSet::new();
+        spawn_child(&mut children, "pending-child", async {
+            std::future::pending::<()>().await;
+            Ok(())
+        });
+        accepted.send(true).unwrap();
+        assert!(await_initial_lite_readiness(
+            &mut relay,
+            &mut event_pull,
+            &cancel,
+            &mut children,
+            false,
+        )
+        .await
+        .unwrap());
+        children.abort_all();
+        while children.join_next().await.is_some() {}
+    }
+
+    #[tokio::test]
+    async fn local_guest_fence_prevents_relay_reconnect_from_restoring_readiness() {
+        let (relay_state, relay) = watch::channel(true);
+        let (pull_health, event_pull) = tickr_conductor::system_tasks::events_pull_health_channel();
+        pull_health.send_replace(tickr_conductor::system_tasks::EventsPullHealth::Healthy(
+            tickr_conductor::system_tasks::PullOutcome {
+                fetched: 0,
+                inserted: 0,
+            },
+        ));
+        let local_admission_open = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(AtomicBool::new(true));
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(mirror_lite_readiness(
+            relay,
+            event_pull,
+            local_admission_open,
+            ready.clone(),
+            cancel.clone(),
+        ));
+        wait_for_readiness(&ready, false).await;
+        relay_state.send_replace(false);
+        relay_state.send_replace(true);
+        wait_for_readiness(&ready, false).await;
+        cancel.cancel();
+        task.await.unwrap().unwrap();
     }
 
     async fn wait_for_readiness(ready: &AtomicBool, expected: bool) {
@@ -1729,7 +1895,7 @@ mod tests {
         tokio::task::yield_now().await;
 
         let error =
-            await_initial_lite_readiness(&mut relay, &mut event_pull, &cancel, &mut children)
+            await_initial_lite_readiness(&mut relay, &mut event_pull, &cancel, &mut children, true)
                 .await
                 .unwrap_err();
 

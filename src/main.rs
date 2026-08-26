@@ -2,6 +2,7 @@ mod compaction_cmd;
 mod examples_cmd;
 mod runs_cmd;
 mod tenant_cmd;
+mod workflow_cmd;
 use tickr::{auth_cmd, setup_cmd};
 
 use std::{env, future::Future, pin::Pin, sync::Arc, time::Duration};
@@ -62,6 +63,11 @@ enum Commands {
     Runs {
         #[command(subcommand)]
         command: runs_cmd::RunsCommand,
+    },
+    /// Activate or deactivate a Workflow through application-settled Commands.
+    Workflow {
+        #[command(subcommand)]
+        command: workflow_cmd::WorkflowCommand,
     },
     /// Authenticate an existing Account through browser loopback S256 PKCE.
     Auth(auth_cmd::AuthArgs),
@@ -521,6 +527,7 @@ async fn main() -> Result<()> {
         Commands::Tenant { command } => Box::pin(tenant_cmd::run(command)),
         Commands::Compaction { command } => Box::pin(compaction_cmd::run(command)),
         Commands::Runs { command } => Box::pin(runs_cmd::run(command)),
+        Commands::Workflow { command } => Box::pin(workflow_cmd::run(command)),
         Commands::Auth(args) => Box::pin(auth_cmd::run(args, installation_override)),
         Commands::Installation { command } => Box::pin(run_installation_command(command)),
         Commands::Setup(args) => Box::pin(setup_cmd::run(args)),

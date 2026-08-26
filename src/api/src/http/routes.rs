@@ -123,11 +123,33 @@ struct ReadinessResponse {
 /// workflow definitions registered under it. Snake-case on the wire, matching
 /// the other DTOs.
 #[derive(Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+enum GuestLifecycleResponse {
+    Active,
+    Draining,
+    Fenced,
+    Expired,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+enum MutationAdmissionResponse {
+    Allowed,
+    Closed,
+}
+
+#[derive(Serialize, ToSchema)]
 #[schema(as = TenantInfo)]
 struct TenantInfoResponse {
     slug: String,
     id: String,
     workflow_count: i64,
+    tier: Option<String>,
+    lease_deadline: Option<DateTime<Utc>>,
+    drain_deadline: Option<DateTime<Utc>>,
+    lifecycle: Option<GuestLifecycleResponse>,
+    mutation_admission: MutationAdmissionResponse,
+    guest_frontend_url: Option<String>,
 }
 #[derive(Serialize, ToSchema)]
 struct CompactionQuarantineResponse {
@@ -394,18 +416,66 @@ async fn api_health_handler(
 /// (`TenantId`), so the two always agree.
 #[utoipa::path(summary = "API operation", description = "Public HTTP operation.", get, path = "/api/tenant", responses((status = 200, body = TenantInfoResponse), (status = 500)))]
 async fn tenant_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    match state.repositories.count_definitions().await {
-        Ok(workflow_count) => (
-            StatusCode::OK,
-            Json(TenantInfoResponse {
-                slug: tickr_proto::TenantId::slug_from_env(),
-                id: tickr_proto::TenantId::from_env().to_string(),
-                workflow_count,
-            }),
-        )
-            .into_response(),
+    let result = async {
+        let workflow_count = state.repositories.count_definitions().await?;
+        let guest = state
+            .repositories
+            .guest_tenant_information(Utc::now())
+            .await?;
+        Ok::<_, tickr_migrations::backend::RepositoryError>((workflow_count, guest))
+    }
+    .await;
+
+    match result {
+        Ok((workflow_count, guest)) => {
+            use tickr_migrations::definition_repository::{
+                GuestMutationAdmission, GuestMutationLifecycle,
+            };
+            let tier = guest
+                .as_ref()
+                .map(|_| "guest".to_owned())
+                .or_else(|| std::env::var("TICKR_TENANT_TIER").ok());
+            let lease_deadline = guest.as_ref().map(|guest| guest.lease_deadline);
+            let drain_deadline = guest.as_ref().map(|guest| guest.drain_deadline);
+            let lifecycle = guest.as_ref().map(|guest| match guest.lifecycle {
+                GuestMutationLifecycle::Active => GuestLifecycleResponse::Active,
+                GuestMutationLifecycle::Draining => GuestLifecycleResponse::Draining,
+                GuestMutationLifecycle::Fenced => GuestLifecycleResponse::Fenced,
+                GuestMutationLifecycle::Expired => GuestLifecycleResponse::Expired,
+            });
+            let mutation_admission =
+                guest
+                    .as_ref()
+                    .map_or(MutationAdmissionResponse::Allowed, |guest| {
+                        match guest.mutation_admission {
+                            GuestMutationAdmission::Allowed => MutationAdmissionResponse::Allowed,
+                            GuestMutationAdmission::LeaseExpired { .. }
+                            | GuestMutationAdmission::TenantLifecycle { .. } => {
+                                MutationAdmissionResponse::Closed
+                            }
+                        }
+                    });
+            let guest_frontend_url = guest
+                .as_ref()
+                .and_then(|_| std::env::var("TICKR_CTRL_HTTP_URL").ok());
+            (
+                StatusCode::OK,
+                Json(TenantInfoResponse {
+                    slug: tickr_proto::TenantId::slug_from_env(),
+                    id: tickr_proto::TenantId::from_env().to_string(),
+                    workflow_count,
+                    tier,
+                    lease_deadline,
+                    drain_deadline,
+                    lifecycle,
+                    mutation_admission,
+                    guest_frontend_url,
+                }),
+            )
+                .into_response()
+        }
         Err(e) => {
-            eprintln!("tenant_handler: workflow-count read failed: {e}");
+            eprintln!("tenant_handler: Tenant-information read failed: {e}");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"error": "tenant info unavailable"})),
@@ -505,6 +575,7 @@ async fn list_workflows_handler(
                             &row.build_status,
                         ),
                         build_version: Some(row.build_version),
+                        status: super::dto::WorkflowDefinitionStatus::from_proto(w.status),
                         latest_run_state,
                         completed_runs: completed_counts.get(&id).copied().unwrap_or(0),
                     }
@@ -2538,6 +2609,121 @@ fn render_loop_control(response: api::ApiCommandResponse) -> Response {
         _ => bus_error_response(BusError::Malformed),
     }
 }
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(tag = "kind")]
+enum WorkflowStatusApplication {
+    Applied,
+    Superseded { current_version: i64 },
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+struct WorkflowStatusResponse {
+    application: WorkflowStatusApplication,
+    created: bool,
+    effect_id: String,
+    status: super::dto::WorkflowDefinitionStatus,
+    workflow_id: String,
+    workflow_version: i64,
+}
+
+#[utoipa::path(summary = "Activate Workflow", description = "Mints an immutable Active Workflow version and returns only after Server application acknowledgement.", post, path = "/api/workflows/{workflow_id}/activate", responses((status = 200, body = WorkflowStatusResponse), (status = 400), (status = 404), (status = 409), (status = 500), (status = 503)))]
+async fn activate_workflow_handler(
+    Path(workflow_id): Path<String>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    set_workflow_status(
+        state,
+        workflow_id,
+        tickr_proto::workflow::WorkflowStatus::Active,
+    )
+    .await
+}
+
+#[utoipa::path(summary = "Deactivate Workflow", description = "Mints an immutable Inactive Workflow version and returns only after Server application acknowledgement.", post, path = "/api/workflows/{workflow_id}/deactivate", responses((status = 200, body = WorkflowStatusResponse), (status = 400), (status = 404), (status = 409), (status = 500), (status = 503)))]
+async fn deactivate_workflow_handler(
+    Path(workflow_id): Path<String>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    set_workflow_status(
+        state,
+        workflow_id,
+        tickr_proto::workflow::WorkflowStatus::Inactive,
+    )
+    .await
+}
+
+async fn set_workflow_status(
+    state: Arc<AppState>,
+    workflow_id: String,
+    target: tickr_proto::workflow::WorkflowStatus,
+) -> Response {
+    let request = api::ApiCommandRequest {
+        body: Some(api::api_command_request::Body::SetWorkflowStatus(
+            api::SetWorkflowStatusRequest {
+                workflow_id,
+                target: target as i32,
+            },
+        )),
+    };
+    match state
+        .command_bus
+        .send(request, state.deadlines.workflow_status)
+        .await
+    {
+        Ok(response) => render_workflow_status(response),
+        Err(error) => bus_error_response(error),
+    }
+}
+
+fn render_workflow_status(response: api::ApiCommandResponse) -> Response {
+    use api::api_command_response::Payload;
+    use api::set_workflow_status_payload::Application;
+
+    let status = StatusCode::from_u16(response.status_code as u16)
+        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    match response.payload {
+        Some(Payload::SetWorkflowStatus(payload)) => {
+            let definition_status =
+                match tickr_proto::workflow::WorkflowStatus::try_from(payload.status) {
+                    Ok(tickr_proto::workflow::WorkflowStatus::Active) => {
+                        super::dto::WorkflowDefinitionStatus::Active
+                    }
+                    Ok(tickr_proto::workflow::WorkflowStatus::Inactive) => {
+                        super::dto::WorkflowDefinitionStatus::Inactive
+                    }
+                    Err(_) => return bus_error_response(BusError::Malformed),
+                };
+            let application = match payload.application {
+                Some(Application::Applied(_)) => WorkflowStatusApplication::Applied,
+                Some(Application::Superseded(result)) => WorkflowStatusApplication::Superseded {
+                    current_version: result.current_version,
+                },
+                None => return bus_error_response(BusError::Malformed),
+            };
+            (
+                status,
+                Json(WorkflowStatusResponse {
+                    application,
+                    created: payload.created,
+                    effect_id: payload.effect_id,
+                    status: definition_status,
+                    workflow_id: payload.workflow_id,
+                    workflow_version: payload.workflow_version,
+                }),
+            )
+                .into_response()
+        }
+        Some(Payload::Error(error)) => (
+            status,
+            Json(serde_json::json!({
+                "success": false,
+                "message": public_error_message(status, error.message),
+            })),
+        )
+            .into_response(),
+        _ => bus_error_response(BusError::Malformed),
+    }
+}
 
 /// Request body for `POST /api/workflows/{id}/trigger`. Same shape today's
 /// conductor handler accepts: optional `scheduled_at` and `inputs`, both
@@ -2714,11 +2900,19 @@ fn render_trigger(
                 .into_response(),
             None => bus_error_response(BusError::Malformed),
         },
-        Some(Payload::Error(ep)) => (
-            status,
-            Json(serde_json::json!({"error": public_error_message(status, ep.message)})),
-        )
-            .into_response(),
+        Some(Payload::Error(error)) => {
+            let code = api::CommandErrorCode::try_from(error.code)
+                .unwrap_or(api::CommandErrorCode::Internal)
+                .as_str_name();
+            (
+                status,
+                Json(serde_json::json!({
+                    "code": code,
+                    "error": public_error_message(status, error.message),
+                })),
+            )
+                .into_response()
+        }
         _ => bus_error_response(BusError::Malformed),
     }
 }
@@ -4483,6 +4677,8 @@ fn parse_event_type(value: &str) -> Result<&'static str, &'static str> {
         "CreateWorkflowInstance" => EventType::CreateWorkflowInstance,
         "CancelWorkflowInstance" => EventType::CancelWorkflowInstance,
         "WorkflowSubmitted" => EventType::WorkflowSubmitted,
+        "WorkflowActive" => EventType::WorkflowActive,
+        "WorkflowInactive" => EventType::WorkflowInactive,
         "WorkflowInstanceCreated" => EventType::WorkflowInstanceCreated,
         "WorkflowTriggered" => EventType::WorkflowTriggered,
         "WorkflowCompleted" => EventType::WorkflowCompleted,
@@ -5302,6 +5498,8 @@ fn documented_router() -> OpenApiRouter<Arc<AppState>> {
         .routes(routes!(redrive_compaction_quarantine_handler))
         .routes(routes!(list_workflows_handler))
         .routes(routes!(register_handler))
+        .routes(routes!(activate_workflow_handler))
+        .routes(routes!(deactivate_workflow_handler))
         .routes(routes!(get_workflow_detail_handler))
         .routes(routes!(trigger_handler))
         .routes(routes!(loop_control_handler))
@@ -5725,11 +5923,11 @@ mod tests {
         build_loop_control_request_for_tenant, decode_event_cursor, encode_event_cursor,
         event_filter_fingerprint, lite_admits_request, logs_error_response, order_upcoming,
         parse_events_query, project_normalized_event_rows, public_http_error, readiness_status,
-        render_loop_control, run_name_within_cap, EventCursorDirection, LoopControlBody,
-        LoopControlCommandBody, PatchAcceptedResponse, PatchAcceptedStatus, PatchRejectedResponse,
-        PatchRejectedStatus, PatchStatusResponse, RegisterQueuedResponse, RegisterQueuedStatus,
-        RegisterSettledResponse, RegisterSettledStatus, ReplayBody, TenantInfoResponse,
-        TriggerBody, RUN_NAME_MAX_CHARS,
+        render_loop_control, render_trigger, run_name_within_cap, EventCursorDirection,
+        GuestLifecycleResponse, LoopControlBody, LoopControlCommandBody, MutationAdmissionResponse,
+        PatchAcceptedResponse, PatchAcceptedStatus, PatchRejectedResponse, PatchRejectedStatus,
+        PatchStatusResponse, RegisterQueuedResponse, RegisterQueuedStatus, RegisterSettledResponse,
+        RegisterSettledStatus, ReplayBody, TenantInfoResponse, TriggerBody, RUN_NAME_MAX_CHARS,
     };
     use crate::http::{
         dto::UpcomingInstanceResponse, event_enrichment::normalized_rows, logs_resolver::LogsError,
@@ -5738,6 +5936,7 @@ mod tests {
         body::to_bytes,
         http::{HeaderMap, HeaderValue, StatusCode},
     };
+    use chrono::{DateTime, Utc};
     use tickr_proto::tickr_api as api;
     use uuid::Uuid;
     #[test]
@@ -5965,6 +6164,14 @@ mod tests {
             ),
             tagged_schema(
                 "workflow_submitted",
+                &[("workflow_id", Uuid, true), ("workflow_version", I64, true)],
+            ),
+            tagged_schema(
+                "workflow_active",
+                &[("workflow_id", Uuid, true), ("workflow_version", I64, true)],
+            ),
+            tagged_schema(
+                "workflow_inactive",
                 &[("workflow_id", Uuid, true), ("workflow_version", I64, true)],
             ),
             tagged_schema(
@@ -6196,23 +6403,32 @@ mod tests {
         );
     }
 
-    /// Wire-contract guard: `TenantInfoResponse` must serialize to exactly the
-    /// snake-case shape the openapi `TenantInfo` schema (and the UI type) expect
-    /// — `slug`, `id`, `workflow_count`. If a field is renamed or re-cased here
-    /// without updating `console/openapi.yaml`, the Console silently reads `undefined`;
-    /// this pins the three keys so that drift fails a test instead.
+    /// Wire-contract guard: `TenantInfoResponse` stays snake-case while exposing
+    /// the local Guest lifecycle without adding identity to Health.
     #[test]
-    fn tenant_info_response_serializes_snake_case() {
+    fn tenant_info_response_serializes_guest_lifecycle() {
+        let lease_deadline = "2030-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let drain_deadline = "2030-01-01T00:05:00Z".parse::<DateTime<Utc>>().unwrap();
         let json = serde_json::to_value(TenantInfoResponse {
-            slug: "default".to_string(),
+            slug: "gentle-comet".to_string(),
             id: "4f1c0000-0000-5000-8000-000000000000".to_string(),
             workflow_count: 12,
+            tier: Some("guest".to_owned()),
+            lease_deadline: Some(lease_deadline),
+            drain_deadline: Some(drain_deadline),
+            lifecycle: Some(GuestLifecycleResponse::Draining),
+            mutation_admission: MutationAdmissionResponse::Closed,
+            guest_frontend_url: Some("https://guest.tickr.io".to_owned()),
         })
         .expect("serialize");
-        assert_eq!(json["slug"], "default");
-        assert_eq!(json["id"], "4f1c0000-0000-5000-8000-000000000000");
+        assert_eq!(json["slug"], "gentle-comet");
         assert_eq!(json["workflow_count"], 12);
-        // No camelCase leak.
+        assert_eq!(json["tier"], "guest");
+        assert_eq!(json["lease_deadline"], "2030-01-01T00:00:00Z");
+        assert_eq!(json["drain_deadline"], "2030-01-01T00:05:00Z");
+        assert_eq!(json["lifecycle"], "draining");
+        assert_eq!(json["mutation_admission"], "closed");
+        assert_eq!(json["guest_frontend_url"], "https://guest.tickr.io");
         assert!(json.get("workflowCount").is_none());
     }
 
@@ -6597,6 +6813,30 @@ mod tests {
         assert_eq!(
             operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
             "#/components/schemas/LoopHistoryPage"
+        );
+    }
+    #[tokio::test]
+    async fn trigger_admission_error_keeps_typed_code_and_specific_message() {
+        let response = render_trigger(
+            api::ApiCommandResponse {
+                status_code: 409,
+                payload: Some(api::api_command_response::Payload::Error(
+                    api::ErrorPayload {
+                        code: api::CommandErrorCode::GuestLeaseExpired as i32,
+                        message: "Guest lease expired at 2030-01-01T00:00:00+00:00".to_owned(),
+                    },
+                )),
+            },
+            None,
+        );
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({
+                "code": "GUEST_LEASE_EXPIRED",
+                "error": "Guest lease expired at 2030-01-01T00:00:00+00:00",
+            })
         );
     }
 }

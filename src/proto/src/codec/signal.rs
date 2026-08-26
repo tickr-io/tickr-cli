@@ -56,6 +56,8 @@ mod tests {
         let applied = sp::SignalApplied {
             signal_id: "3dc8e434-9261-4b4e-8769-67f68057d356".to_string(),
             matched_count: 3,
+            workflow_instance_id: None,
+            instance_admission_rejection: None,
         };
         assert_eq!(
             decode_signal_applied(&encode_signal_applied(&applied)).unwrap(),

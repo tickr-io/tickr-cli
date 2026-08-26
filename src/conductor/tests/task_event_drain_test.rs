@@ -26,9 +26,12 @@ use std::time::Duration;
 use testcontainers_modules::nats::{Nats, NatsServerCmd};
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use testcontainers_modules::testcontainers::ImageExt;
-use tickr_conductor::proto::{ConductorRelayMessage, EntityType};
+use tickr_conductor::proto::{
+    ConductorRelayMessage, EntityType, RelayDelivery, RelaySettlement, RelaySettlementState,
+};
 use tickr_conductor::relay::{
-    cancel_ack_consumer, drain_cancel_acks, drain_task_events, task_event_consumer,
+    cancel_ack_consumer, drain_cancel_acks, drain_task_events, record_relay_settlement,
+    task_event_consumer,
 };
 use tickr_proto::coord::{
     TASK_CANCEL_ACK_CONSUMER, TASK_CANCEL_ACK_STREAM, TASK_CANCEL_ACK_SUBJECT, TASK_EVENT_CONSUMER,
@@ -239,8 +242,8 @@ async fn durable_consumer_redelivers_on_unack_then_acks_on_forward_with_enrichme
         "un-acked event must remain in the durable queue"
     );
 
-    // --- 2. Recovery: drain with a WORKING relay channel. The event redelivers,
-    // is enriched, forwarded, and acked.
+    // --- 2. Recovery: the event redelivers and remains pending after relay
+    // forwarding until the Server application settlement arrives.
     let (open_tx, mut open_rx) = mpsc::channel::<ConductorRelayMessage>(4);
     let consumer = task_event_consumer(&nats).await.expect("consumer");
     let token = CancellationToken::new();
@@ -262,9 +265,11 @@ async fn durable_consumer_redelivers_on_unack_then_acks_on_forward_with_enrichme
         .await
         .expect("forward did not arrive — redelivery failed")
         .expect("relay channel closed");
-    assert_eq!(msg.entity_type, EntityType::TaskEvent as i32);
-
-    let forwarded = tc::TaskEvent::decode(&msg.payload[..]).expect("decode forwarded event");
+    assert_eq!(msg.entity_type, EntityType::RelayDelivery as i32);
+    let relay_delivery = RelayDelivery::decode(&msg.payload[..]).expect("decode RelayDelivery");
+    assert_eq!(relay_delivery.effect_kind, EntityType::TaskEvent as i32);
+    let forwarded =
+        tc::TaskEvent::decode(&relay_delivery.payload[..]).expect("decode forwarded event");
     // --- enrichment preserved: the declared `decision` rides the completed.
     match &forwarded.kind {
         Some(tc::task_event::Kind::Completed(completed)) => {
@@ -283,18 +288,30 @@ async fn durable_consumer_redelivers_on_unack_then_acks_on_forward_with_enrichme
         other => panic!("expected Completed, got {:?}", other),
     }
 
-    // --- ack-on-forward: the work-queue message is removed once forwarded.
-    let mut acked = false;
+    assert!(
+        stream_message_count(&nats).await >= 1,
+        "forwarding alone must not remove the durable TaskEvent"
+    );
+    record_relay_settlement(&RelaySettlement {
+        effect_id: relay_delivery.effect_id,
+        source_adapter: relay_delivery.source_adapter,
+        effect_kind: relay_delivery.effect_kind,
+        state: RelaySettlementState::Applied as i32,
+        domain_result: None,
+    })
+    .expect("record Server application settlement");
+
+    let mut settled = false;
     for _ in 0..40 {
         if stream_message_count(&nats).await == 0 {
-            acked = true;
+            settled = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(
-        acked,
-        "forwarded event must be acked and removed from the queue"
+        settled,
+        "application-settled event must be removed from the durable source"
     );
 
     token.cancel();

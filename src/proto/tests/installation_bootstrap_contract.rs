@@ -13,6 +13,8 @@ const NOW: &str = "2026-01-01T00:00:00Z";
 const CREATED_AT: &str = "2025-12-01T00:00:00Z";
 const BOOTSTRAP_EXPIRES_AT: &str = "2026-06-01T00:00:00Z";
 const CREDENTIAL_EXPIRES_AT: &str = "2027-01-01T00:00:00Z";
+const GUEST_LEASE_DEADLINE: &str = "2026-01-01T03:00:00Z";
+const GUEST_BOOTSTRAP_EXPIRES_AT: &str = "2026-01-01T01:00:00Z";
 const RAW_CREDENTIAL: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 fn now() -> DateTime<Utc> {
@@ -65,18 +67,27 @@ fn authenticated() -> InstallationBootstrap {
 }
 
 fn guest() -> InstallationBootstrap {
-    bootstrap(
+    let mut bootstrap = bootstrap(
         TenantTier::Guest,
         AuthenticationMode::Required,
         Variant::Guest(GuestBootstrap {
-            credential: Some(credential()),
+            credential: Some(InstallationCredential {
+                credential_id: "credential-01".to_owned(),
+                credential: RAW_CREDENTIAL.to_owned(),
+                created_at: NOW.to_owned(),
+                expires_at: GUEST_LEASE_DEADLINE.to_owned(),
+            }),
             lease: Some(GuestLease {
                 lease_id: "lease-01".to_owned(),
-                created_at: CREATED_AT.to_owned(),
-                expires_at: CREDENTIAL_EXPIRES_AT.to_owned(),
+                created_at: NOW.to_owned(),
+                expires_at: GUEST_LEASE_DEADLINE.to_owned(),
+                drain_deadline: "2026-01-01T03:05:00Z".to_owned(),
+                expiry_operation_id: "expiry-01".to_owned(),
             }),
         }),
-    )
+    );
+    bootstrap.bootstrap_expires_at = Some(GUEST_BOOTSTRAP_EXPIRES_AT.to_owned());
+    bootstrap
 }
 
 fn disabled() -> InstallationBootstrap {
@@ -180,10 +191,30 @@ fn tenant_identity_expiry_and_guest_lease_are_validated() {
     let Some(Variant::Guest(variant)) = inconsistent_guest.variant.as_mut() else {
         unreachable!();
     };
-    variant.lease.as_mut().unwrap().expires_at = "2026-12-01T00:00:00Z".to_owned();
+    variant.credential.as_mut().unwrap().expires_at = "2026-01-01T02:00:00Z".to_owned();
     assert_eq!(
         inconsistent_guest.validate_at(now()),
         Err(BootstrapValidationError::GuestCredentialLeaseMismatch)
+    );
+
+    let mut missing_expiry_operation = guest();
+    let Some(Variant::Guest(variant)) = missing_expiry_operation.variant.as_mut() else {
+        unreachable!();
+    };
+    variant.lease.as_mut().unwrap().expiry_operation_id.clear();
+    assert_eq!(
+        missing_expiry_operation.validate_at(now()),
+        Err(BootstrapValidationError::InvalidLease)
+    );
+
+    let mut invalid_drain_deadline = guest();
+    let Some(Variant::Guest(variant)) = invalid_drain_deadline.variant.as_mut() else {
+        unreachable!();
+    };
+    variant.lease.as_mut().unwrap().drain_deadline = GUEST_LEASE_DEADLINE.to_owned();
+    assert_eq!(
+        invalid_drain_deadline.validate_at(now()),
+        Err(BootstrapValidationError::InvalidLeaseLifecycle)
     );
 }
 

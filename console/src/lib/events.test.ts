@@ -99,6 +99,7 @@ describe('normalized Event view model', () => {
 });
 
 
+
 describe('cross-map palette parity', () => {
   // The event-type map and the state→token table key different spaces, so they
   // cannot share a table — but they MUST resolve shared semantics to the same
@@ -150,6 +151,8 @@ describe('lifecycle colour buckets', () => {
     for (const t of [
       'CreateWorkflowInstance',
       'WorkflowSubmitted',
+      'WorkflowActive',
+      'WorkflowInactive',
       'WorkflowInstanceCreated',
       'WorkflowTriggered',
       'WorkflowInstancePatched',

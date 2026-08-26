@@ -900,6 +900,38 @@ components:
       - properties:
           kind:
             enum:
+            - workflow_active
+            type: string
+          workflow_id:
+            format: uuid
+            type: string
+          workflow_version:
+            format: int64
+            type: integer
+        required:
+        - workflow_id
+        - workflow_version
+        - kind
+        type: object
+      - properties:
+          kind:
+            enum:
+            - workflow_inactive
+            type: string
+          workflow_id:
+            format: uuid
+            type: string
+          workflow_version:
+            format: int64
+            type: integer
+        required:
+        - workflow_id
+        - workflow_version
+        - kind
+        type: object
+      - properties:
+          kind:
+            enum:
             - workflow_instance_created
             type: string
           originating_signal_id:
@@ -1743,6 +1775,8 @@ components:
       - CreateWorkflowInstance
       - CancelWorkflowInstance
       - WorkflowSubmitted
+      - WorkflowActive
+      - WorkflowInactive
       - WorkflowInstanceCreated
       - WorkflowTriggered
       - WorkflowCompleted
@@ -1939,6 +1973,14 @@ components:
           - type: 'null'
           - $ref: '#/components/schemas/CancelTargetBody'
       type: object
+    GuestLifecycleResponse:
+      description: Public API contract.
+      enum:
+      - active
+      - draining
+      - fenced
+      - expired
+      type: string
     HealthCoordinationRole:
       description: Public API contract.
       enum:
@@ -2695,6 +2737,11 @@ components:
       - outcome
       - emitted_control
       type: object
+    MutationAdmissionResponse:
+      enum:
+      - allowed
+      - closed
+      type: string
     NormalizedEvent:
       properties:
         facts:
@@ -3420,12 +3467,35 @@ components:
       - $ref: '#/components/schemas/TaskLogs'
       - $ref: '#/components/schemas/TaskLogBatchResponse'
     TenantInfo:
-      description: Public API contract.
       properties:
+        drain_deadline:
+          format: date-time
+          type:
+          - string
+          - 'null'
+        guest_frontend_url:
+          type:
+          - string
+          - 'null'
         id:
           type: string
+        lease_deadline:
+          format: date-time
+          type:
+          - string
+          - 'null'
+        lifecycle:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/GuestLifecycleResponse'
+        mutation_admission:
+          $ref: '#/components/schemas/MutationAdmissionResponse'
         slug:
           type: string
+        tier:
+          type:
+          - string
+          - 'null'
         workflow_count:
           format: int64
           type: integer
@@ -3433,6 +3503,7 @@ components:
       - slug
       - id
       - workflow_count
+      - mutation_admission
       type: object
     TerminalRunResponse:
       properties:
@@ -3669,6 +3740,8 @@ components:
           type: string
         slug:
           type: string
+        status:
+          $ref: '#/components/schemas/WorkflowDefinitionStatus'
         trigger:
           $ref: '#/components/schemas/Trigger'
         version:
@@ -3683,6 +3756,7 @@ components:
       - name
       - trigger
       - build_status
+      - status
       - completed_runs
       type: object
     WorkflowBuildStatus:
@@ -3691,6 +3765,11 @@ components:
       - Building
       - Ready
       - BuildFailed
+      type: string
+    WorkflowDefinitionStatus:
+      enum:
+      - Active
+      - Inactive
       type: string
     WorkflowDetail:
       description: Public API contract.
@@ -3779,6 +3858,51 @@ components:
       required:
       - id
       - code
+      type: object
+    WorkflowStatusApplication:
+      oneOf:
+      - properties:
+          kind:
+            enum:
+            - Applied
+            type: string
+        required:
+        - kind
+        type: object
+      - properties:
+          current_version:
+            format: int64
+            type: integer
+          kind:
+            enum:
+            - Superseded
+            type: string
+        required:
+        - current_version
+        - kind
+        type: object
+    WorkflowStatusResponse:
+      properties:
+        application:
+          $ref: '#/components/schemas/WorkflowStatusApplication'
+        created:
+          type: boolean
+        effect_id:
+          type: string
+        status:
+          $ref: '#/components/schemas/WorkflowDefinitionStatus'
+        workflow_id:
+          type: string
+        workflow_version:
+          format: int64
+          type: integer
+      required:
+      - application
+      - created
+      - effect_id
+      - status
+      - workflow_id
+      - workflow_version
       type: object
 info:
   description: Public API contract.
@@ -5143,6 +5267,62 @@ paths:
         '500':
           description: Public API contract.
       summary: API operation
+  /api/workflows/{workflow_id}/activate:
+    post:
+      description: Public API contract.
+      operationId: activate_workflow_handler
+      parameters:
+      - in: path
+        name: workflow_id
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkflowStatusResponse'
+          description: Public API contract.
+        '400':
+          description: Public API contract.
+        '404':
+          description: Public API contract.
+        '409':
+          description: Public API contract.
+        '500':
+          description: Public API contract.
+        '503':
+          description: Public API contract.
+      summary: Activate Workflow
+  /api/workflows/{workflow_id}/deactivate:
+    post:
+      description: Public API contract.
+      operationId: deactivate_workflow_handler
+      parameters:
+      - in: path
+        name: workflow_id
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkflowStatusResponse'
+          description: Public API contract.
+        '400':
+          description: Public API contract.
+        '404':
+          description: Public API contract.
+        '409':
+          description: Public API contract.
+        '500':
+          description: Public API contract.
+        '503':
+          description: Public API contract.
+      summary: Deactivate Workflow
   /api/workflows/{workflow_id}/instances/{workflow_instance_id}/tasks/{task_instance_id}/logs:
     get:
       description: Public API contract.

@@ -13,7 +13,9 @@ use crate::backend::{
     repository_sqlx_error, BackendPool, ReadOnlyRepositoryBundle, RepositoryError,
     RepositoryErrorKind, WriterRepositoryBundle,
 };
-use crate::encoding::{decode_timestamp, decode_uuid, encode_json, encode_timestamp, encode_uuid};
+use crate::encoding::{
+    decode_json, decode_timestamp, decode_uuid, encode_json, encode_timestamp, encode_uuid,
+};
 
 #[derive(Debug, Clone)]
 pub struct HttpActivityAcceptedInput {
@@ -127,6 +129,21 @@ impl PlannedActivityEffectInput {
             self.edge_id.map(|id| id.to_string()).unwrap_or_default(),
         )
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstanceAdmissionRejectionRecord {
+    pub code: String,
+    pub lease_deadline: Option<String>,
+    pub tenant_lifecycle: Option<String>,
+    pub workflow_version: Option<i64>,
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstanceAdmissionResult {
+    Admitted { workflow_instance_id: Uuid },
+    Rejected(InstanceAdmissionRejectionRecord),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -364,6 +381,33 @@ impl WriterRepositoryBundle {
             BackendPool::Sqlite(pool) => {
                 settle_authoritative_count_sqlite(pool, signal_id, matched_count).await
             }
+        }
+    }
+
+    pub async fn settle_instance_admission(
+        &self,
+        signal_id: Uuid,
+        result: &InstanceAdmissionResult,
+    ) -> Result<bool, RepositoryError> {
+        match &self.pool {
+            BackendPool::Postgres(pool) => {
+                settle_instance_admission_postgres(pool, signal_id, result).await
+            }
+            BackendPool::Sqlite(pool) => {
+                settle_instance_admission_sqlite(pool, signal_id, result).await
+            }
+        }
+    }
+
+    pub async fn instance_admission_result(
+        &self,
+        signal_id: Uuid,
+    ) -> Result<Option<InstanceAdmissionResult>, RepositoryError> {
+        match &self.pool {
+            BackendPool::Postgres(pool) => {
+                instance_admission_result_postgres(pool, signal_id).await
+            }
+            BackendPool::Sqlite(pool) => instance_admission_result_sqlite(pool, signal_id).await,
         }
     }
     pub async fn activity_event_for_signal(
@@ -948,6 +992,237 @@ async fn settle_authoritative_count_sqlite(
     }
     tx.commit().await.map_err(repository_sqlx_error)?;
     Ok(evidence_rows == 1)
+}
+
+fn encode_instance_admission_rejection(rejection: &InstanceAdmissionRejectionRecord) -> Value {
+    serde_json::json!({
+        "code": rejection.code,
+        "lease_deadline": rejection.lease_deadline,
+        "tenant_lifecycle": rejection.tenant_lifecycle,
+        "workflow_version": rejection.workflow_version,
+        "limit": rejection.limit,
+    })
+}
+
+fn decode_instance_admission_rejection(
+    value: &Value,
+) -> Result<InstanceAdmissionRejectionRecord, RepositoryError> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| corrupt("instance admission rejection is not an object"))?;
+    let optional_string = |key: &str| -> Result<Option<String>, RepositoryError> {
+        match object.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(value)) => Ok(Some(value.clone())),
+            Some(_) => Err(corrupt(format!(
+                "instance admission rejection `{key}` is not a string"
+            ))),
+        }
+    };
+    let workflow_version = match object.get("workflow_version") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_i64()
+                .ok_or_else(|| corrupt("instance admission workflow_version is not an integer"))?,
+        ),
+    };
+    let limit = match object.get("limit") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            u32::try_from(
+                value
+                    .as_u64()
+                    .ok_or_else(|| corrupt("instance admission limit is not an integer"))?,
+            )
+            .map_err(corrupt)?,
+        ),
+    };
+    Ok(InstanceAdmissionRejectionRecord {
+        code: object
+            .get("code")
+            .and_then(Value::as_str)
+            .ok_or_else(|| corrupt("instance admission rejection carries no code"))?
+            .to_owned(),
+        lease_deadline: optional_string("lease_deadline")?,
+        tenant_lifecycle: optional_string("tenant_lifecycle")?,
+        workflow_version,
+        limit,
+    })
+}
+
+fn instance_admission_columns(
+    result: &InstanceAdmissionResult,
+) -> Result<(Option<Uuid>, Option<Value>, i64, &'static str, i64), RepositoryError> {
+    match result {
+        InstanceAdmissionResult::Admitted {
+            workflow_instance_id,
+        } => Ok((Some(*workflow_instance_id), None, 1, "Applied", 1)),
+        InstanceAdmissionResult::Rejected(rejection) => Ok((
+            None,
+            Some(encode_instance_admission_rejection(rejection)),
+            0,
+            "Failed",
+            0,
+        )),
+    }
+}
+
+async fn settle_instance_admission_postgres(
+    pool: &PgPool,
+    signal_id: Uuid,
+    result: &InstanceAdmissionResult,
+) -> Result<bool, RepositoryError> {
+    let (workflow_instance_id, rejection, evidence_count, signal_result, applied_count) =
+        instance_admission_columns(result)?;
+    let mut tx = pool.begin().await.map_err(repository_sqlx_error)?;
+    let rows = sqlx::query(
+        "WITH candidate AS (\
+           SELECT effect_key FROM activity_signal_effects \
+           WHERE signal_id = $1 AND kind IN ('Trigger', 'ReplayTrigger') \
+             AND authoritative_evidence_count IS NULL \
+           ORDER BY effect_key LIMIT 1\
+         ) \
+         UPDATE activity_signal_effects effect SET \
+           workflow_instance_id = COALESCE(effect.workflow_instance_id, $2), \
+           instance_admission_rejection = $3, \
+           authoritative_evidence_count = $4 \
+         FROM candidate \
+         WHERE effect.signal_id = $1 AND effect.effect_key = candidate.effect_key \
+           AND (effect.workflow_instance_id IS NULL OR effect.workflow_instance_id = $2)",
+    )
+    .bind(signal_id)
+    .bind(workflow_instance_id)
+    .bind(rejection)
+    .bind(evidence_count)
+    .execute(&mut *tx)
+    .await
+    .map_err(repository_sqlx_error)?
+    .rows_affected();
+    if rows == 1 {
+        sqlx::query(
+            "UPDATE activity_signals SET state = 'Settled', result = $2, applied_effect_count = $3 \
+             WHERE signal_id = $1",
+        )
+        .bind(signal_id)
+        .bind(signal_result)
+        .bind(applied_count)
+        .execute(&mut *tx)
+        .await
+        .map_err(repository_sqlx_error)?;
+    }
+    tx.commit().await.map_err(repository_sqlx_error)?;
+    Ok(rows == 1)
+}
+
+async fn settle_instance_admission_sqlite(
+    pool: &SqlitePool,
+    signal_id: Uuid,
+    result: &InstanceAdmissionResult,
+) -> Result<bool, RepositoryError> {
+    let (workflow_instance_id, rejection, evidence_count, signal_result, applied_count) =
+        instance_admission_columns(result)?;
+    let encoded_signal = encode_uuid(signal_id);
+    let encoded_instance = workflow_instance_id.map(encode_uuid);
+    let encoded_rejection = rejection.map(|value| encode_json(&value));
+    let mut tx = pool.begin().await.map_err(repository_sqlx_error)?;
+    let rows = sqlx::query(
+        "UPDATE activity_signal_effects SET \
+           workflow_instance_id = COALESCE(workflow_instance_id, ?2), \
+           instance_admission_rejection = ?3, \
+           authoritative_evidence_count = ?4 \
+         WHERE signal_id = ?1 \
+           AND effect_key = (SELECT effect_key FROM activity_signal_effects \
+             WHERE signal_id = ?1 AND kind IN ('Trigger', 'ReplayTrigger') \
+               AND authoritative_evidence_count IS NULL \
+             ORDER BY effect_key LIMIT 1) \
+           AND (workflow_instance_id IS NULL OR workflow_instance_id = ?2)",
+    )
+    .bind(&encoded_signal)
+    .bind(encoded_instance)
+    .bind(encoded_rejection)
+    .bind(evidence_count)
+    .execute(&mut *tx)
+    .await
+    .map_err(repository_sqlx_error)?
+    .rows_affected();
+    if rows == 1 {
+        sqlx::query(
+            "UPDATE activity_signals SET state = 'Settled', result = ?2, applied_effect_count = ?3 \
+             WHERE signal_id = ?1",
+        )
+        .bind(&encoded_signal)
+        .bind(signal_result)
+        .bind(applied_count)
+        .execute(&mut *tx)
+        .await
+        .map_err(repository_sqlx_error)?;
+    }
+    tx.commit().await.map_err(repository_sqlx_error)?;
+    Ok(rows == 1)
+}
+
+fn decode_instance_admission_result(
+    workflow_instance_id: Option<Uuid>,
+    rejection: Option<Value>,
+) -> Result<InstanceAdmissionResult, RepositoryError> {
+    match (workflow_instance_id, rejection) {
+        (Some(workflow_instance_id), None) => Ok(InstanceAdmissionResult::Admitted {
+            workflow_instance_id,
+        }),
+        (None, Some(rejection)) => {
+            decode_instance_admission_rejection(&rejection).map(InstanceAdmissionResult::Rejected)
+        }
+        _ => Err(corrupt("instance admission result has conflicting fields")),
+    }
+}
+
+async fn instance_admission_result_postgres(
+    pool: &PgPool,
+    signal_id: Uuid,
+) -> Result<Option<InstanceAdmissionResult>, RepositoryError> {
+    let row: Option<(Option<Uuid>, Option<Value>)> = sqlx::query_as(
+        "SELECT workflow_instance_id, instance_admission_rejection \
+         FROM activity_signal_effects \
+         WHERE signal_id = $1 AND kind IN ('Trigger', 'ReplayTrigger') \
+           AND authoritative_evidence_count IS NOT NULL \
+         ORDER BY effect_key LIMIT 1",
+    )
+    .bind(signal_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(repository_sqlx_error)?;
+    row.map(|(workflow_instance_id, rejection)| {
+        decode_instance_admission_result(workflow_instance_id, rejection)
+    })
+    .transpose()
+}
+
+async fn instance_admission_result_sqlite(
+    pool: &SqlitePool,
+    signal_id: Uuid,
+) -> Result<Option<InstanceAdmissionResult>, RepositoryError> {
+    let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT workflow_instance_id, instance_admission_rejection \
+         FROM activity_signal_effects \
+         WHERE signal_id = ?1 AND kind IN ('Trigger', 'ReplayTrigger') \
+           AND authoritative_evidence_count IS NOT NULL \
+         ORDER BY effect_key LIMIT 1",
+    )
+    .bind(encode_uuid(signal_id))
+    .fetch_optional(pool)
+    .await
+    .map_err(repository_sqlx_error)?;
+    row.map(|(workflow_instance_id, rejection)| {
+        let workflow_instance_id = workflow_instance_id
+            .map(|value| decode_uuid(&value).map_err(corrupt))
+            .transpose()?;
+        let rejection = rejection
+            .map(|value| decode_json(&value).map_err(corrupt))
+            .transpose()?;
+        decode_instance_admission_result(workflow_instance_id, rejection)
+    })
+    .transpose()
 }
 
 async fn correlate_activity_workflow_effect_postgres(

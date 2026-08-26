@@ -9,7 +9,7 @@ use std::time::Duration;
 use chrono::Utc;
 use prost::Message;
 use sqlx::{PgPool, Row};
-use tickr_conductor::proto::ConductorRelayMessage;
+use tickr_conductor::proto::{ConductorRelayMessage, EntityType, RelayDelivery};
 use tickr_conductor::relay::{forward_workflow_registration_bytes, init_relay_tx};
 use tickr_conductor::submission_consumer::{
     definition_submission_notifications, start_local_definition_submission_worker,
@@ -17,8 +17,9 @@ use tickr_conductor::submission_consumer::{
 };
 use tickr_migrations::backend::WriterRepositoryBundle;
 use tickr_migrations::definition_repository::{
-    DefinitionBuildSettlementOutcome, DefinitionRegistrationInput, DefinitionRegistrationOutcome,
-    DefinitionSubmissionLeaseRequest, DefinitionTaskBuildResult,
+    workflow_definition_effect_id, DefinitionApplicationResult, DefinitionBuildSettlementOutcome,
+    DefinitionRegistrationInput, DefinitionRegistrationOutcome, DefinitionSubmissionLeaseRequest,
+    DefinitionTaskBuildResult,
 };
 use tickr_proto::workflow as wf;
 use tokio::sync::mpsc;
@@ -191,6 +192,7 @@ fn spawn_helper(db_url: &str, config: HelperConfig<'_>) -> Child {
 
 async fn run_submission_worker(pool: PgPool, workflow_id: Uuid, mode: &str) {
     let repositories = Arc::new(WriterRepositoryBundle::from_postgres_pool(pool.clone()));
+    let settlement_repositories = repositories.clone();
     let (relay_tx, mut relay_rx) = mpsc::channel(1);
     let blocked_relay = mode == "before-relay";
     if blocked_relay {
@@ -207,9 +209,21 @@ async fn run_submission_worker(pool: PgPool, workflow_id: Uuid, mode: &str) {
         let marker = std::env::var_os("TICKR_SUBMISSION_HELPER_MARKER").map(PathBuf::from);
         tokio::spawn(async move {
             let forwarded = relay_rx.recv().await.expect("forwarded definition");
+            assert_eq!(forwarded.entity_type, EntityType::RelayDelivery as i32);
+            let delivery = RelayDelivery::decode(forwarded.payload.as_slice()).unwrap();
+            assert_eq!(delivery.effect_kind, EntityType::SubmitWorkflow as i32);
             if let Some(marker) = marker {
-                std::fs::write(marker, forwarded.payload).unwrap();
+                std::fs::write(marker, delivery.payload).unwrap();
             }
+            settlement_repositories
+                .settle_definition_application(
+                    &workflow_definition_effect_id(workflow_id, 1),
+                    workflow_id,
+                    1,
+                    DefinitionApplicationResult::Applied,
+                )
+                .await
+                .unwrap();
         })
     };
 

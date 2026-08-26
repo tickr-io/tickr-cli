@@ -2,11 +2,9 @@
 //! (`relay::publish_dispatch_and_deliver`).
 //!
 //! Asserts the dispatch durability contract: the conductor publishes the
-//! dispatch into the durable work queue and emits the `Delivered` task event
-//! **only after the publish ack** — so `TaskDelivered` means "durably staged
-//! for an executor", not "published to fire-and-forget core NATS". By the time
-//! the `Delivered` event is observable on the relay, the dispatch is already in
-//! the work queue.
+//! dispatch into the durable work queue and stages the `Delivered` TaskEvent in
+//! the selected durable TaskEvents role **only after the publish acknowledgement**.
+//! Relay application settlement is then owned by the ordinary TaskEvent drain.
 //!
 //! Requires Docker (testcontainers). Skipped automatically when the NATS
 //! container is unavailable — the startup failure is the skip marker.
@@ -19,14 +17,13 @@ use std::time::Duration;
 use testcontainers_modules::nats::{Nats, NatsServerCmd};
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use testcontainers_modules::testcontainers::ImageExt;
-use tickr_conductor::proto::{ConductorRelayMessage, EntityType};
 use tickr_conductor::relay::{
-    ensure_task_dispatch_stream, publish_dispatch_and_deliver, NatsTaskDispatchPublisher,
+    ensure_task_dispatch_stream, publish_dispatch_and_deliver, task_event_consumer,
+    NatsTaskDispatchPublisher, NatsTaskEventConsumer, NatsTaskEventWriter,
 };
-use tickr_proto::coord::TASK_DISPATCH_STREAM;
+use tickr_proto::coord::{TaskEventConsumer, TaskEventWriter, TASK_DISPATCH_STREAM};
 use tickr_proto::task as tc;
 use tickr_proto::workflow as wf;
-use tokio::sync::mpsc;
 use uuid::Uuid;
 
 async fn start_nats() -> Option<(
@@ -115,7 +112,7 @@ async fn queue_depth(nats: &async_nats::Client) -> u64 {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn delivered_is_emitted_only_after_the_publish_ack() {
+async fn delivered_is_staged_only_after_the_dispatch_publish_acknowledgement() {
     let Some((_nats_c, nats)) = start_nats().await else {
         return;
     };
@@ -124,6 +121,11 @@ async fn delivered_is_emitted_only_after_the_publish_ack() {
         .await
         .expect("ensure dispatch stream");
     let task_dispatch = NatsTaskDispatchPublisher::new(&nats);
+    let task_events = NatsTaskEventWriter::new(&nats);
+    task_events
+        .prepare()
+        .await
+        .expect("prepare TaskEvents role");
 
     let (task_instance_id, task_id, workflow_instance_id, workflow_id) = fresh_dispatch_ids();
     let loop_execution_context = tc::LoopExecutionContext {
@@ -139,10 +141,9 @@ async fn delivered_is_emitted_only_after_the_publish_ack() {
         Some(loop_execution_context.clone()),
     );
 
-    let (tx, mut rx) = mpsc::channel::<ConductorRelayMessage>(4);
     publish_dispatch_and_deliver(
         &task_dispatch,
-        &tx,
+        &task_events,
         payload,
         task_instance_id,
         task_id,
@@ -152,19 +153,19 @@ async fn delivered_is_emitted_only_after_the_publish_ack() {
         Some(tc::canonical_loop_capability()),
     )
     .await
-    .expect("publish dispatch and deliver");
+    .expect("publish dispatch and stage Delivered");
 
-    // The `Delivered` event is on the relay — and because the function awaits
-    // the publish ack before emitting it, the dispatch is already durably
-    // staged in the work queue by the time we observe this.
-    let msg = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+    let consumer = NatsTaskEventConsumer::new(
+        task_event_consumer(&nats)
+            .await
+            .expect("open TaskEvents consumer"),
+    );
+    let delivery = consumer
+        .next()
         .await
-        .expect("delivered event did not arrive")
-        .expect("relay channel closed");
-    assert_eq!(msg.entity_type, EntityType::TaskEvent as i32);
-
-    let delivered: tc::TaskEvent =
-        tc::TaskEvent::decode(&msg.payload[..]).expect("decode TaskEvent");
+        .expect("pull Delivered")
+        .expect("Delivered is staged");
+    let delivered = tc::TaskEvent::decode(delivery.payload()).expect("decode TaskEvent");
     assert!(
         matches!(delivered.kind, Some(tc::task_event::Kind::Delivered(_))),
         "the conductor's dispatch hand-off must be a Delivered task event"
@@ -176,14 +177,11 @@ async fn delivered_is_emitted_only_after_the_publish_ack() {
     );
     assert!(
         delivered.executor_id.is_none(),
-        "delivered carries no executor_id — no executor has picked it up yet"
+        "Delivered carries no executor_id because no executor has picked it up"
     );
-
-    // The dispatch landed in the durable work queue (the publish ack the
-    // function awaited): proves the publish preceded the Delivered emit.
     assert_eq!(
         queue_depth(&nats).await,
         1,
-        "the dispatch must be durably staged in the work queue"
+        "the dispatch must be durably staged before Delivered exists"
     );
 }

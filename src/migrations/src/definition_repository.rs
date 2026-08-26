@@ -15,11 +15,52 @@ use crate::backend::{
     repository_sqlx_error, BackendPool, ReadOnlyRepositoryBundle, RepositoryError,
     RepositoryErrorKind, WriterRepositoryBundle,
 };
+use crate::definition_status_repository::*;
 use crate::encoding::{decode_json, decode_timestamp, encode_json, encode_timestamp, encode_uuid};
 
 const BUILD_STATUSES: &[&str] = &["Building", "Ready", "BuildFailed", "Submitted"];
 pub const MAX_DEFINITION_BUILD_LEASE_BATCH: usize = 64;
 pub const MAX_DEFINITION_SUBMISSION_LEASE_BATCH: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DefinitionAdmissionPolicy {
+    Unrestricted,
+    Guest,
+}
+
+impl DefinitionAdmissionPolicy {
+    pub(crate) fn active_definition_limit(self) -> Option<i64> {
+        match self {
+            Self::Unrestricted => None,
+            Self::Guest => Some(tickr_proto::installation::GUEST_ACTIVE_DEFINITION_LIMIT),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Guest definition admission configuration is incomplete")]
+struct DefinitionAdmissionConfigurationError;
+
+fn authoritative_definition_admission_policy() -> Result<DefinitionAdmissionPolicy, RepositoryError>
+{
+    use tickr_proto::installation::{
+        GUEST_DRAIN_DEADLINE_ENV, GUEST_EXPIRY_OPERATION_ID_ENV, GUEST_LEASE_DEADLINE_ENV,
+    };
+
+    let present = [
+        std::env::var_os(GUEST_LEASE_DEADLINE_ENV).is_some(),
+        std::env::var_os(GUEST_DRAIN_DEADLINE_ENV).is_some(),
+        std::env::var_os(GUEST_EXPIRY_OPERATION_ID_ENV).is_some(),
+    ];
+    match present {
+        [false, false, false] => Ok(DefinitionAdmissionPolicy::Unrestricted),
+        [true, true, true] => Ok(DefinitionAdmissionPolicy::Guest),
+        _ => Err(RepositoryError::new(
+            RepositoryErrorKind::Configuration,
+            DefinitionAdmissionConfigurationError,
+        )),
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct DefinitionRegistrationInput {
@@ -183,6 +224,167 @@ pub struct DefinitionVersionDetail {
     pub nickel_source: String,
 }
 
+pub const WORKFLOW_DEFINITION_SOURCE_ADAPTER: &str = "workflow-definition";
+
+pub fn workflow_definition_effect_id(workflow_id: Uuid, workflow_version: i64) -> String {
+    format!("{WORKFLOW_DEFINITION_SOURCE_ADAPTER}:{workflow_id}:{workflow_version}")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefinitionStatusTarget {
+    Active,
+    Inactive,
+}
+
+impl DefinitionStatusTarget {
+    pub(crate) fn proto_value(self) -> i32 {
+        match self {
+            Self::Active => wf::WorkflowStatus::Active as i32,
+            Self::Inactive => wf::WorkflowStatus::Inactive as i32,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DefinitionApplicationResult {
+    Pending,
+    Applied,
+    Superseded { current_version: i64 },
+    TenantExpired,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefinitionStatusVersion {
+    pub workflow_id: Uuid,
+    pub workflow_version: i64,
+    pub effect_id: String,
+    pub target: DefinitionStatusTarget,
+    pub application: DefinitionApplicationResult,
+    pub created: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuestMutationLifecycle {
+    Active,
+    Draining,
+    Fenced,
+    Expired,
+}
+
+impl GuestMutationLifecycle {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Draining => "draining",
+            Self::Fenced => "fenced",
+            Self::Expired => "expired",
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Result<Self, RepositoryError> {
+        match value {
+            "active" => Ok(Self::Active),
+            "draining" => Ok(Self::Draining),
+            "fenced" => Ok(Self::Fenced),
+            "expired" => Ok(Self::Expired),
+            _ => Err(corrupt_value(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid persisted Guest lifecycle `{value}`"),
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuestMutationAdmission {
+    Allowed,
+    LeaseExpired { lease_deadline: DateTime<Utc> },
+    TenantLifecycle { lifecycle: GuestMutationLifecycle },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestTenantInformation {
+    pub lease_deadline: DateTime<Utc>,
+    pub drain_deadline: DateTime<Utc>,
+    pub lifecycle: GuestMutationLifecycle,
+    pub mutation_admission: GuestMutationAdmission,
+}
+
+fn guest_tenant_information(
+    lease_deadline: DateTime<Utc>,
+    drain_deadline: DateTime<Utc>,
+    persisted_lifecycle: &str,
+    now: DateTime<Utc>,
+) -> Result<GuestTenantInformation, RepositoryError> {
+    let persisted_lifecycle = GuestMutationLifecycle::parse(persisted_lifecycle)?;
+    let lifecycle = match persisted_lifecycle {
+        GuestMutationLifecycle::Fenced | GuestMutationLifecycle::Expired => persisted_lifecycle,
+        _ if now >= drain_deadline => GuestMutationLifecycle::Expired,
+        _ if now >= lease_deadline => GuestMutationLifecycle::Draining,
+        _ => persisted_lifecycle,
+    };
+    let mutation_admission = mutation_admission(
+        Some((lease_deadline, persisted_lifecycle.as_str().to_owned())),
+        now,
+    )?;
+    Ok(GuestTenantInformation {
+        lease_deadline,
+        drain_deadline,
+        lifecycle,
+        mutation_admission,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayRecipientFence {
+    pub tenant_id: Uuid,
+    pub tenant_slug: String,
+    pub formation_profile: String,
+    pub expiry_operation_id: Uuid,
+    pub drain_deadline: DateTime<Utc>,
+    pub lease_deadline: Option<DateTime<Utc>>,
+    pub guest_lifecycle: Option<GuestMutationLifecycle>,
+    pub generation: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayAcceptedEffectSettlement {
+    Pending,
+    Applied,
+    TenantExpired,
+}
+
+impl RelayAcceptedEffectSettlement {
+    pub(crate) const fn as_stored(self) -> Option<&'static str> {
+        match self {
+            Self::Pending => None,
+            Self::Applied => Some("applied"),
+            Self::TenantExpired => Some("tenant_expired"),
+        }
+    }
+
+    pub(crate) fn from_stored(value: Option<&str>) -> Result<Self, RepositoryError> {
+        match value {
+            None => Ok(Self::Pending),
+            Some("applied") => Ok(Self::Applied),
+            Some("tenant_expired") => Ok(Self::TenantExpired),
+            Some(value) => Err(RepositoryError::new(
+                RepositoryErrorKind::CorruptStoredValue,
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("invalid relay accepted-effect settlement `{value}`"),
+                ),
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlPlaneDeliveryAcceptance {
+    pub fence: RelayRecipientFence,
+    pub settlement: RelayAcceptedEffectSettlement,
+}
+
 #[derive(Debug)]
 struct LatestRow {
     version: i64,
@@ -248,9 +450,10 @@ impl WriterRepositoryBundle {
         &self,
         input: DefinitionRegistrationInput,
     ) -> Result<DefinitionRegistrationOutcome, RepositoryError> {
+        let policy = authoritative_definition_admission_policy()?;
         match &self.pool {
-            BackendPool::Postgres(pool) => register_postgres(pool, input).await,
-            BackendPool::Sqlite(pool) => register_sqlite(pool, input).await,
+            BackendPool::Postgres(pool) => register_postgres(pool, input, policy).await,
+            BackendPool::Sqlite(pool) => register_sqlite(pool, input, policy).await,
         }
     }
 
@@ -530,6 +733,183 @@ impl WriterRepositoryBundle {
             }
         }
     }
+
+    pub async fn create_definition_status_version(
+        &self,
+        workflow_id: Uuid,
+        target: DefinitionStatusTarget,
+    ) -> Result<Option<DefinitionStatusVersion>, RepositoryError> {
+        let policy = authoritative_definition_admission_policy()?;
+        match &self.pool {
+            BackendPool::Postgres(pool) => {
+                create_status_version_postgres(pool, workflow_id, target, policy).await
+            }
+            BackendPool::Sqlite(pool) => {
+                create_status_version_sqlite(pool, workflow_id, target, policy).await
+            }
+        }
+    }
+
+    pub async fn definition_application_result(
+        &self,
+        workflow_id: Uuid,
+        workflow_version: i64,
+    ) -> Result<Option<DefinitionApplicationResult>, RepositoryError> {
+        match &self.pool {
+            BackendPool::Postgres(pool) => {
+                application_result_postgres(pool, workflow_id, workflow_version).await
+            }
+            BackendPool::Sqlite(pool) => {
+                application_result_sqlite(pool, workflow_id, workflow_version).await
+            }
+        }
+    }
+
+    pub async fn settle_definition_application(
+        &self,
+        effect_id: &str,
+        workflow_id: Uuid,
+        workflow_version: i64,
+        result: DefinitionApplicationResult,
+    ) -> Result<DefinitionApplicationResult, RepositoryError> {
+        match &self.pool {
+            BackendPool::Postgres(pool) => {
+                settle_application_postgres(pool, effect_id, workflow_id, workflow_version, result)
+                    .await
+            }
+            BackendPool::Sqlite(pool) => {
+                settle_application_sqlite(pool, effect_id, workflow_id, workflow_version, result)
+                    .await
+            }
+        }
+    }
+
+    pub async fn install_relay_recipient_fence(
+        &self,
+        tenant_id: Uuid,
+        tenant_slug: &str,
+        formation_profile: &str,
+        expiry_operation_id: Uuid,
+        drain_deadline: DateTime<Utc>,
+        lease_deadline: Option<DateTime<Utc>>,
+        guest_lifecycle: Option<GuestMutationLifecycle>,
+    ) -> Result<RelayRecipientFence, RepositoryError> {
+        match &self.pool {
+            BackendPool::Postgres(pool) => {
+                install_fence_postgres(
+                    pool,
+                    tenant_id,
+                    tenant_slug,
+                    formation_profile,
+                    expiry_operation_id,
+                    drain_deadline,
+                    lease_deadline,
+                    guest_lifecycle,
+                )
+                .await
+            }
+            BackendPool::Sqlite(pool) => {
+                install_fence_sqlite(
+                    pool,
+                    tenant_id,
+                    tenant_slug,
+                    formation_profile,
+                    expiry_operation_id,
+                    drain_deadline,
+                    lease_deadline,
+                    guest_lifecycle,
+                )
+                .await
+            }
+        }
+    }
+
+    pub async fn guest_mutation_admission(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<GuestMutationAdmission, RepositoryError> {
+        match &self.pool {
+            BackendPool::Postgres(pool) => guest_mutation_admission_postgres(pool, now).await,
+            BackendPool::Sqlite(pool) => guest_mutation_admission_sqlite(pool, now).await,
+        }
+    }
+
+    pub async fn accept_server_delivery(
+        &self,
+        effect_id: &str,
+        source_adapter: &str,
+        effect_kind: i32,
+    ) -> Result<Option<RelayRecipientFence>, RepositoryError> {
+        let accepted = match &self.pool {
+            BackendPool::Postgres(pool) => {
+                accept_server_delivery_postgres(
+                    pool,
+                    effect_id,
+                    source_adapter,
+                    effect_kind,
+                    None,
+                    Utc::now(),
+                )
+                .await
+            }
+            BackendPool::Sqlite(pool) => {
+                accept_server_delivery_sqlite(
+                    pool,
+                    effect_id,
+                    source_adapter,
+                    effect_kind,
+                    None,
+                    Utc::now(),
+                )
+                .await
+            }
+        }?;
+        Ok(accepted.map(|accepted| accepted.fence))
+    }
+
+    pub async fn accept_control_plane_delivery(
+        &self,
+        effect_id: &str,
+        source_adapter: &str,
+        effect_kind: i32,
+        payload_fingerprint: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<ControlPlaneDeliveryAcceptance>, RepositoryError> {
+        match &self.pool {
+            BackendPool::Postgres(pool) => {
+                accept_server_delivery_postgres(
+                    pool,
+                    effect_id,
+                    source_adapter,
+                    effect_kind,
+                    Some(payload_fingerprint),
+                    now,
+                )
+                .await
+            }
+            BackendPool::Sqlite(pool) => {
+                accept_server_delivery_sqlite(
+                    pool,
+                    effect_id,
+                    source_adapter,
+                    effect_kind,
+                    Some(payload_fingerprint),
+                    now,
+                )
+                .await
+            }
+        }
+    }
+
+    pub async fn settle_control_plane_delivery(
+        &self,
+        effect_id: &str,
+    ) -> Result<RelayAcceptedEffectSettlement, RepositoryError> {
+        match &self.pool {
+            BackendPool::Postgres(pool) => settle_server_delivery_postgres(pool, effect_id).await,
+            BackendPool::Sqlite(pool) => settle_server_delivery_sqlite(pool, effect_id).await,
+        }
+    }
 }
 
 impl ReadOnlyRepositoryBundle {
@@ -555,6 +935,54 @@ impl ReadOnlyRepositoryBundle {
                     .map_err(repository_sqlx_error)
             }
         }
+    }
+
+    pub async fn guest_tenant_information(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Option<GuestTenantInformation>, RepositoryError> {
+        let projection = match &self.pool {
+            BackendPool::Postgres(pool) => {
+                sqlx::query_as::<_, (DateTime<Utc>, DateTime<Utc>, String)>(
+                    "SELECT lease_deadline, drain_deadline, guest_lifecycle
+                 FROM relay_recipient_fences
+                 WHERE expiry_operation_id <>
+                     '00000000-0000-0000-0000-000000000000'::uuid
+                 ORDER BY installed_at DESC
+                 LIMIT 1",
+                )
+                .fetch_optional(pool)
+                .await
+                .map_err(repository_sqlx_error)?
+            }
+            BackendPool::Sqlite(pool) => {
+                let stored = sqlx::query_as::<_, (i64, i64, String)>(
+                    "SELECT lease_deadline, drain_deadline, guest_lifecycle
+                     FROM relay_recipient_fences
+                     WHERE expiry_operation_id <>
+                         '00000000-0000-0000-0000-000000000000'
+                     ORDER BY installed_at DESC
+                     LIMIT 1",
+                )
+                .fetch_optional(pool)
+                .await
+                .map_err(repository_sqlx_error)?;
+                stored
+                    .map(|(lease_deadline, drain_deadline, lifecycle)| {
+                        Ok((
+                            decode_timestamp(lease_deadline).map_err(corrupt_value)?,
+                            decode_timestamp(drain_deadline).map_err(corrupt_value)?,
+                            lifecycle,
+                        ))
+                    })
+                    .transpose()?
+            }
+        };
+        projection
+            .map(|(lease_deadline, drain_deadline, lifecycle)| {
+                guest_tenant_information(lease_deadline, drain_deadline, &lifecycle, now)
+            })
+            .transpose()
     }
 
     pub async fn default_definition_version(
@@ -1706,10 +2134,19 @@ fn losing_submission_outcome(
 async fn register_postgres(
     pool: &PgPool,
     mut input: DefinitionRegistrationInput,
+    policy: DefinitionAdmissionPolicy,
 ) -> Result<DefinitionRegistrationOutcome, RepositoryError> {
     let id = workflow_id(&input.definition)?;
     let ids = task_ids(&input.definition)?;
     let mut tx = pool.begin().await.map_err(repository_sqlx_error)?;
+    if policy.active_definition_limit().is_some()
+        && input.definition.status == wf::WorkflowStatus::Active as i32
+    {
+        sqlx::query("LOCK TABLE workflows IN SHARE ROW EXCLUSIVE MODE")
+            .execute(&mut *tx)
+            .await
+            .map_err(repository_sqlx_error)?;
+    }
 
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(id.to_string())
@@ -1761,6 +2198,8 @@ async fn register_postgres(
             })
         }
         RegistrationDecision::Insert(version) => {
+            enforce_active_definition_limit_postgres(&mut tx, &input.definition, id, policy)
+                .await?;
             input.definition.version = version;
             let definition = definition_to_json(&input.definition)?;
             let tasks = build_tasks(&input.definition, id, version, &ids);
@@ -1896,6 +2335,7 @@ async fn requeue_postgres(
 async fn register_sqlite(
     pool: &SqlitePool,
     mut input: DefinitionRegistrationInput,
+    policy: DefinitionAdmissionPolicy,
 ) -> Result<DefinitionRegistrationOutcome, RepositoryError> {
     let id = workflow_id(&input.definition)?;
     let stored_id = encode_uuid(id);
@@ -1945,6 +2385,7 @@ async fn register_sqlite(
             })
         }
         RegistrationDecision::Insert(version) => {
+            enforce_active_definition_limit_sqlite(&mut tx, &input.definition, id, policy).await?;
             input.definition.version = version;
             let definition = definition_to_json(&input.definition)?;
             let tasks = build_tasks(&input.definition, id, version, &ids);
@@ -2898,7 +3339,7 @@ mod tests {
             DataPlaneSql::Postgres { url } => {
                 let pool = PgPoolOptions::new()
                     .max_connections(1)
-                    .acquire_timeout(Duration::from_millis(50))
+                    .acquire_timeout(Duration::from_secs(5))
                     .connect(url)
                     .await
                     .unwrap();
@@ -2973,6 +3414,176 @@ mod tests {
             repository_pool.close().await;
             lock_pool.close().await;
         }
+    }
+
+    async fn register_with_policy(
+        writer: &WriterRepositoryBundle,
+        input: DefinitionRegistrationInput,
+        policy: DefinitionAdmissionPolicy,
+    ) -> Result<DefinitionRegistrationOutcome, RepositoryError> {
+        match &writer.pool {
+            BackendPool::Postgres(pool) => register_postgres(pool, input, policy).await,
+            BackendPool::Sqlite(pool) => register_sqlite(pool, input, policy).await,
+        }
+    }
+
+    async fn status_with_policy(
+        writer: &WriterRepositoryBundle,
+        workflow_id: Uuid,
+        target: DefinitionStatusTarget,
+        policy: DefinitionAdmissionPolicy,
+    ) -> Result<Option<DefinitionStatusVersion>, RepositoryError> {
+        match &writer.pool {
+            BackendPool::Postgres(pool) => {
+                create_status_version_postgres(pool, workflow_id, target, policy).await
+            }
+            BackendPool::Sqlite(pool) => {
+                create_status_version_sqlite(pool, workflow_id, target, policy).await
+            }
+        }
+    }
+
+    fn guest_registration(
+        tenant_id: Uuid,
+        workflow_id: Uuid,
+        task_id: Uuid,
+        content_hash: &str,
+        status: wf::WorkflowStatus,
+    ) -> DefinitionRegistrationInput {
+        let mut input = registration(workflow_id, &[task_id], content_hash, content_hash);
+        input.definition.tenant_id = tenant_id.to_string();
+        input.definition.slug = format!("guest-{workflow_id}");
+        input.definition.status = status as i32;
+        input
+    }
+
+    async fn run_guest_definition_quota_laws(writer: &WriterRepositoryBundle) {
+        let tenant_id = Uuid::new_v4();
+        let mut active_workflows = Vec::new();
+        for index in 0..9 {
+            let workflow_id = Uuid::new_v4();
+            let task_id = Uuid::new_v4();
+            register_with_policy(
+                writer,
+                guest_registration(
+                    tenant_id,
+                    workflow_id,
+                    task_id,
+                    &format!("guest-active-{index}"),
+                    wf::WorkflowStatus::Active,
+                ),
+                DefinitionAdmissionPolicy::Guest,
+            )
+            .await
+            .unwrap();
+            active_workflows.push(workflow_id);
+        }
+
+        let first_racer = Uuid::new_v4();
+        let second_racer = Uuid::new_v4();
+        let first = register_with_policy(
+            writer,
+            guest_registration(
+                tenant_id,
+                first_racer,
+                Uuid::new_v4(),
+                "guest-race-a",
+                wf::WorkflowStatus::Active,
+            ),
+            DefinitionAdmissionPolicy::Guest,
+        );
+        let second = register_with_policy(
+            writer,
+            guest_registration(
+                tenant_id,
+                second_racer,
+                Uuid::new_v4(),
+                "guest-race-b",
+                wf::WorkflowStatus::Active,
+            ),
+            DefinitionAdmissionPolicy::Guest,
+        );
+        let (first, second) = tokio::join!(first, second);
+        let results = [(first_racer, first), (second_racer, second)];
+        assert_eq!(
+            results.iter().filter(|(_, result)| result.is_ok()).count(),
+            1
+        );
+        let rejected = results
+            .iter()
+            .find_map(|(_, result)| result.as_ref().err())
+            .expect("one concurrent Active registration must lose");
+        assert_eq!(rejected.kind(), RepositoryErrorKind::ConstraintConflict);
+        active_workflows.push(
+            results
+                .iter()
+                .find_map(|(workflow_id, result)| result.is_ok().then_some(*workflow_id))
+                .unwrap(),
+        );
+
+        let inactive_workflow_id = Uuid::new_v4();
+        let inactive_task_id = Uuid::new_v4();
+        register_with_policy(
+            writer,
+            guest_registration(
+                tenant_id,
+                inactive_workflow_id,
+                inactive_task_id,
+                "guest-inactive-at-ceiling",
+                wf::WorkflowStatus::Inactive,
+            ),
+            DefinitionAdmissionPolicy::Guest,
+        )
+        .await
+        .expect("Inactive registration remains valid at the Active ceiling");
+        writer
+            .settle_definition_task_build(
+                inactive_workflow_id,
+                1,
+                inactive_task_id,
+                DefinitionTaskBuildResult::Success,
+            )
+            .await
+            .unwrap();
+        let activation = status_with_policy(
+            writer,
+            inactive_workflow_id,
+            DefinitionStatusTarget::Active,
+            DefinitionAdmissionPolicy::Guest,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(activation.kind(), RepositoryErrorKind::ConstraintConflict);
+
+        let historical_workflow_id = active_workflows[0];
+        register_with_policy(
+            writer,
+            guest_registration(
+                tenant_id,
+                historical_workflow_id,
+                Uuid::new_v4(),
+                "guest-active-new-version",
+                wf::WorkflowStatus::Active,
+            ),
+            DefinitionAdmissionPolicy::Guest,
+        )
+        .await
+        .expect("a historical Active version must not double-count its identity");
+
+        let overflow = register_with_policy(
+            writer,
+            guest_registration(
+                tenant_id,
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                "guest-active-overflow",
+                wf::WorkflowStatus::Active,
+            ),
+            DefinitionAdmissionPolicy::Guest,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(overflow.kind(), RepositoryErrorKind::ConstraintConflict);
     }
 
     async fn run_laws(selection: DataPlaneSql) {
@@ -3094,6 +3705,353 @@ mod tests {
             2
         );
 
+        let status_workflow_id = Uuid::new_v4();
+        let status_task_id = Uuid::new_v4();
+        let status_registration = registration(
+            status_workflow_id,
+            &[status_task_id],
+            "status-content",
+            "status-source",
+        );
+        writer
+            .register_definition(status_registration)
+            .await
+            .unwrap();
+        assert!(matches!(
+            writer
+                .settle_definition_task_build(
+                    status_workflow_id,
+                    1,
+                    status_task_id,
+                    DefinitionTaskBuildResult::Success,
+                )
+                .await
+                .unwrap(),
+            DefinitionBuildSettlementOutcome::Ready(_)
+        ));
+        let active = writer
+            .create_definition_status_version(status_workflow_id, DefinitionStatusTarget::Active)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(active.created);
+        assert_eq!(active.workflow_version, 2);
+        assert_eq!(task_build_row_count(&writer, status_workflow_id).await, 2);
+        let active_detail = reader
+            .definition_version(status_workflow_id, 2)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(active_detail.nickel_source, "status-source");
+        assert_eq!(
+            definition_from_json(active_detail.definition)
+                .unwrap()
+                .status,
+            wf::WorkflowStatus::Active as i32
+        );
+        let applied = writer
+            .settle_definition_application(
+                &active.effect_id,
+                status_workflow_id,
+                2,
+                DefinitionApplicationResult::Applied,
+            )
+            .await
+            .unwrap();
+        assert_eq!(applied, DefinitionApplicationResult::Applied);
+        assert_eq!(
+            writer
+                .settle_definition_application(
+                    &active.effect_id,
+                    status_workflow_id,
+                    2,
+                    DefinitionApplicationResult::Applied,
+                )
+                .await
+                .unwrap(),
+            DefinitionApplicationResult::Applied,
+            "an exact duplicate returns the stored terminal result"
+        );
+
+        let inactive = writer
+            .create_definition_status_version(status_workflow_id, DefinitionStatusTarget::Inactive)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(inactive.workflow_version, 3);
+        assert_eq!(task_build_row_count(&writer, status_workflow_id).await, 3);
+        let inactive_detail = reader
+            .definition_version(status_workflow_id, 3)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            definition_from_json(inactive_detail.definition)
+                .unwrap()
+                .status,
+            wf::WorkflowStatus::Inactive as i32
+        );
+
+        let fence_tenant = Uuid::new_v4();
+        let lease_deadline = Utc::now() + chrono::Duration::hours(3);
+        let drain_deadline = lease_deadline + chrono::Duration::minutes(5);
+        let expiry_operation_id = Uuid::new_v4();
+        let mut fence = writer
+            .install_relay_recipient_fence(
+                fence_tenant,
+                "repository-law",
+                "lite-local",
+                expiry_operation_id,
+                drain_deadline,
+                Some(lease_deadline),
+                Some(GuestMutationLifecycle::Active),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fence.generation, 1);
+        assert_eq!(
+            reader
+                .guest_tenant_information(lease_deadline - chrono::Duration::microseconds(1))
+                .await
+                .unwrap()
+                .unwrap(),
+            GuestTenantInformation {
+                lease_deadline,
+                drain_deadline,
+                lifecycle: GuestMutationLifecycle::Active,
+                mutation_admission: GuestMutationAdmission::Allowed,
+            }
+        );
+        assert_eq!(
+            reader
+                .guest_tenant_information(lease_deadline)
+                .await
+                .unwrap()
+                .unwrap(),
+            GuestTenantInformation {
+                lease_deadline,
+                drain_deadline,
+                lifecycle: GuestMutationLifecycle::Draining,
+                mutation_admission: GuestMutationAdmission::LeaseExpired { lease_deadline },
+            }
+        );
+        assert_eq!(
+            reader
+                .guest_tenant_information(drain_deadline)
+                .await
+                .unwrap()
+                .unwrap(),
+            GuestTenantInformation {
+                lease_deadline,
+                drain_deadline,
+                lifecycle: GuestMutationLifecycle::Expired,
+                mutation_admission: GuestMutationAdmission::LeaseExpired { lease_deadline },
+            }
+        );
+        assert_eq!(
+            writer
+                .accept_server_delivery(&active.effect_id, WORKFLOW_DEFINITION_SOURCE_ADAPTER, 3,)
+                .await
+                .unwrap(),
+            Some(fence.clone())
+        );
+        let control_effect_id = format!("task-dispatch:{}", Uuid::new_v4());
+        let before_drain = drain_deadline - chrono::Duration::microseconds(1);
+        let pending_acceptance = ControlPlaneDeliveryAcceptance {
+            fence: fence.clone(),
+            settlement: RelayAcceptedEffectSettlement::Pending,
+        };
+        assert_eq!(
+            writer
+                .accept_control_plane_delivery(
+                    &control_effect_id,
+                    "task-dispatch",
+                    0,
+                    "payload-sha256",
+                    before_drain,
+                )
+                .await
+                .unwrap(),
+            Some(pending_acceptance.clone())
+        );
+        assert_eq!(
+            writer
+                .accept_control_plane_delivery(
+                    &control_effect_id,
+                    "task-dispatch",
+                    0,
+                    "payload-sha256",
+                    before_drain,
+                )
+                .await
+                .unwrap(),
+            Some(pending_acceptance)
+        );
+        assert_eq!(
+            writer
+                .settle_control_plane_delivery(&control_effect_id)
+                .await
+                .unwrap(),
+            RelayAcceptedEffectSettlement::Applied
+        );
+        assert_eq!(
+            writer
+                .accept_control_plane_delivery(
+                    &control_effect_id,
+                    "task-dispatch",
+                    0,
+                    "payload-sha256",
+                    drain_deadline,
+                )
+                .await
+                .unwrap()
+                .unwrap()
+                .settlement,
+            RelayAcceptedEffectSettlement::Applied,
+            "pre-boundary application remains Applied at equality"
+        );
+
+        let expired_effect_id = format!("task-dispatch:{}", Uuid::new_v4());
+        assert_eq!(
+            writer
+                .accept_control_plane_delivery(
+                    &expired_effect_id,
+                    "task-dispatch",
+                    0,
+                    "expired-payload-sha256",
+                    drain_deadline,
+                )
+                .await
+                .unwrap()
+                .unwrap()
+                .settlement,
+            RelayAcceptedEffectSettlement::TenantExpired
+        );
+        assert_eq!(
+            writer
+                .settle_control_plane_delivery(&expired_effect_id)
+                .await
+                .unwrap(),
+            RelayAcceptedEffectSettlement::TenantExpired,
+            "application cannot replace deadline-derived expiry"
+        );
+
+        let lost_ack_effect_id = format!("task-dispatch:{}", Uuid::new_v4());
+        writer
+            .accept_control_plane_delivery(
+                &lost_ack_effect_id,
+                "task-dispatch",
+                0,
+                "lost-ack-payload-sha256",
+                before_drain,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            writer
+                .accept_control_plane_delivery(
+                    &lost_ack_effect_id,
+                    "task-dispatch",
+                    0,
+                    "lost-ack-payload-sha256",
+                    drain_deadline,
+                )
+                .await
+                .unwrap()
+                .unwrap()
+                .settlement,
+            RelayAcceptedEffectSettlement::TenantExpired,
+            "an Accepted row materializes TenantExpired at deadline equality"
+        );
+        assert!(writer
+            .accept_control_plane_delivery(
+                &control_effect_id,
+                "task-dispatch",
+                0,
+                "different-payload",
+                before_drain,
+            )
+            .await
+            .is_err());
+        assert_eq!(
+            writer
+                .guest_mutation_admission(lease_deadline - chrono::Duration::microseconds(1))
+                .await
+                .unwrap(),
+            GuestMutationAdmission::Allowed
+        );
+        assert_eq!(
+            writer
+                .guest_mutation_admission(lease_deadline)
+                .await
+                .unwrap(),
+            GuestMutationAdmission::LeaseExpired { lease_deadline }
+        );
+        assert_eq!(
+            writer
+                .guest_mutation_admission(lease_deadline + chrono::Duration::microseconds(1))
+                .await
+                .unwrap(),
+            GuestMutationAdmission::LeaseExpired { lease_deadline }
+        );
+        let initial_fence = fence.clone();
+        fence = writer
+            .install_relay_recipient_fence(
+                fence_tenant,
+                "repository-law",
+                "lite-local",
+                expiry_operation_id,
+                drain_deadline,
+                Some(lease_deadline),
+                Some(GuestMutationLifecycle::Draining),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            writer
+                .guest_mutation_admission(lease_deadline - chrono::Duration::microseconds(1))
+                .await
+                .unwrap(),
+            GuestMutationAdmission::TenantLifecycle {
+                lifecycle: GuestMutationLifecycle::Draining,
+            }
+        );
+        let replayed_fence = writer
+            .accept_server_delivery(&active.effect_id, WORKFLOW_DEFINITION_SOURCE_ADAPTER, 3)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(replayed_fence.generation, initial_fence.generation);
+        assert_eq!(
+            replayed_fence.guest_lifecycle,
+            Some(GuestMutationLifecycle::Draining),
+            "reconnect keeps the accepted generation while advancing lifecycle"
+        );
+        let reconnected = writer
+            .accept_control_plane_delivery(
+                &control_effect_id,
+                "task-dispatch",
+                0,
+                "payload-sha256",
+                drain_deadline,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reconnected.fence.generation, initial_fence.generation);
+        assert_eq!(
+            reconnected.settlement,
+            RelayAcceptedEffectSettlement::Applied
+        );
+        let draining_effect_id = format!("workflow-definition:{}", Uuid::new_v4());
+        assert_eq!(
+            writer
+                .accept_server_delivery(&draining_effect_id, WORKFLOW_DEFINITION_SOURCE_ADAPTER, 3,)
+                .await
+                .unwrap(),
+            Some(fence)
+        );
+
         let failed_workflow_id = Uuid::new_v4();
         let duplicate_task_id = Uuid::new_v4();
         let atomic_failure = registration(
@@ -3111,6 +4069,7 @@ mod tests {
         );
 
         run_lifecycle_laws(&writer).await;
+        run_guest_definition_quota_laws(&writer).await;
         assert_classified_pool_contention(&selection).await;
 
         set_status(&writer, workflow_id, 2, "CorruptStatus").await;

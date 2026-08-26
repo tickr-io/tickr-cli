@@ -7,6 +7,13 @@ use crate::tenant::TenantId;
 
 pub const INSTALLATION_BOOTSTRAP_SCHEMA_VERSION: u32 = 1;
 pub const FORMATION_PROFILE_ENV: &str = "TICKR_FORMATION_PROFILE";
+pub const GUEST_LEASE_ID_ENV: &str = "TICKR_GUEST_LEASE_ID";
+pub const GUEST_LEASE_DEADLINE_ENV: &str = "TICKR_GUEST_LEASE_DEADLINE";
+pub const GUEST_DRAIN_DEADLINE_ENV: &str = "TICKR_GUEST_DRAIN_DEADLINE";
+pub const GUEST_EXPIRY_OPERATION_ID_ENV: &str = "TICKR_GUEST_EXPIRY_OPERATION_ID";
+pub const GUEST_ACTIVE_DEFINITION_LIMIT: i64 = 10;
+pub const GUEST_CONCURRENT_WORKFLOW_INSTANCE_LIMIT: u32 = 10;
+pub const GUEST_CONCURRENT_TENANT_INSTANCE_LIMIT: u32 = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BootstrapValidationError {
@@ -201,12 +208,15 @@ fn validate_lease(
     now: DateTime<Utc>,
 ) -> Result<DateTime<Utc>, BootstrapValidationError> {
     let lease = lease.ok_or(BootstrapValidationError::MissingLease)?;
-    if lease.lease_id.trim().is_empty() {
+    if lease.lease_id.trim().is_empty() || lease.expiry_operation_id.trim().is_empty() {
         return Err(BootstrapValidationError::InvalidLease);
     }
     let created_at = parse_timestamp(&lease.created_at, "lease creation")?;
     let expires_at = parse_timestamp(&lease.expires_at, "lease expiry")?;
-    if created_at >= expires_at {
+    let drain_deadline = parse_timestamp(&lease.drain_deadline, "lease drain deadline")?;
+    if expires_at - created_at != chrono::Duration::hours(3)
+        || drain_deadline - expires_at != chrono::Duration::minutes(5)
+    {
         return Err(BootstrapValidationError::InvalidLeaseLifecycle);
     }
     if expires_at <= now {

@@ -4,10 +4,16 @@ import { MemoryRouter, Routes, Route } from 'react-router-dom';
 import type { Workflow } from '@/api/client';
 import { WorkflowsPage } from './WorkflowsPage';
 
-vi.mock('@/api/hooks', () => ({ useWorkflows: vi.fn() }));
-import { useWorkflows } from '@/api/hooks';
+vi.mock('@/api/hooks', () => ({
+  useWorkflows: vi.fn(),
+  useSetWorkflowStatus: vi.fn(),
+}));
+import { useSetWorkflowStatus, useWorkflows } from '@/api/hooks';
+import type { SetWorkflowStatusMutation, WorkflowsQueryResult } from '@/api/hooks';
 
 const mockUse = vi.mocked(useWorkflows);
+const mockSetStatus = vi.mocked(useSetWorkflowStatus);
+const mutateStatus = vi.fn();
 
 function wf(name: string, over: Partial<Workflow> = {}): Workflow {
   return {
@@ -18,6 +24,7 @@ function wf(name: string, over: Partial<Workflow> = {}): Workflow {
     trigger: 'FireNow',
     version: 1,
     build_status: 'Ready',
+    status: 'Active',
     build_version: 1,
     latest_run_state: 'Completed',
     completed_runs: 3,
@@ -31,7 +38,7 @@ function setData(data: Workflow[] | undefined, isLoading = false) {
     isLoading,
     error: null,
     refetch: vi.fn(),
-  } as unknown as ReturnType<typeof useWorkflows>);
+  } as unknown as WorkflowsQueryResult);
 }
 
 function renderPage() {
@@ -46,17 +53,44 @@ function renderPage() {
 }
 
 describe('WorkflowsPage', () => {
-  beforeEach(() => mockUse.mockReset());
+  beforeEach(() => {
+    mockUse.mockReset();
+    mutateStatus.mockReset();
+    mockSetStatus.mockReturnValue({
+      data: undefined,
+      error: null,
+      isPending: false,
+      variables: undefined,
+      mutate: mutateStatus,
+    } as unknown as SetWorkflowStatusMutation);
+  });
 
-  it('renders the six DC-0014 columns and neither Status nor Instances', () => {
+  it('renders definition status and its application-settled action', () => {
     setData([wf('alpha')]);
     renderPage();
     const headers = screen.getAllByRole('columnheader').map((h) => h.textContent);
-    expect(headers).toEqual(['Name', 'Trigger', 'Version', 'Build', 'Latest run', 'Completed runs']);
-    expect(headers).not.toContain('Status');
-    expect(headers).not.toContain('Instances');
-    // No per-row "View instances" link competing for the click target.
-    expect(screen.queryByText(/View instances/)).not.toBeInTheDocument();
+    expect(headers).toEqual([
+      'Name',
+      'Trigger',
+      'Version',
+      'Build',
+      'Status',
+      'Latest run',
+      'Completed runs',
+      'Action',
+    ]);
+    expect(screen.getByRole('button', { name: 'Deactivate' })).toBeInTheDocument();
+  });
+
+  it('requests the opposite immutable status without navigating the row', () => {
+    setData([wf('alpha')]);
+    renderPage();
+    fireEvent.click(screen.getByRole('button', { name: 'Deactivate' }));
+    expect(mutateStatus).toHaveBeenCalledWith({
+      workflowId: 'id-alpha',
+      target: 'Inactive',
+    });
+    expect(screen.queryByText('detail-page')).not.toBeInTheDocument();
   });
 
   it('sorts rows alphabetically by name regardless of payload order', () => {

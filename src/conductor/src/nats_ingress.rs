@@ -78,6 +78,13 @@ pub trait RelaySender: Send + Sync + 'static {
             Err(error) => RelaySendOutcome::Error(error),
         }
     }
+
+    async fn await_settlement(
+        &self,
+        _effect_id: &str,
+    ) -> Result<crate::proto::RelaySettlementState> {
+        Ok(crate::proto::RelaySettlementState::Applied)
+    }
 }
 
 /// One accepted transport delivery. Transport receipt state remains private to
@@ -197,6 +204,13 @@ impl RelaySender for GlobalRelaySender {
             Ok(crate::relay::TrySendOutcome::Saturated) => RelaySendOutcome::Saturated,
             Err(e) => RelaySendOutcome::Error(e),
         }
+    }
+
+    async fn await_settlement(
+        &self,
+        effect_id: &str,
+    ) -> Result<crate::proto::RelaySettlementState> {
+        crate::relay::await_relay_settlement(effect_id).await
     }
 }
 
@@ -1423,10 +1437,21 @@ async fn forward_ready_intents(
     intents: Vec<RelayIntent>,
     relay_sender: &dyn RelaySender,
 ) {
+    let mut pending_settlements = Vec::with_capacity(intents.len());
     for intent in intents {
-        let outcome = match intent {
+        let (effect_id, outcome) = match intent {
             RelayIntent::Signal(bytes) => match sp::Signal::decode(bytes.as_slice()) {
-                Ok(signal) => relay_sender.try_send(&signal).await,
+                Ok(signal) => {
+                    let effect_id = match crate::relay::signal_effect_id(&signal) {
+                        Ok(effect_id) => effect_id,
+                        Err(error) => {
+                            eprintln!("event_ingress: invalid durable Signal identity: {error}");
+                            leave_pending(delivery).await;
+                            return;
+                        }
+                    };
+                    (effect_id, relay_sender.try_send(&signal).await)
+                }
                 Err(error) => {
                     eprintln!("event_ingress: corrupt durable Signal intent: {error}");
                     leave_pending(delivery).await;
@@ -1434,7 +1459,22 @@ async fn forward_ready_intents(
                 }
             },
             RelayIntent::WakeupSignal(bytes) => match sp::Signal::decode(bytes.as_slice()) {
-                Ok(signal) => relay_sender.try_send_wakeup_signal(&signal).await,
+                Ok(signal) => {
+                    let effect_id = match crate::relay::signal_effect_id(&signal) {
+                        Ok(effect_id) => effect_id,
+                        Err(error) => {
+                            eprintln!(
+                                "event_ingress: invalid durable Wakeup Signal identity: {error}"
+                            );
+                            leave_pending(delivery).await;
+                            return;
+                        }
+                    };
+                    (
+                        effect_id,
+                        relay_sender.try_send_wakeup_signal(&signal).await,
+                    )
+                }
                 Err(error) => {
                     eprintln!("event_ingress: corrupt durable Wakeup Signal intent: {error}");
                     leave_pending(delivery).await;
@@ -1442,7 +1482,22 @@ async fn forward_ready_intents(
                 }
             },
             RelayIntent::GateOutcome(bytes) => match sp::GateOutcome::decode(bytes.as_slice()) {
-                Ok(outcome) => relay_sender.try_send_gate_outcome(&outcome).await,
+                Ok(outcome) => {
+                    let effect_id = match crate::relay::gate_outcome_effect_id(&outcome) {
+                        Ok(effect_id) => effect_id,
+                        Err(error) => {
+                            eprintln!(
+                                "event_ingress: invalid durable GateOutcome identity: {error}"
+                            );
+                            leave_pending(delivery).await;
+                            return;
+                        }
+                    };
+                    (
+                        effect_id,
+                        relay_sender.try_send_gate_outcome(&outcome).await,
+                    )
+                }
                 Err(error) => {
                     eprintln!("event_ingress: corrupt durable GateOutcome intent: {error}");
                     leave_pending(delivery).await;
@@ -1451,7 +1506,7 @@ async fn forward_ready_intents(
             },
         };
         match outcome {
-            RelaySendOutcome::Sent => {}
+            RelaySendOutcome::Sent => pending_settlements.push(effect_id),
             RelaySendOutcome::Saturated => {
                 SIGNALS_RELAY_OUTBOUND_SATURATION.fetch_add(1, Ordering::Relaxed);
                 leave_pending(delivery).await;
@@ -1459,6 +1514,25 @@ async fn forward_ready_intents(
             }
             RelaySendOutcome::Error(error) => {
                 eprintln!("event_ingress: relay intent forward failed: {error}");
+                leave_pending(delivery).await;
+                return;
+            }
+        }
+    }
+
+    for effect_id in pending_settlements {
+        match relay_sender.await_settlement(&effect_id).await {
+            Ok(
+                crate::proto::RelaySettlementState::Applied
+                | crate::proto::RelaySettlementState::TenantExpired,
+            ) => {}
+            Ok(crate::proto::RelaySettlementState::Unspecified) => {
+                eprintln!("event_ingress: relay returned unspecified settlement");
+                leave_pending(delivery).await;
+                return;
+            }
+            Err(error) => {
+                eprintln!("event_ingress: relay settlement failed: {error}");
                 leave_pending(delivery).await;
                 return;
             }

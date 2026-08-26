@@ -8,7 +8,7 @@ use chrono::Utc;
 use prost::Message;
 use sqlx::sqlite::SqlitePoolOptions;
 use tempfile::TempDir;
-use tickr_conductor::proto::{ConductorRelayMessage, EntityType};
+use tickr_conductor::proto::{ConductorRelayMessage, EntityType, RelayDelivery};
 use tickr_conductor::relay::{forward_workflow_registration_bytes, init_relay_tx};
 use tickr_conductor::submission_consumer::{
     definition_submission_notifications, start_local_definition_submission_worker,
@@ -16,9 +16,10 @@ use tickr_conductor::submission_consumer::{
 };
 use tickr_migrations::backend::{RepositoryFactory, WriterRepositoryBundle};
 use tickr_migrations::definition_repository::{
-    DefinitionBuildSettlementOutcome, DefinitionLifecycleStatus, DefinitionRegistrationInput,
-    DefinitionRegistrationOutcome, DefinitionSubmissionLeaseRequest,
-    DefinitionSubmissionReconciliationOutcome, DefinitionTaskBuildResult,
+    workflow_definition_effect_id, DefinitionApplicationResult, DefinitionBuildSettlementOutcome,
+    DefinitionLifecycleStatus, DefinitionRegistrationInput, DefinitionRegistrationOutcome,
+    DefinitionSubmissionLeaseRequest, DefinitionSubmissionReconciliationOutcome,
+    DefinitionTaskBuildResult,
 };
 use tickr_migrations::{apply_sqlite, sqlite_writer_options, MigrationTarget};
 use tickr_proto::config::DataPlaneSql;
@@ -115,8 +116,10 @@ async fn receive_workflow(receiver: &mut mpsc::Receiver<ConductorRelayMessage>) 
         .await
         .expect("definition was not forwarded")
         .expect("relay channel closed");
-    assert_eq!(message.entity_type, EntityType::SubmitWorkflow as i32);
-    let definition = wf::WorkflowDefinition::decode(message.payload.as_slice()).unwrap();
+    assert_eq!(message.entity_type, EntityType::RelayDelivery as i32);
+    let delivery = RelayDelivery::decode(message.payload.as_slice()).unwrap();
+    assert_eq!(delivery.effect_kind, EntityType::SubmitWorkflow as i32);
+    let definition = wf::WorkflowDefinition::decode(delivery.payload.as_slice()).unwrap();
     Uuid::parse_str(&definition.id).unwrap()
 }
 
@@ -143,6 +146,18 @@ async fn wait_until_submitted(writer: &WriterRepositoryBundle, workflow_id: Uuid
     })
     .await
     .expect("definition did not settle as Submitted");
+}
+
+async fn settle_application(writer: &WriterRepositoryBundle, workflow_id: Uuid) {
+    writer
+        .settle_definition_application(
+            &workflow_definition_effect_id(workflow_id, 1),
+            workflow_id,
+            1,
+            DefinitionApplicationResult::Applied,
+        )
+        .await
+        .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -191,12 +206,16 @@ async fn missed_and_duplicate_notifications_converge_in_stable_order() {
         vec![Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3)]
     );
     for workflow_id in ids {
+        settle_application(writer.as_ref(), workflow_id).await;
+    }
+    for workflow_id in ids {
         wait_until_submitted(writer.as_ref(), workflow_id).await;
     }
 
     let steady_state_id = Uuid::from_u128(4);
     register_ready(writer.as_ref(), steady_state_id).await;
     assert_eq!(receive_workflow(&mut relay_rx).await, steady_state_id);
+    settle_application(writer.as_ref(), steady_state_id).await;
     wait_until_submitted(writer.as_ref(), steady_state_id).await;
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert!(relay_rx.try_recv().is_err());
@@ -261,6 +280,7 @@ async fn restart_before_forwarding_recovers_after_relay_reconnect() {
         cancel.clone(),
     ));
     assert_eq!(receive_workflow(&mut relay_rx).await, workflow_id);
+    settle_application(writer.as_ref(), workflow_id).await;
     wait_until_submitted(writer.as_ref(), workflow_id).await;
     cancel.cancel();
     worker.await.unwrap().unwrap();
@@ -319,6 +339,7 @@ async fn restart_after_forward_before_settlement_redrives_idempotently() {
         cancel.clone(),
     ));
     assert_eq!(receive_workflow(&mut relay_rx).await, workflow_id);
+    settle_application(writer.as_ref(), workflow_id).await;
     wait_until_submitted(writer.as_ref(), workflow_id).await;
     cancel.cancel();
     worker.await.unwrap().unwrap();

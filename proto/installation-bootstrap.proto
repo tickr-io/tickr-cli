@@ -74,10 +74,13 @@ message GuestBootstrap {
   GuestLease lease = 2;
 }
 
+
 message GuestLease {
   string lease_id = 1;
   string created_at = 2;
   string expires_at = 3;
+  string drain_deadline = 4;
+  string expiry_operation_id = 5;
 }
 
 // Authentication-disabled Development Installations carry no credential or

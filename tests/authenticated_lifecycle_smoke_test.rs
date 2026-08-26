@@ -531,6 +531,9 @@ async fn protected_status(
 async fn relay_probe(resolved: &ResolvedInstallation, credential: &str) -> Result<()> {
     resolved.apply_to_environment(None)?;
     std::env::set_var("TICKR_CONTROL_PLANE_BEARER_TOKEN", credential);
+    std::env::set_var("TICKR_RELAY_KEEPALIVE_INTERVAL_SECONDS", "1");
+    std::env::set_var("TICKR_RELAY_KEEPALIVE_TIMEOUT_SECONDS", "1");
+    std::env::set_var("TICKR_RELAY_MAX_HALF_OPEN_SECONDS", "2");
     let config = ControlPlaneRelayConfig::from_env()?;
     tokio::time::timeout(
         Duration::from_secs(5),

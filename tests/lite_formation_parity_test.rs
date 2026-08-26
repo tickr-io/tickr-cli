@@ -24,6 +24,7 @@ use tickr_conductor::build_pipeline::{
     definition_build_notifications, start_local_definition_build_worker,
     LocalDefinitionBuildWorkerConfig, TestBuildExecutor,
 };
+use tickr_conductor::proto::{ConductorRelayMessage, EntityType, RelayDelivery};
 use tickr_conductor::register_pipeline::{
     process_register_local, RegisterOutcome, RegisterRequest,
 };
@@ -41,6 +42,9 @@ use tickr_executor::wire::{encode_dispatch, encode_task_event, DispatchedTask, E
 use tickr_migrations::backend::{
     ReadOnlyRepositoryBundle, RepositoryFactory, WriterRepositoryBundle,
 };
+use tickr_migrations::definition_repository::{
+    workflow_definition_effect_id, DefinitionApplicationResult,
+};
 use tickr_migrations::scope_repository::{
     CreateTickrCtxScopeInput, ScopeCreationOutcome, ScopeReadOutcome, ScopeValueInput,
 };
@@ -51,6 +55,7 @@ use tickr_proto::config::DataPlaneSql;
 use tickr_proto::instance::{SnapshotTaskInstance, TriggerProvenanceView};
 use tickr_proto::runnable as rp;
 use tickr_proto::workflow as wf;
+use tickr_proto::{RelaySettlement, RelaySettlementState};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinHandle;
@@ -826,10 +831,21 @@ async fn tickr_lite_runs_enabled_role_laws_and_real_process_crash_parity() -> Re
         },
         submission_cancel.clone(),
     ));
-    tokio::time::timeout(Duration::from_secs(10), relay_rx.recv())
+    let forwarded = tokio::time::timeout(Duration::from_secs(10), relay_rx.recv())
         .await
         .context("definition submission was not forwarded")?
         .context("definition relay closed")?;
+    assert_eq!(forwarded.entity_type, EntityType::RelayDelivery as i32);
+    let delivery = RelayDelivery::decode(forwarded.payload.as_slice())?;
+    assert_eq!(delivery.effect_kind, EntityType::SubmitWorkflow as i32);
+    writer
+        .settle_definition_application(
+            &workflow_definition_effect_id(workflow_id, 1),
+            workflow_id,
+            1,
+            DefinitionApplicationResult::Applied,
+        )
+        .await?;
     wait_for_workflow_status(&url, workflow_id, "Submitted").await;
     submission_cancel.cancel();
     submission_handle.await??;
@@ -1037,10 +1053,28 @@ async fn tickr_lite_runs_enabled_role_laws_and_real_process_crash_parity() -> Re
     tickr_conductor::relay::init_relay_tx(ack_tx).await;
     let writer = open_writer(&url).await?;
     let drain = LocalCompactionDrain::new(&writer, &data_directory);
-    assert!(drain.drain_next().await?);
-    let acknowledgement = tokio::time::timeout(Duration::from_secs(1), ack_rx.recv())
-        .await?
-        .context("local Compaction drain omitted archive acknowledgement")?;
+    let settle_acknowledgement = async {
+        let acknowledgement = tokio::time::timeout(Duration::from_secs(1), ack_rx.recv())
+            .await?
+            .context("local Compaction drain omitted archive acknowledgement")?;
+        assert_eq!(
+            acknowledgement.entity_type,
+            EntityType::RelayDelivery as i32
+        );
+        let delivery = RelayDelivery::decode(acknowledgement.payload.as_slice())?;
+        assert_eq!(delivery.effect_kind, EntityType::CompactionAck as i32);
+        tickr_conductor::relay::record_relay_settlement(&RelaySettlement {
+            effect_id: delivery.effect_id,
+            source_adapter: delivery.source_adapter,
+            effect_kind: delivery.effect_kind,
+            state: RelaySettlementState::Applied as i32,
+            domain_result: None,
+        })?;
+        Ok::<ConductorRelayMessage, anyhow::Error>(acknowledgement)
+    };
+    let (drained, acknowledgement) = tokio::join!(drain.drain_next(), settle_acknowledgement);
+    assert!(drained?);
+    let acknowledgement = acknowledgement?;
     assert!(!acknowledgement.payload.is_empty());
     assert!(!drain.drain_next().await?);
     writer.close().await;

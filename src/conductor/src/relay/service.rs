@@ -2,8 +2,11 @@
 
 use crate::config::ControlPlaneRelayConfig;
 use crate::proto::conductor_relay_service_client::ConductorRelayServiceClient;
-use crate::proto::{ConductorRelayMessage, EntityType};
-use crate::relay::dispatch_gates::{DispatchGatesClient, DispatchGatesError};
+use crate::proto::{
+    relay_domain_result, ConductorRelayMessage, EntityType, GuestAdmission, RelayAccepted,
+    RelayDelivery, RelayHandshake, RelaySettlement, RelaySettlementState,
+};
+use crate::relay::dispatch_gates::DispatchGatesClient;
 use crate::signal_applied_notifier::SignalAppliedNotifier;
 use crate::system_tasks::build_ack;
 use crate::system_tasks::compaction_drain::{
@@ -13,8 +16,10 @@ use anyhow::{Context, Result};
 use async_nats::jetstream;
 use async_nats::HeaderMap;
 use async_stream;
+use chrono::{DateTime, Utc};
 use futures::{Stream, StreamExt};
 use prost::Message;
+use sha2::{Digest, Sha256};
 use std::collections::{hash_map::Entry, BTreeMap, Bound, HashMap};
 use std::error::Error as StdError;
 use std::future::Future;
@@ -48,6 +53,7 @@ use tonic::{Code, Request, Status, Streaming};
 use uuid::Uuid;
 
 const FORMATION_PROFILE_METADATA: &str = "x-tickr-formation-profile";
+const RELAY_ADMITTED_METADATA: &str = "x-tickr-relay-admitted";
 
 // Global channel for sending relay messages
 static RELAY_TX: LazyLock<Arc<Mutex<Option<mpsc::Sender<ConductorRelayMessage>>>>> =
@@ -60,6 +66,611 @@ static LOOP_CONTROL_PENDING: LazyLock<
 /// TaskEvent while preserving fail-closed redelivery.
 const LOOP_CONTROL_RESPONSE_TIMEOUT: Duration = Duration::from_secs(4);
 const ENRICHMENT_RETRY_DELAY: Duration = Duration::from_secs(5);
+pub const SIGNAL_SOURCE_ADAPTER: &str = "signal";
+pub const TASK_EVENT_SOURCE_ADAPTER: &str = "task-event";
+pub const GATE_OUTCOME_SOURCE_ADAPTER: &str = "gate-outcome";
+pub const PATCH_REQUEST_SOURCE_ADAPTER: &str = "patch-request";
+pub const COMPACTION_ACK_SOURCE_ADAPTER: &str = "compaction-ack";
+
+const TASK_DISPATCH_SOURCE_ADAPTER: &str = "task-dispatch";
+const TASK_CANCELLATION_SOURCE_ADAPTER: &str = "task-cancellation";
+const GATE_PRECONDITION_SOURCE_ADAPTER: &str = "gate-precondition";
+const PATCH_OUTCOME_SOURCE_ADAPTER: &str = "patch-outcome";
+const COMPACTION_SOURCE_ADAPTER: &str = "compaction";
+const SIGNAL_APPLIED_SOURCE_ADAPTER: &str = "signal-applied";
+
+fn control_plane_effect_identity(
+    effect_kind: EntityType,
+    payload: &[u8],
+) -> Result<(&'static str, String)> {
+    match effect_kind {
+        EntityType::TaskQueueItem => {
+            let effect = tc::TaskDispatch::decode(payload)?;
+            let id = Uuid::parse_str(&effect.task_instance_id)
+                .context("Task dispatch carries malformed Task-instance identity")?;
+            Ok((TASK_DISPATCH_SOURCE_ADAPTER, format!("task-dispatch:{id}")))
+        }
+        EntityType::CancelTask => {
+            let effect = tc::CancelTaskRequest::decode(payload)?;
+            let id = Uuid::parse_str(&effect.task_instance_id)
+                .context("Task cancellation carries malformed Task-instance identity")?;
+            Ok((
+                TASK_CANCELLATION_SOURCE_ADAPTER,
+                format!("task-cancellation:{id}"),
+            ))
+        }
+        EntityType::DispatchPrecondition => {
+            let effect = tc::DispatchPrecondition::decode(payload)?;
+            let instance_id = Uuid::parse_str(&effect.workflow_instance_id)
+                .context("dispatch precondition carries malformed Workflow-instance identity")?;
+            let edge_id = Uuid::parse_str(&effect.edge_id)
+                .context("dispatch precondition carries malformed edge identity")?;
+            let payload_id = Uuid::new_v5(&Uuid::NAMESPACE_OID, payload);
+            Ok((
+                GATE_PRECONDITION_SOURCE_ADAPTER,
+                format!("gate-precondition:{instance_id}:{edge_id}:dispatch:{payload_id}"),
+            ))
+        }
+        EntityType::CancelPrecondition => {
+            let effect = tc::CancelPrecondition::decode(payload)?;
+            let instance_id = Uuid::parse_str(&effect.workflow_instance_id)
+                .context("cancelled precondition carries malformed Workflow-instance identity")?;
+            let edge_id = Uuid::parse_str(&effect.edge_id)
+                .context("cancelled precondition carries malformed edge identity")?;
+            Ok((
+                GATE_PRECONDITION_SOURCE_ADAPTER,
+                format!("gate-precondition:{instance_id}:{edge_id}:cancel"),
+            ))
+        }
+        EntityType::PatchOutcome => {
+            let effect = pp::PatchOutcome::decode(payload)?;
+            let patch_key = Uuid::parse_str(&effect.patch_key)
+                .context("Patch outcome carries malformed Patch identity")?;
+            Ok((
+                PATCH_OUTCOME_SOURCE_ADAPTER,
+                format!("patch-outcome:{patch_key}"),
+            ))
+        }
+        EntityType::Compaction => {
+            let effect = tickr_proto::archive::CompactionEnvelope::decode(payload)?;
+            let projection = effect
+                .projection
+                .context("Compaction carries no archive projection")?;
+            let instance_id = Uuid::parse_str(&projection.id)
+                .context("Compaction carries malformed Workflow-instance identity")?;
+            Ok((
+                COMPACTION_SOURCE_ADAPTER,
+                format!("compaction:{instance_id}"),
+            ))
+        }
+        EntityType::SignalApplied => {
+            let effect = sp::SignalApplied::decode(payload)?;
+            let signal_id = Uuid::parse_str(&effect.signal_id)
+                .context("Signal-applied result carries malformed Signal identity")?;
+            Ok((
+                SIGNAL_APPLIED_SOURCE_ADAPTER,
+                format!("signal-applied:{signal_id}"),
+            ))
+        }
+        _ => anyhow::bail!("entity kind has no Control-plane source adapter"),
+    }
+}
+
+fn is_unsettled_control_plane_effect(entity_type: i32) -> bool {
+    matches!(
+        EntityType::try_from(entity_type),
+        Ok(EntityType::TaskQueueItem
+            | EntityType::CancelTask
+            | EntityType::DispatchPrecondition
+            | EntityType::CancelPrecondition
+            | EntityType::PatchOutcome
+            | EntityType::Compaction
+            | EntityType::SignalApplied)
+    )
+}
+
+async fn accept_control_plane_delivery(
+    repositories: &tickr_migrations::backend::WriterRepositoryBundle,
+    outbound: &mpsc::Sender<ConductorRelayMessage>,
+    message: ConductorRelayMessage,
+) -> Result<(Option<ConductorRelayMessage>, Option<RelayDelivery>)> {
+    use tickr_migrations::definition_repository::RelayAcceptedEffectSettlement;
+
+    if message.entity_type != EntityType::RelayDelivery as i32 {
+        if is_unsettled_control_plane_effect(message.entity_type) {
+            anyhow::bail!("unsettled Control-plane effect envelope is no longer admitted");
+        }
+        return Ok((Some(message), None));
+    }
+
+    let delivery = RelayDelivery::decode(&message.payload[..])
+        .context("decode Control-plane relay delivery")?;
+    let effect_kind = EntityType::try_from(delivery.effect_kind)
+        .context("Control-plane relay delivery carries unknown effect kind")?;
+    let (expected_adapter, expected_effect_id) =
+        control_plane_effect_identity(effect_kind, &delivery.payload)?;
+    if delivery.source_adapter != expected_adapter || delivery.effect_id != expected_effect_id {
+        anyhow::bail!("Control-plane relay delivery carries inconsistent identity or route");
+    }
+    let payload_fingerprint = hex::encode(Sha256::digest(&delivery.payload));
+    let acceptance = repositories
+        .accept_control_plane_delivery(
+            &delivery.effect_id,
+            &delivery.source_adapter,
+            delivery.effect_kind,
+            &payload_fingerprint,
+            Utc::now(),
+        )
+        .await
+        .context("persist Control-plane delivery acceptance")?
+        .context("Control-plane delivery arrived before recipient-fence installation")?;
+    let accepted = RelayAccepted {
+        effect_id: delivery.effect_id.clone(),
+        source_adapter: delivery.source_adapter.clone(),
+        effect_kind: delivery.effect_kind,
+        tenant_slug: Some(acceptance.fence.tenant_slug),
+        tenant_id: Some(acceptance.fence.tenant_id.to_string()),
+        formation_profile: Some(acceptance.fence.formation_profile),
+        expiry_operation_id: Some(acceptance.fence.expiry_operation_id.to_string()),
+        drain_deadline: Some(acceptance.fence.drain_deadline.to_rfc3339()),
+        fence_generation: Some(acceptance.fence.generation),
+    };
+    outbound
+        .send(ConductorRelayMessage {
+            entity_type: EntityType::RelayAccepted as i32,
+            payload: accepted.encode_to_vec(),
+            tenant_id: None,
+            tenant_slug: None,
+        })
+        .await
+        .context("send durable Control-plane delivery acceptance")?;
+
+    match acceptance.settlement {
+        RelayAcceptedEffectSettlement::Pending => Ok((
+            Some(ConductorRelayMessage {
+                entity_type: delivery.effect_kind,
+                payload: delivery.payload.clone(),
+                tenant_id: message.tenant_id,
+                tenant_slug: message.tenant_slug,
+            }),
+            Some(delivery),
+        )),
+        RelayAcceptedEffectSettlement::Applied => {
+            send_control_plane_settlement(outbound, &delivery, RelaySettlementState::Applied)
+                .await?;
+            Ok((None, None))
+        }
+        RelayAcceptedEffectSettlement::TenantExpired => {
+            send_control_plane_settlement(outbound, &delivery, RelaySettlementState::TenantExpired)
+                .await?;
+            Ok((None, None))
+        }
+    }
+}
+
+async fn send_control_plane_settlement(
+    outbound: &mpsc::Sender<ConductorRelayMessage>,
+    delivery: &RelayDelivery,
+    state: RelaySettlementState,
+) -> Result<()> {
+    let settlement = RelaySettlement {
+        effect_id: delivery.effect_id.clone(),
+        source_adapter: delivery.source_adapter.clone(),
+        effect_kind: delivery.effect_kind,
+        state: state as i32,
+        domain_result: None,
+    };
+    outbound
+        .send(ConductorRelayMessage {
+            entity_type: EntityType::RelaySettlement as i32,
+            payload: settlement.encode_to_vec(),
+            tenant_id: None,
+            tenant_slug: None,
+        })
+        .await
+        .context("send terminal Control-plane application settlement")
+}
+
+async fn settle_control_plane_delivery(
+    repositories: &tickr_migrations::backend::WriterRepositoryBundle,
+    outbound: &mpsc::Sender<ConductorRelayMessage>,
+    delivery: &RelayDelivery,
+) -> Result<()> {
+    use tickr_migrations::definition_repository::RelayAcceptedEffectSettlement;
+
+    let settlement = repositories
+        .settle_control_plane_delivery(&delivery.effect_id)
+        .await
+        .context("persist terminal Control-plane application settlement")?;
+    let state = match settlement {
+        RelayAcceptedEffectSettlement::Applied => RelaySettlementState::Applied,
+        RelayAcceptedEffectSettlement::TenantExpired => RelaySettlementState::TenantExpired,
+        RelayAcceptedEffectSettlement::Pending => {
+            anyhow::bail!("Control-plane application remained pending after durable settlement")
+        }
+    };
+    send_control_plane_settlement(outbound, delivery, state).await
+}
+
+struct PendingRelaySettlement {
+    source_adapter: String,
+    effect_kind: i32,
+    state: Option<RelaySettlementState>,
+    reservations: usize,
+    waiters: Vec<oneshot::Sender<RelaySettlementState>>,
+}
+
+static RELAY_SETTLEMENTS: LazyLock<StdMutex<BTreeMap<String, PendingRelaySettlement>>> =
+    LazyLock::new(|| StdMutex::new(BTreeMap::new()));
+
+fn reserve_relay_settlement(effect_id: &str, source_adapter: &str, effect_kind: i32) -> Result<()> {
+    let mut settlements = RELAY_SETTLEMENTS
+        .lock()
+        .expect("relay settlement registry poisoned");
+    if let Some(pending) = settlements.get_mut(effect_id) {
+        if pending.source_adapter != source_adapter || pending.effect_kind != effect_kind {
+            anyhow::bail!("relay effect identity is already reserved for a different route");
+        }
+        pending.reservations += 1;
+        return Ok(());
+    }
+    settlements.insert(
+        effect_id.to_owned(),
+        PendingRelaySettlement {
+            source_adapter: source_adapter.to_owned(),
+            effect_kind,
+            state: None,
+            reservations: 1,
+            waiters: Vec::new(),
+        },
+    );
+    Ok(())
+}
+
+fn release_relay_settlement(effect_id: &str) {
+    let mut settlements = RELAY_SETTLEMENTS
+        .lock()
+        .expect("relay settlement registry poisoned");
+    let remove = settlements.get_mut(effect_id).is_some_and(|pending| {
+        pending.reservations = pending.reservations.saturating_sub(1);
+        pending.reservations == 0
+    });
+    if remove {
+        settlements.remove(effect_id);
+    }
+}
+
+pub fn cancel_relay_settlement(effect_id: &str) {
+    release_relay_settlement(effect_id);
+}
+
+pub fn record_relay_settlement(settlement: &RelaySettlement) -> Result<()> {
+    let state = RelaySettlementState::try_from(settlement.state)
+        .context("relay settlement carries an unknown terminal state")?;
+    if state == RelaySettlementState::Unspecified {
+        anyhow::bail!("relay settlement carries an unspecified terminal state");
+    }
+    let mut settlements = RELAY_SETTLEMENTS
+        .lock()
+        .expect("relay settlement registry poisoned");
+    let Some(pending) = settlements.get_mut(&settlement.effect_id) else {
+        return Ok(());
+    };
+    if pending.source_adapter != settlement.source_adapter
+        || pending.effect_kind != settlement.effect_kind
+    {
+        anyhow::bail!("relay settlement route conflicts with the reserved source");
+    }
+    pending.state = Some(state);
+    let waiters = std::mem::take(&mut pending.waiters);
+    for waiter in waiters {
+        let _ = waiter.send(state);
+    }
+    if !pending.waiters.is_empty() {
+        unreachable!("relay settlement waiters were drained");
+    }
+    Ok(())
+}
+
+pub async fn await_relay_settlement(effect_id: &str) -> Result<RelaySettlementState> {
+    let receiver = {
+        let mut settlements = RELAY_SETTLEMENTS
+            .lock()
+            .expect("relay settlement registry poisoned");
+        let Some(pending) = settlements.get_mut(effect_id) else {
+            anyhow::bail!("relay effect has no pending settlement reservation");
+        };
+        if let Some(state) = pending.state {
+            drop(settlements);
+            release_relay_settlement(effect_id);
+            return Ok(state);
+        }
+        let (sender, receiver) = oneshot::channel();
+        pending.waiters.push(sender);
+        receiver
+    };
+    let state = receiver
+        .await
+        .context("relay cycle ended before source settlement")?;
+    release_relay_settlement(effect_id);
+    Ok(state)
+}
+
+fn clear_relay_settlements() {
+    RELAY_SETTLEMENTS
+        .lock()
+        .expect("relay settlement registry poisoned")
+        .clear();
+}
+
+struct RelaySettlementCycleGuard;
+
+impl Drop for RelaySettlementCycleGuard {
+    fn drop(&mut self) {
+        clear_relay_settlements();
+    }
+}
+
+fn relay_delivery_message(
+    effect_id: String,
+    source_adapter: &'static str,
+    effect_kind: EntityType,
+    payload: Vec<u8>,
+) -> ConductorRelayMessage {
+    ConductorRelayMessage {
+        entity_type: EntityType::RelayDelivery as i32,
+        payload: RelayDelivery {
+            effect_id,
+            source_adapter: source_adapter.to_owned(),
+            effect_kind: effect_kind as i32,
+            payload,
+        }
+        .encode_to_vec(),
+        tenant_id: None,
+        tenant_slug: None,
+    }
+}
+
+fn tracked_relay_delivery_message(
+    effect_id: String,
+    source_adapter: &'static str,
+    effect_kind: EntityType,
+    payload: Vec<u8>,
+) -> Result<ConductorRelayMessage> {
+    reserve_relay_settlement(&effect_id, source_adapter, effect_kind as i32)?;
+    Ok(relay_delivery_message(
+        effect_id,
+        source_adapter,
+        effect_kind,
+        payload,
+    ))
+}
+
+pub fn signal_effect_id(signal: &sp::Signal) -> Result<String> {
+    Uuid::parse_str(&signal.signal_id).context("Signal carries malformed identity")?;
+    Ok(format!("{SIGNAL_SOURCE_ADAPTER}:{}", signal.signal_id))
+}
+
+pub fn gate_outcome_effect_id(outcome: &sp::GateOutcome) -> Result<String> {
+    Uuid::parse_str(&outcome.workflow_instance_id)
+        .context("GateOutcome carries malformed Workflow instance ID")?;
+    Uuid::parse_str(&outcome.edge_id).context("GateOutcome carries malformed Edge ID")?;
+    Uuid::parse_str(&outcome.signal_id).context("GateOutcome carries malformed Signal ID")?;
+    Ok(format!(
+        "{GATE_OUTCOME_SOURCE_ADAPTER}:{}:{}:{}",
+        outcome.signal_id, outcome.workflow_instance_id, outcome.edge_id
+    ))
+}
+
+fn task_event_effect_id(event: &tc::TaskEvent) -> Result<String> {
+    Uuid::parse_str(&event.task_instance_id)
+        .context("TaskEvent carries malformed Task instance ID")?;
+    Uuid::parse_str(&event.task_id).context("TaskEvent carries malformed Task ID")?;
+    Uuid::parse_str(&event.workflow_instance_id)
+        .context("TaskEvent carries malformed Workflow instance ID")?;
+    Uuid::parse_str(&event.workflow_id).context("TaskEvent carries malformed Workflow ID")?;
+    if let Some(executor_id) = event.executor_id.as_deref() {
+        Uuid::parse_str(executor_id).context("TaskEvent carries malformed Executor ID")?;
+    }
+    let kind = match event.kind.as_ref() {
+        Some(tc::task_event::Kind::Delivered(_)) => "delivered",
+        Some(tc::task_event::Kind::Assigned(_)) => "assigned",
+        Some(tc::task_event::Kind::Started(_)) => "started",
+        Some(tc::task_event::Kind::Completed(_)) => "completed",
+        Some(tc::task_event::Kind::Failed(_)) => "failed",
+        Some(tc::task_event::Kind::Unhealthy(_)) => "unhealthy",
+        None => anyhow::bail!("TaskEvent carries no lifecycle kind"),
+    };
+    Ok(format!(
+        "{TASK_EVENT_SOURCE_ADAPTER}:{}:{kind}:{}",
+        event.task_instance_id,
+        event.executor_id.as_deref().unwrap_or("conductor")
+    ))
+}
+
+pub fn tracked_task_event_delivery_message(
+    event: &tc::TaskEvent,
+) -> Result<(String, ConductorRelayMessage)> {
+    let effect_id = task_event_effect_id(event)?;
+    let message = tracked_relay_delivery_message(
+        effect_id.clone(),
+        TASK_EVENT_SOURCE_ADAPTER,
+        EntityType::TaskEvent,
+        event.encode_to_vec(),
+    )?;
+    Ok((effect_id, message))
+}
+
+#[cfg(test)]
+mod relay_settlement_tests {
+    use super::*;
+
+    static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn every_source_adapter_accepts_applied_and_tenant_expired_before_source_commit() {
+        let _guard = TEST_LOCK.lock().await;
+        clear_relay_settlements();
+        let routes = [
+            (
+                tickr_migrations::definition_repository::WORKFLOW_DEFINITION_SOURCE_ADAPTER,
+                EntityType::SubmitWorkflow,
+            ),
+            (SIGNAL_SOURCE_ADAPTER, EntityType::Signal),
+            (TASK_EVENT_SOURCE_ADAPTER, EntityType::TaskEvent),
+            (GATE_OUTCOME_SOURCE_ADAPTER, EntityType::GateOutcome),
+            (
+                PATCH_REQUEST_SOURCE_ADAPTER,
+                EntityType::PatchWorkflowInstance,
+            ),
+            (COMPACTION_ACK_SOURCE_ADAPTER, EntityType::CompactionAck),
+        ];
+        for (index, (adapter, kind)) in routes.into_iter().enumerate() {
+            let effect_id = format!("{adapter}:settlement-{index}");
+            reserve_relay_settlement(&effect_id, adapter, kind as i32).unwrap();
+            let state = if index % 2 == 0 {
+                RelaySettlementState::Applied
+            } else {
+                RelaySettlementState::TenantExpired
+            };
+            record_relay_settlement(&RelaySettlement {
+                effect_id: effect_id.clone(),
+                source_adapter: adapter.to_owned(),
+                effect_kind: kind as i32,
+                state: state as i32,
+                domain_result: None,
+            })
+            .unwrap();
+            assert_eq!(await_relay_settlement(&effect_id).await.unwrap(), state);
+        }
+    }
+
+    #[tokio::test]
+    async fn cycle_loss_releases_waiter_and_restart_redrives_same_identity() {
+        let _guard = TEST_LOCK.lock().await;
+        clear_relay_settlements();
+        let effect_id = "task-event:restart-stable".to_owned();
+        reserve_relay_settlement(
+            &effect_id,
+            TASK_EVENT_SOURCE_ADAPTER,
+            EntityType::TaskEvent as i32,
+        )
+        .unwrap();
+        let waiting_effect = effect_id.clone();
+        let waiter = tokio::spawn(async move { await_relay_settlement(&waiting_effect).await });
+        tokio::task::yield_now().await;
+        clear_relay_settlements();
+        assert!(waiter.await.unwrap().is_err());
+
+        reserve_relay_settlement(
+            &effect_id,
+            TASK_EVENT_SOURCE_ADAPTER,
+            EntityType::TaskEvent as i32,
+        )
+        .unwrap();
+        reserve_relay_settlement(
+            &effect_id,
+            TASK_EVENT_SOURCE_ADAPTER,
+            EntityType::TaskEvent as i32,
+        )
+        .unwrap();
+        let settlement = RelaySettlement {
+            effect_id: effect_id.clone(),
+            source_adapter: TASK_EVENT_SOURCE_ADAPTER.to_owned(),
+            effect_kind: EntityType::TaskEvent as i32,
+            state: RelaySettlementState::Applied as i32,
+            domain_result: None,
+        };
+        record_relay_settlement(&settlement).unwrap();
+        record_relay_settlement(&settlement).unwrap();
+        assert_eq!(
+            await_relay_settlement(&effect_id).await.unwrap(),
+            RelaySettlementState::Applied
+        );
+        assert_eq!(
+            await_relay_settlement(&effect_id).await.unwrap(),
+            RelaySettlementState::Applied
+        );
+    }
+
+    #[tokio::test]
+    async fn control_plane_acceptance_precedes_terminal_application_settlement() {
+        use sqlx::sqlite::SqlitePoolOptions;
+        use tickr_migrations::backend::RepositoryFactory;
+        use tickr_migrations::{apply_sqlite, sqlite_writer_options, MigrationTarget};
+        use tickr_proto::config::DataPlaneSql;
+
+        let directory = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", directory.path().join("receipt.db").display());
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(sqlite_writer_options(&url, true).unwrap())
+            .await
+            .unwrap();
+        apply_sqlite(MigrationTarget::Conductor, &pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        let repository = RepositoryFactory::new(DataPlaneSql::Sqlite { url })
+            .open_writer()
+            .await
+            .unwrap();
+        let tenant_id = Uuid::new_v4();
+        repository
+            .install_relay_recipient_fence(
+                tenant_id,
+                "accepted-order",
+                "lite-local",
+                Uuid::new_v4(),
+                Utc::now() + chrono::Duration::minutes(5),
+                Some(Utc::now()),
+                Some(tickr_migrations::definition_repository::GuestMutationLifecycle::Active),
+            )
+            .await
+            .unwrap();
+
+        let task_instance_id = Uuid::new_v4();
+        let cancellation = tc::CancelTaskRequest {
+            task_instance_id: task_instance_id.to_string(),
+            ..Default::default()
+        };
+        let delivery = RelayDelivery {
+            effect_id: format!("task-cancellation:{task_instance_id}"),
+            source_adapter: TASK_CANCELLATION_SOURCE_ADAPTER.to_owned(),
+            effect_kind: EntityType::CancelTask as i32,
+            payload: cancellation.encode_to_vec(),
+        };
+        let message = ConductorRelayMessage {
+            entity_type: EntityType::RelayDelivery as i32,
+            payload: delivery.encode_to_vec(),
+            tenant_id: Some(tenant_id.to_string()),
+            tenant_slug: None,
+        };
+        let (tx, mut rx) = mpsc::channel(2);
+        let (_raw, accepted_delivery) = accept_control_plane_delivery(&repository, &tx, message)
+            .await
+            .unwrap();
+        let accepted_delivery = accepted_delivery.unwrap();
+        let accepted = rx.recv().await.unwrap();
+        assert_eq!(accepted.entity_type, EntityType::RelayAccepted as i32);
+        assert!(
+            rx.try_recv().is_err(),
+            "acceptance is not terminal settlement"
+        );
+
+        settle_control_plane_delivery(&repository, &tx, &accepted_delivery)
+            .await
+            .unwrap();
+        let settled = rx.recv().await.unwrap();
+        assert_eq!(settled.entity_type, EntityType::RelaySettlement as i32);
+        let settlement = RelaySettlement::decode(&settled.payload[..]).unwrap();
+        assert_eq!(settlement.state, RelaySettlementState::Applied as i32);
+    }
+}
+
+/// Prevent a durable definition-lookup fault from hot-looping its JetStream
+/// message and exhausting local log storage before an Operator can repair it.
+const LOOKUP_INTEGRITY_RETRY_DELAY: Duration = Duration::from_secs(5);
 const OUTCOME_SWEEP_BATCH: usize = 64;
 const OUTCOME_ELECTION_RETRIES: usize = 8;
 const MESSAGE_ID_HEADER: &str = "Nats-Msg-Id";
@@ -143,6 +754,15 @@ async fn connect_relay_client(
 ) -> Result<ConductorRelayServiceClient<Channel>, RelayEstablishmentError> {
     let mut endpoint = Channel::from_shared(config.endpoint().to_owned())
         .map_err(|_| RelayEstablishmentError::Unavailable)?;
+    let keepalive = config.keepalive();
+    debug_assert_eq!(
+        keepalive.maximum_half_open(),
+        keepalive.interval() + keepalive.timeout()
+    );
+    endpoint = endpoint
+        .http2_keep_alive_interval(keepalive.interval())
+        .keep_alive_timeout(keepalive.timeout())
+        .keep_alive_while_idle(true);
     if config.uses_tls() {
         endpoint = endpoint
             .tls_config(ClientTlsConfig::new().with_webpki_roots())
@@ -160,8 +780,12 @@ async fn connect_relay_client_with_tls(
     config: &ControlPlaneRelayConfig,
     tls: ClientTlsConfig,
 ) -> Result<ConductorRelayServiceClient<Channel>, RelayEstablishmentError> {
+    let keepalive = config.keepalive();
     let endpoint = Channel::from_shared(config.endpoint().to_owned())
         .map_err(|_| RelayEstablishmentError::Unavailable)?
+        .http2_keep_alive_interval(keepalive.interval())
+        .keep_alive_timeout(keepalive.timeout())
+        .keep_alive_while_idle(true)
         .tls_config(tls)
         .map_err(|error| classify_transport_error(error, true))?;
     let channel = endpoint
@@ -192,19 +816,74 @@ where
             .parse()
             .expect("validated Formation profile is gRPC metadata"),
     );
-    client
+    let response = client
         .stream_conductor_relay(request)
         .await
-        .map(tonic::Response::into_inner)
-        .map_err(classify_relay_status)
+        .map_err(classify_relay_status)?;
+    if !response
+        .metadata()
+        .get(RELAY_ADMITTED_METADATA)
+        .is_some_and(|value| value.as_encoded_bytes() == b"true")
+    {
+        return Err(RelayEstablishmentError::Protocol);
+    }
+    Ok(response.into_inner())
 }
-fn relay_handshake(config: &ControlPlaneRelayConfig) -> ConductorRelayMessage {
-    ConductorRelayMessage {
-        entity_type: 0,
-        payload: Vec::new(),
+pub fn authoritative_guest_admission() -> Result<Option<GuestAdmission>> {
+    use tickr_proto::installation::{
+        GUEST_ACTIVE_DEFINITION_LIMIT, GUEST_CONCURRENT_TENANT_INSTANCE_LIMIT,
+        GUEST_CONCURRENT_WORKFLOW_INSTANCE_LIMIT, GUEST_DRAIN_DEADLINE_ENV,
+        GUEST_EXPIRY_OPERATION_ID_ENV, GUEST_LEASE_DEADLINE_ENV,
+    };
+
+    let operation = std::env::var(GUEST_EXPIRY_OPERATION_ID_ENV).ok();
+    let lease = std::env::var(GUEST_LEASE_DEADLINE_ENV).ok();
+    let drain = std::env::var(GUEST_DRAIN_DEADLINE_ENV).ok();
+    let (Some(expiry_operation_id), Some(lease_deadline), Some(drain_deadline)) =
+        (operation, lease, drain)
+    else {
+        if std::env::var_os(GUEST_EXPIRY_OPERATION_ID_ENV).is_some()
+            || std::env::var_os(GUEST_LEASE_DEADLINE_ENV).is_some()
+            || std::env::var_os(GUEST_DRAIN_DEADLINE_ENV).is_some()
+        {
+            anyhow::bail!("Guest admission inputs are incomplete");
+        }
+        return Ok(None);
+    };
+    let operation = Uuid::parse_str(&expiry_operation_id)
+        .context("Guest Expiry operation identity is malformed")?;
+    if operation.is_nil() {
+        anyhow::bail!("Guest Expiry operation identity must not be nil");
+    }
+    let lease = DateTime::parse_from_rfc3339(&lease_deadline)
+        .context("Guest lease deadline is malformed")?
+        .with_timezone(&Utc);
+    let drain = DateTime::parse_from_rfc3339(&drain_deadline)
+        .context("Guest drain deadline is malformed")?
+        .with_timezone(&Utc);
+    if drain - lease != chrono::Duration::minutes(5) {
+        anyhow::bail!("Guest admission deadlines are inconsistent");
+    }
+    Ok(Some(GuestAdmission {
+        expiry_operation_id,
+        lease_deadline,
+        drain_deadline,
+        active_definition_limit: GUEST_ACTIVE_DEFINITION_LIMIT as u32,
+        concurrent_workflow_instance_limit: GUEST_CONCURRENT_WORKFLOW_INSTANCE_LIMIT,
+        concurrent_tenant_instance_limit: GUEST_CONCURRENT_TENANT_INSTANCE_LIMIT,
+    }))
+}
+
+fn relay_handshake(config: &ControlPlaneRelayConfig) -> Result<ConductorRelayMessage> {
+    let handshake = RelayHandshake {
+        guest_admission: authoritative_guest_admission()?,
+    };
+    Ok(ConductorRelayMessage {
+        entity_type: EntityType::RelayHandshake as i32,
+        payload: handshake.encode_to_vec(),
         tenant_id: Some(config.tenant_id().to_owned()),
         tenant_slug: Some(config.tenant_slug().to_owned()),
-    }
+    })
 }
 
 /// Establishes and immediately closes one relay stream so credential replacement
@@ -213,7 +892,7 @@ pub async fn probe_relay_admission(config: ControlPlaneRelayConfig) -> Result<()
     let mut client = connect_relay_client(&config)
         .await
         .context("connecting to the Control-plane relay")?;
-    let handshake = relay_handshake(&config);
+    let handshake = relay_handshake(&config).context("building authoritative relay handshake")?;
     let outbound = futures::stream::once(async move { handshake });
     let stream = establish_relay_stream(&mut client, outbound, &config)
         .await
@@ -345,70 +1024,183 @@ pub async fn send_compaction_ack(payload: &[u8]) -> Result<()> {
         .projection
         .as_ref()
         .expect("decode_envelope guarantees a projection");
+    if envelope.correlation.is_empty() {
+        anyhow::bail!("Compaction acknowledgement carries no correlation");
+    }
     let acknowledgement = build_ack(&projection.id, &envelope.correlation);
+    let effect_id = format!("{COMPACTION_ACK_SOURCE_ADAPTER}:{}", envelope.correlation);
+    let message = tracked_relay_delivery_message(
+        effect_id.clone(),
+        COMPACTION_ACK_SOURCE_ADAPTER,
+        EntityType::CompactionAck,
+        acknowledgement.payload,
+    )?;
     observe_compaction_boundary(CompactionBoundary::BeforeCrossPlaneAcknowledgement);
-    let tx_guard = RELAY_TX.lock().await;
-    let tx = tx_guard
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("Relay channel not initialized"))?;
-    tx.send(acknowledgement)
+    let tx = RELAY_TX
+        .lock()
         .await
-        .map_err(|error| anyhow::anyhow!("send CompactionAck: {error}"))?;
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("Relay channel not initialized"))?;
+    if let Err(error) = tx.send(message).await {
+        cancel_relay_settlement(&effect_id);
+        return Err(anyhow::anyhow!("send CompactionAck: {error}"));
+    }
+    await_relay_settlement(&effect_id)
+        .await
+        .context("await Compaction acknowledgement application")?;
     observe_compaction_boundary(CompactionBoundary::AfterCrossPlaneAcknowledgement);
     Ok(())
 }
 
-/// Register a protobuf workflow definition through the Conductor relay.
+/// Register a protobuf workflow definition through the durable Conductor
+/// delivery driver.
 pub async fn send_workflow_registration(definition: wf::WorkflowDefinition) -> Result<()> {
-    let tx_guard = RELAY_TX.lock().await;
-
-    if let Some(tx) = tx_guard.as_ref() {
-        let workflow_id = definition.id.clone();
-        let workflow_bytes = definition.encode_to_vec();
-
-        // Create the registration message
-        let msg = ConductorRelayMessage {
-            entity_type: EntityType::SubmitWorkflow as i32,
-            payload: workflow_bytes,
-            tenant_id: None,
-            tenant_slug: None,
-        };
-
-        // Send the message through the relay
-        tx.send(msg)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to send workflow registration message: {}", e))?;
-
-        println!(
-            "Sent workflow registration for workflow ID: {}",
-            workflow_id
-        );
-        Ok(())
-    } else {
-        Err(anyhow::anyhow!("Relay channel not initialized"))
-    }
+    forward_workflow_registration_bytes(definition.encode_to_vec()).await
 }
 
-/// Forward an already-bincode-serialized workflow definition over the relay
-/// as a `SubmitWorkflow` envelope. Used by the submission consumer to
-/// avoid round-tripping the workflow definition through `Workflow` on
-/// every cross-plane hand-off.
+/// Forward one already-encoded workflow definition as a generic durable relay
+/// delivery. The selected definition row remains authoritative until a
+/// `RelaySettlement` atomically settles it on the inbound leg.
 pub async fn forward_workflow_registration_bytes(payload: Vec<u8>) -> Result<()> {
-    let tx_guard = RELAY_TX.lock().await;
-    if let Some(tx) = tx_guard.as_ref() {
-        let msg = ConductorRelayMessage {
-            entity_type: EntityType::SubmitWorkflow as i32,
-            payload,
+    let definition = wf::WorkflowDefinition::decode(&payload[..])
+        .context("decode workflow definition before durable relay delivery")?;
+    let workflow_id = Uuid::parse_str(&definition.id)
+        .context("workflow definition carries malformed identity")?;
+    let effect_id = tickr_migrations::definition_repository::workflow_definition_effect_id(
+        workflow_id,
+        definition.version,
+    );
+    let message = relay_delivery_message(
+        effect_id,
+        tickr_migrations::definition_repository::WORKFLOW_DEFINITION_SOURCE_ADAPTER,
+        EntityType::SubmitWorkflow,
+        payload,
+    );
+    let tx = RELAY_TX
+        .lock()
+        .await
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("Relay channel not initialized"))?;
+    tx.send(message)
+        .await
+        .map_err(|error| anyhow::anyhow!("forward durable workflow delivery: {error}"))
+}
+
+fn workflow_pointer_from_effect(effect_id: &str) -> Result<(Uuid, i64)> {
+    let value = effect_id
+        .strip_prefix(tickr_migrations::definition_repository::WORKFLOW_DEFINITION_SOURCE_ADAPTER)
+        .and_then(|value| value.strip_prefix(':'))
+        .ok_or_else(|| anyhow::anyhow!("workflow settlement carries an invalid effect identity"))?;
+    let (workflow_id, version) = value
+        .rsplit_once(':')
+        .ok_or_else(|| anyhow::anyhow!("workflow settlement carries an invalid effect identity"))?;
+    Ok((
+        Uuid::parse_str(workflow_id)
+            .context("workflow settlement carries malformed Workflow ID")?,
+        version
+            .parse::<i64>()
+            .context("workflow settlement carries malformed version")?,
+    ))
+}
+
+async fn apply_relay_settlement(
+    repositories: &tickr_migrations::backend::WriterRepositoryBundle,
+    outbound: &mpsc::Sender<ConductorRelayMessage>,
+    payload: &[u8],
+) -> Result<()> {
+    use tickr_migrations::definition_repository::{
+        DefinitionApplicationResult, WORKFLOW_DEFINITION_SOURCE_ADAPTER,
+    };
+
+    let settlement =
+        RelaySettlement::decode(payload).context("decode terminal relay settlement")?;
+    let state = RelaySettlementState::try_from(settlement.state)
+        .context("relay settlement carries an unknown terminal state")?;
+    if state == RelaySettlementState::Unspecified {
+        anyhow::bail!("relay settlement carries an unspecified terminal state");
+    }
+    match (
+        settlement.source_adapter.as_str(),
+        EntityType::try_from(settlement.effect_kind),
+    ) {
+        (WORKFLOW_DEFINITION_SOURCE_ADAPTER, Ok(EntityType::SubmitWorkflow)) => {
+            let (workflow_id, workflow_version) =
+                workflow_pointer_from_effect(&settlement.effect_id)?;
+            let result = match (
+                state,
+                settlement
+                    .domain_result
+                    .as_ref()
+                    .and_then(|result| result.result.as_ref()),
+            ) {
+                (RelaySettlementState::Applied, None) => DefinitionApplicationResult::Applied,
+                (
+                    RelaySettlementState::Applied,
+                    Some(relay_domain_result::Result::WorkflowSuperseded(result)),
+                ) => DefinitionApplicationResult::Superseded {
+                    current_version: result.current_version,
+                },
+                (RelaySettlementState::TenantExpired, None) => {
+                    DefinitionApplicationResult::TenantExpired
+                }
+                _ => anyhow::bail!("workflow definition settlement carries an invalid result"),
+            };
+            repositories
+                .settle_definition_application(
+                    &settlement.effect_id,
+                    workflow_id,
+                    workflow_version,
+                    result,
+                )
+                .await
+                .context("settle workflow definition source")?;
+        }
+        (SIGNAL_SOURCE_ADAPTER, Ok(EntityType::Signal))
+        | (TASK_EVENT_SOURCE_ADAPTER, Ok(EntityType::TaskEvent))
+        | (GATE_OUTCOME_SOURCE_ADAPTER, Ok(EntityType::GateOutcome))
+        | (PATCH_REQUEST_SOURCE_ADAPTER, Ok(EntityType::PatchWorkflowInstance))
+        | (COMPACTION_ACK_SOURCE_ADAPTER, Ok(EntityType::CompactionAck)) => {
+            if settlement.domain_result.is_some() {
+                anyhow::bail!("relay transport settlement carries an unexpected domain result");
+            }
+            record_relay_settlement(&settlement)?;
+        }
+        _ => anyhow::bail!("relay settlement names an unknown source adapter"),
+    }
+
+    let Some(fence) = repositories
+        .accept_server_delivery(
+            &settlement.effect_id,
+            &settlement.source_adapter,
+            settlement.effect_kind,
+        )
+        .await
+        .context("persist Server delivery acceptance")?
+    else {
+        anyhow::bail!("Server delivery arrived before recipient-fence installation");
+    };
+    let accepted = RelayAccepted {
+        effect_id: settlement.effect_id,
+        source_adapter: settlement.source_adapter,
+        effect_kind: settlement.effect_kind,
+        tenant_slug: Some(fence.tenant_slug),
+        tenant_id: Some(fence.tenant_id.to_string()),
+        formation_profile: Some(fence.formation_profile),
+        expiry_operation_id: Some(fence.expiry_operation_id.to_string()),
+        drain_deadline: Some(fence.drain_deadline.to_rfc3339()),
+        fence_generation: Some(fence.generation),
+    };
+    outbound
+        .send(ConductorRelayMessage {
+            entity_type: EntityType::RelayAccepted as i32,
+            payload: accepted.encode_to_vec(),
             tenant_id: None,
             tenant_slug: None,
-        };
-        tx.send(msg)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to forward SubmitWorkflow payload: {}", e))?;
-        Ok(())
-    } else {
-        Err(anyhow::anyhow!("Relay channel not initialized"))
-    }
+        })
+        .await
+        .context("send durable Server delivery acceptance")
 }
 
 /// Outcome of a saturation-aware `try_send_signal`. `Sent` means the
@@ -428,24 +1220,27 @@ pub enum TrySendOutcome {
 /// HTTP-trigger path continues to use `send_signal` because synchronous
 /// HTTP callers expect a 5xx on saturation rather than NAK semantics.
 pub async fn try_send_signal(signal: &sp::Signal) -> Result<TrySendOutcome> {
-    let tx_guard = RELAY_TX.lock().await;
-    let Some(tx) = tx_guard.as_ref() else {
-        return Err(anyhow::anyhow!("Relay channel not initialized"));
-    };
-
-    let payload = signal.encode_to_vec();
-
-    let msg = ConductorRelayMessage {
-        entity_type: EntityType::Signal as i32,
-        payload,
-        tenant_id: None,
-        tenant_slug: None,
-    };
-
-    match tx.try_send(msg) {
+    let effect_id = signal_effect_id(signal)?;
+    let message = tracked_relay_delivery_message(
+        effect_id.clone(),
+        SIGNAL_SOURCE_ADAPTER,
+        EntityType::Signal,
+        signal.encode_to_vec(),
+    )?;
+    let tx = RELAY_TX
+        .lock()
+        .await
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("Relay channel not initialized"))?;
+    match tx.try_send(message) {
         Ok(()) => Ok(TrySendOutcome::Sent),
-        Err(mpsc::error::TrySendError::Full(_)) => Ok(TrySendOutcome::Saturated),
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            cancel_relay_settlement(&effect_id);
+            Ok(TrySendOutcome::Saturated)
+        }
         Err(mpsc::error::TrySendError::Closed(_)) => {
+            cancel_relay_settlement(&effect_id);
             Err(anyhow::anyhow!("Relay outbound channel closed"))
         }
     }
@@ -454,20 +1249,27 @@ pub async fn try_send_signal(signal: &sp::Signal) -> Result<TrySendOutcome> {
 /// Saturation-aware GateOutcome forward used by durable Event-ingress relay
 /// intents. A full or unavailable relay must preserve source redelivery.
 pub async fn try_send_gate_outcome(outcome: &sp::GateOutcome) -> Result<TrySendOutcome> {
-    let tx_guard = RELAY_TX.lock().await;
-    let Some(tx) = tx_guard.as_ref() else {
-        return Err(anyhow::anyhow!("Relay channel not initialized"));
-    };
-    let msg = ConductorRelayMessage {
-        entity_type: EntityType::GateOutcome as i32,
-        payload: outcome.encode_to_vec(),
-        tenant_id: None,
-        tenant_slug: None,
-    };
-    match tx.try_send(msg) {
+    let effect_id = gate_outcome_effect_id(outcome)?;
+    let message = tracked_relay_delivery_message(
+        effect_id.clone(),
+        GATE_OUTCOME_SOURCE_ADAPTER,
+        EntityType::GateOutcome,
+        outcome.encode_to_vec(),
+    )?;
+    let tx = RELAY_TX
+        .lock()
+        .await
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("Relay channel not initialized"))?;
+    match tx.try_send(message) {
         Ok(()) => Ok(TrySendOutcome::Sent),
-        Err(mpsc::error::TrySendError::Full(_)) => Ok(TrySendOutcome::Saturated),
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            cancel_relay_settlement(&effect_id);
+            Ok(TrySendOutcome::Saturated)
+        }
         Err(mpsc::error::TrySendError::Closed(_)) => {
+            cancel_relay_settlement(&effect_id);
             Err(anyhow::anyhow!("Relay outbound channel closed"))
         }
     }
@@ -479,26 +1281,21 @@ pub async fn try_send_gate_outcome(outcome: &sp::GateOutcome) -> Result<TrySendO
 /// synchronously to the HTTP caller so a relay-disconnect window surfaces as a
 /// 5xx rather than a silently-dropped trigger.
 pub async fn send_signal(signal: &sp::Signal) -> Result<()> {
-    let tx_guard = RELAY_TX.lock().await;
-
-    if let Some(tx) = tx_guard.as_ref() {
-        let payload = signal.encode_to_vec();
-
-        let msg = ConductorRelayMessage {
-            entity_type: EntityType::Signal as i32,
-            payload,
-            tenant_id: None,
-            tenant_slug: None,
-        };
-
-        tx.send(msg)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to send Signal: {}", e))?;
-
-        Ok(())
-    } else {
-        Err(anyhow::anyhow!("Relay channel not initialized"))
-    }
+    let message = relay_delivery_message(
+        signal_effect_id(signal)?,
+        SIGNAL_SOURCE_ADAPTER,
+        EntityType::Signal,
+        signal.encode_to_vec(),
+    );
+    let tx = RELAY_TX
+        .lock()
+        .await
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("Relay channel not initialized"))?;
+    tx.send(message)
+        .await
+        .map_err(|error| anyhow::anyhow!("Failed to send Signal: {error}"))
 }
 
 /// Persist authoritative evidence that a relayed Signal was applied.
@@ -507,11 +1304,55 @@ pub async fn send_signal(signal: &sp::Signal) -> Result<()> {
 /// exists. Activity settlement does not depend on that update affecting a row,
 /// so externally-originated ByTag Cancel roots cannot remain Dispatching when
 /// the legacy projection is absent.
+fn instance_admission_result(
+    applied: &sp::SignalApplied,
+) -> Result<Option<tickr_migrations::activity_repository::InstanceAdmissionResult>> {
+    use tickr_migrations::activity_repository::{
+        InstanceAdmissionRejectionRecord, InstanceAdmissionResult,
+    };
+
+    match (
+        applied.workflow_instance_id.as_deref(),
+        applied.instance_admission_rejection.as_ref(),
+    ) {
+        (None, None) => Ok(None),
+        (Some(workflow_instance_id), None) => Ok(Some(InstanceAdmissionResult::Admitted {
+            workflow_instance_id: Uuid::parse_str(workflow_instance_id)
+                .context("SignalApplied carries malformed Workflow instance identity")?,
+        })),
+        (None, Some(rejection)) => {
+            let reason = sp::InstanceAdmissionRejectionReason::try_from(rejection.reason)
+                .context("SignalApplied carries unknown instance admission rejection")?;
+            if reason == sp::InstanceAdmissionRejectionReason::Unspecified {
+                anyhow::bail!("SignalApplied carries unspecified instance admission rejection");
+            }
+            Ok(Some(InstanceAdmissionResult::Rejected(
+                InstanceAdmissionRejectionRecord {
+                    code: reason.as_str_name().to_owned(),
+                    lease_deadline: rejection.lease_deadline.clone(),
+                    tenant_lifecycle: rejection.tenant_lifecycle.clone(),
+                    workflow_version: rejection.workflow_version,
+                    limit: rejection.limit,
+                },
+            )))
+        }
+        (Some(_), Some(_)) => {
+            anyhow::bail!("SignalApplied carries both admission and rejection")
+        }
+    }
+}
+
 pub async fn persist_signal_applied_evidence(
     repository: &tickr_migrations::backend::WriterRepositoryBundle,
     applied: &sp::SignalApplied,
 ) -> Result<Uuid> {
     let signal_id = Uuid::parse_str(&applied.signal_id)?;
+    if let Some(result) = instance_admission_result(applied)? {
+        let _ = repository
+            .settle_instance_admission(signal_id, &result)
+            .await
+            .with_context(|| format!("persist instance admission for {signal_id}"))?;
+    }
     let _ = crate::signal_cancels::materialize(repository, signal_id, applied.matched_count)
         .await
         .with_context(|| format!("persist SignalApplied materialization for {signal_id}"))?;
@@ -534,21 +1375,21 @@ pub async fn persist_signal_applied_evidence(
 /// the fan-out gracefully (the surviving gate stays dispatched
 /// until a later wakeup retries).
 pub async fn send_gate_outcome(outcome: &sp::GateOutcome) -> Result<()> {
-    let tx_guard = RELAY_TX.lock().await;
-    let Some(tx) = tx_guard.as_ref() else {
-        return Err(anyhow::anyhow!("Relay channel not initialized"));
-    };
-    let payload = outcome.encode_to_vec();
-    let msg = ConductorRelayMessage {
-        entity_type: EntityType::GateOutcome as i32,
-        payload,
-        tenant_id: None,
-        tenant_slug: None,
-    };
-    tx.send(msg)
+    let message = relay_delivery_message(
+        gate_outcome_effect_id(outcome)?,
+        GATE_OUTCOME_SOURCE_ADAPTER,
+        EntityType::GateOutcome,
+        outcome.encode_to_vec(),
+    );
+    let tx = RELAY_TX
+        .lock()
         .await
-        .map_err(|e| anyhow::anyhow!("Failed to send GateOutcome: {}", e))?;
-    Ok(())
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("Relay channel not initialized"))?;
+    tx.send(message)
+        .await
+        .map_err(|error| anyhow::anyhow!("Failed to send GateOutcome: {error}"))
 }
 
 /// Emit a `PatchWorkflowInstance` envelope onto the relay — the conductor→
@@ -559,23 +1400,22 @@ pub async fn send_gate_outcome(outcome: &sp::GateOutcome) -> Result<()> {
 /// can leave the lifecycle row `Validating` for its re-drive loop rather
 /// than losing the send.
 pub async fn send_patch_workflow_instance(envelope: &pp::PatchEnvelope) -> Result<()> {
-    let tx_guard = RELAY_TX.lock().await;
-    let Some(tx) = tx_guard.as_ref() else {
-        return Err(anyhow::anyhow!("Relay channel not initialized"));
-    };
-    // Publish the `tickr.patch` envelope prost-encoded — the server translates
-    // it into its internal patch aggregate at its relay boundary.
-    let payload = envelope.encode_to_vec();
-    let msg = ConductorRelayMessage {
-        entity_type: EntityType::PatchWorkflowInstance as i32,
-        payload,
-        tenant_id: None,
-        tenant_slug: None,
-    };
-    tx.send(msg)
+    Uuid::parse_str(&envelope.patch_key).context("Patch envelope carries malformed Patch key")?;
+    let message = relay_delivery_message(
+        format!("{PATCH_REQUEST_SOURCE_ADAPTER}:{}", envelope.patch_key),
+        PATCH_REQUEST_SOURCE_ADAPTER,
+        EntityType::PatchWorkflowInstance,
+        envelope.encode_to_vec(),
+    );
+    let tx = RELAY_TX
+        .lock()
         .await
-        .map_err(|e| anyhow::anyhow!("Failed to send PatchWorkflowInstance: {}", e))?;
-    Ok(())
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("Relay channel not initialized"))?;
+    tx.send(message)
+        .await
+        .map_err(|error| anyhow::anyhow!("Failed to send PatchWorkflowInstance: {error}"))
 }
 
 /// Get-or-create the durable task-event update stream and its shared pull
@@ -1233,9 +2073,13 @@ fn validate_loop_dispatch_capability(
     tc::validate_loop_capability(capability).map_err(anyhow::Error::new)
 }
 
+/// **only after the publish acknowledgement**, stage the conductor's
+/// `Delivered` TaskEvent in the selected durable TaskEvents role. The shared
+/// TaskEvent source drain owns relay application settlement for this event just
+/// like executor-authored lifecycle events.
 pub async fn publish_dispatch_and_deliver(
     task_dispatch: &dyn TaskDispatchPublisher,
-    relay_tx: &mpsc::Sender<ConductorRelayMessage>,
+    task_events: &dyn TaskEventWriter,
     payload: Vec<u8>,
     task_instance_id: Uuid,
     task_id: Uuid,
@@ -1266,33 +2110,20 @@ pub async fn publish_dispatch_and_deliver(
             tc::task_event::Delivered {},
         )),
     };
-    let bytes = delivered.encode_to_vec();
-    let update_msg = ConductorRelayMessage {
-        entity_type: EntityType::TaskEvent as i32,
-        payload: bytes,
-        tenant_id: None,
-        tenant_slug: None,
-    };
-    relay_tx
-        .send(update_msg)
+    let effect_id = task_event_effect_id(&delivered)?;
+    let encoded = delivered.encode_to_vec();
+    task_events
+        .stage(&effect_id, &encoded)
         .await
-        .map_err(|_| anyhow::anyhow!("relay update channel closed"))?;
-    Ok(())
+        .map_err(anyhow::Error::msg)
 }
 
-/// Drain typed `TaskEvent`s off the durable update queue and forward each onto
-/// the relay, **acking on forward** — the durability boundary is the conductor.
-/// A relay/conductor blip (the relay send fails, or the conductor dies before
-/// ack) leaves the event un-acked, so the work queue redelivers it on recovery
-/// instead of dropping it — a completion can't wedge a run `InProgress`. The
-/// completing task's declared routing variables are enriched onto the event
-/// before forwarding; a lookup-integrity fault NAKs the completion back to
-/// the queue (fail closed), an emitted-but-dropped declared variable
-/// escalates the completion to a conductor-minted terminal task failure
-/// (fail closed), and any other routing-var error forwards the un-enriched
-/// event loudly rather than dropping the completion. The residual
-/// conductor→server relay-hop gap (forwarded ≠ applied) is documented, not
-/// closed.
+/// Drain typed `TaskEvent`s from the selected durable source. Each exact
+/// application identity remains pending until Server returns a terminal
+/// `Applied | TenantExpired` settlement. Relay loss, Conductor restart, or a
+/// crash after settlement but before source completion re-drives the same
+/// identity and bytes; Server-side receipt deduplication prevents a second
+/// lifecycle transition.
 pub async fn drain_task_event_source(
     consumer: Arc<dyn TaskEventConsumer>,
     relay_tx: mpsc::Sender<ConductorRelayMessage>,
@@ -1352,52 +2183,46 @@ pub async fn drain_task_event_source(
             }
         };
 
-        // Re-encode on the published contract (the event may now carry routing
-        // variables) and forward to the conductor relay stream, then ack on
-        // forward.
-        {
-            let payload = task_event.encode_to_vec();
-            {
-                let conductor_msg = ConductorRelayMessage {
-                    entity_type: EntityType::TaskEvent as i32,
-                    payload,
-                    tenant_id: None,
-                    tenant_slug: None,
-                };
-                match relay_tx.send(conductor_msg).await {
-                    Ok(()) => {
-                        // Complete only after relay-channel forwarding.
-                        if let Err(e) = delivery.complete().await {
-                            eprintln!("task-event completion failed: {e} (redelivery converges)");
-                        }
-                        // Fork the detected self-patch into the patch
-                        // pipeline, AFTER the completion forwarded (FIFO: the
-                        // server's Stall arms before any apply envelope).
-                        // `patch_id = node_id` makes the row key
-                        // `UUIDv5(instance, node_id)` — attempt-invariant, so
-                        // a redelivered or retried completion replays the
-                        // same row instead of re-applying. A persist failure
-                        // here leaves the Stall to the server's TTL backstop:
-                        // loud, and the reshape is lost-but-logged.
-                        if let Some(parsed) = pending_self_patch.take() {
-                            projector
-                                .after_forwarded(event_wfi, event_tid, parsed)
-                                .await;
-                        }
-                    }
-                    Err(e) => {
-                        // Relay outbound closed (cycle ending). Do NOT ack — NAK
-                        // so the event stays in the durable queue and redelivers
-                        // on the next cycle; this is the outage-survival path
-                        // that keeps a completion from being lost to a relay blip.
-                        eprintln!(
-                            "Error forwarding task event to conductor: {} (no ack; redelivers)",
-                            e
-                        );
-                        let _ = delivery.retry(None).await;
-                        break;
-                    }
+        let (effect_id, conductor_msg) = match tracked_task_event_delivery_message(&task_event) {
+            Ok(delivery) => delivery,
+            Err(error) => {
+                eprintln!("task-event settlement reservation failed: {error}");
+                let _ = delivery.retry(None).await;
+                continue;
+            }
+        };
+        if let Err(error) = relay_tx.send(conductor_msg).await {
+            cancel_relay_settlement(&effect_id);
+            eprintln!("Error forwarding task event to conductor: {error} (pending; redelivers)");
+            let _ = delivery.retry(None).await;
+            break;
+        }
+        let settlement = tokio::select! {
+            _ = token.cancelled() => {
+                cancel_relay_settlement(&effect_id);
+                Err(anyhow::anyhow!("relay cycle ended before TaskEvent settlement"))
+            }
+            settlement = await_relay_settlement(&effect_id) => settlement,
+        };
+        match settlement {
+            Ok(RelaySettlementState::Applied | RelaySettlementState::TenantExpired) => {
+                if let Err(error) = delivery.complete().await {
+                    eprintln!("task-event completion failed: {error} (redelivery converges)");
                 }
+                if let Some(parsed) = pending_self_patch.take() {
+                    projector
+                        .after_forwarded(event_wfi, event_tid, parsed)
+                        .await;
+                }
+            }
+            Ok(RelaySettlementState::Unspecified) => {
+                eprintln!("task-event received unspecified settlement; preserving source");
+                let _ = delivery.retry(None).await;
+            }
+            Err(error) => {
+                eprintln!("task-event settlement failed: {error} (pending; redelivers)");
+                let _ = delivery.retry(None).await;
+                break;
             }
         }
     }
@@ -2075,12 +2900,14 @@ mod active_reconciliation_tests {
             .state
             .clone();
 
-        let mut last = i64::MIN;
+        let mut last = None;
         for _ in 0..10_000 {
-            let current = pickup_server_time(&pickup).await.expect("NATS clock");
-            assert!(current >= last);
-            last = current;
+            // NATS owns the timestamp, but its wall clock may be corrected
+            // backwards. The contract is server authority and bounded storage,
+            // not a client-inferred monotonic clock.
+            last = Some(pickup_server_time(&pickup).await.expect("NATS clock"));
         }
+        let last = last.expect("clock sample");
 
         let clock = pickup
             .entry(TASK_PICKUP_CLOCK_KEY)
@@ -2443,30 +3270,17 @@ enum CompactionStagingRole {
     Selected(Arc<dyn CompactionStaging>),
 }
 
-async fn rebuild_gate_index_for_reconnect(client: &DispatchGatesClient, tenant: TenantId) {
-    match crate::gate_index_lifecycle::rebuild_from_server(client, tenant).await {
-        Ok(0) => {}
-        Ok(count) => {
-            println!("gate_index rebuild: repopulated {count} dispatched gate(s) from server");
-        }
-        Err(DispatchGatesError::Unauthenticated) => {
-            eprintln!("gate_index rebuild: Control-plane authentication rejected; index degraded to empty");
-        }
-        Err(DispatchGatesError::Forbidden) => {
-            eprintln!("gate_index rebuild: Control-plane Tenant binding rejected; index degraded to empty");
-        }
-        Err(DispatchGatesError::Timeout) => {
-            eprintln!(
-                "gate_index rebuild: Control-plane snapshot timed out; index degraded to empty"
-            );
-        }
-        Err(DispatchGatesError::Unavailable) => {
-            eprintln!("gate_index rebuild: Control-plane snapshot peer unavailable; index degraded to empty");
-        }
-        Err(error) => {
-            eprintln!("gate_index rebuild: {error}; index degraded to empty");
-        }
+async fn rebuild_gate_index_for_reconnect(
+    client: &DispatchGatesClient,
+    tenant: TenantId,
+) -> Result<()> {
+    let count = crate::gate_index_lifecycle::rebuild_from_server(client, tenant)
+        .await
+        .map_err(|error| anyhow::anyhow!("gate-index projection rebuild failed: {error}"))?;
+    if count > 0 {
+        println!("gate_index rebuild: repopulated {count} dispatched gate(s) from Server");
     }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2566,6 +3380,55 @@ pub async fn run_streaming_with_roles(
     .await
 }
 
+async fn install_relay_recipient_fence(
+    repositories: &tickr_migrations::backend::WriterRepositoryBundle,
+    relay_config: &ControlPlaneRelayConfig,
+) -> Result<tickr_migrations::definition_repository::RelayRecipientFence> {
+    use tickr_migrations::definition_repository::GuestMutationLifecycle;
+
+    let guest = authoritative_guest_admission()?;
+    let (expiry_operation_id, drain_deadline, lease_deadline, lifecycle) = match guest {
+        Some(guest) => {
+            let lease_deadline = DateTime::parse_from_rfc3339(&guest.lease_deadline)
+                .context("Guest lease deadline is malformed")?
+                .with_timezone(&Utc);
+            (
+                Uuid::parse_str(&guest.expiry_operation_id)
+                    .context("Guest Expiry operation identity is malformed")?,
+                DateTime::parse_from_rfc3339(&guest.drain_deadline)
+                    .context("Guest drain deadline is malformed")?
+                    .with_timezone(&Utc),
+                Some(lease_deadline),
+                Some(if Utc::now() >= lease_deadline {
+                    GuestMutationLifecycle::Draining
+                } else {
+                    GuestMutationLifecycle::Active
+                }),
+            )
+        }
+        None => (
+            Uuid::nil(),
+            DateTime::parse_from_rfc3339("9999-12-31T23:59:59Z")
+                .expect("recipient-fence sentinel is valid RFC3339")
+                .with_timezone(&Utc),
+            None,
+            None,
+        ),
+    };
+    repositories
+        .install_relay_recipient_fence(
+            Uuid::parse_str(relay_config.tenant_id())
+                .context("relay TenantId is malformed before recipient-fence installation")?,
+            relay_config.tenant_slug(),
+            relay_config.formation_profile(),
+            expiry_operation_id,
+            drain_deadline,
+            lease_deadline,
+            lifecycle,
+        )
+        .await
+        .context("install durable relay recipient fence")
+}
 async fn run_streaming_with_role_selection(
     shutdown_token: CancellationToken,
     relay_config: ControlPlaneRelayConfig,
@@ -2586,13 +3449,25 @@ async fn run_streaming_with_role_selection(
     const STABLE_THRESHOLD: Duration = Duration::from_secs(5);
 
     let mut backoff_ms = INITIAL_BACKOFF_MS;
+    let _recipient_fence =
+        install_relay_recipient_fence(definition_repository.as_ref(), &relay_config).await?;
 
     loop {
         if shutdown_token.is_cancelled() {
             return Ok(());
         }
 
-        rebuild_gate_index_for_reconnect(&gate_snapshot_client, tenant).await;
+        if let Err(error) = rebuild_gate_index_for_reconnect(&gate_snapshot_client, tenant).await {
+            eprintln!(
+                "Conductor relay projection rebuild failed: {error}; retrying in {backoff_ms}ms..."
+            );
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                _ = shutdown_token.cancelled() => return Ok(()),
+            }
+            backoff_ms = (backoff_ms * 2).min(MAX_BACKOFF_MS);
+            continue;
+        }
 
         let started = Instant::now();
         match try_run_streaming(
@@ -2649,6 +3524,8 @@ async fn try_run_streaming(
     task_cancellation: TaskCancellationRoles,
     compaction_staging: CompactionStagingRole,
 ) -> Result<()> {
+    clear_relay_settlements();
+    let _settlement_cycle = RelaySettlementCycleGuard;
     // Connect to NATS
     let nats = async_nats::connect(tickr_proto::config::nats_url()).await?;
     let (task_event_consumer, task_event_writer): (
@@ -2757,7 +3634,8 @@ async fn try_run_streaming(
         cancel_ack_token,
     ));
 
-    let initial_message = relay_handshake(relay_config);
+    let initial_message =
+        relay_handshake(relay_config).context("building authoritative relay handshake")?;
     // Create outbound stream that takes messages from the mpsc channel.
     let outbound = async_stream::stream! {
         let mut rx_stream = tokio_stream::wrappers::ReceiverStream::new(rx);
@@ -2779,6 +3657,16 @@ async fn try_run_streaming(
             while let Some(message) = inbound.next().await {
                 match message {
                     Ok(msg) => {
+                        let (msg, control_plane_delivery) =
+                            accept_control_plane_delivery(
+                                definition_repository.as_ref(),
+                                &tx_for_updates,
+                                msg,
+                            )
+                            .await?;
+                        let Some(msg) = msg else {
+                            continue;
+                        };
                         match EntityType::try_from(msg.entity_type) {
                             Ok(EntityType::TaskQueueItem) => {
                                 // 1. Decode the published dispatch contract and print it
@@ -2843,15 +3731,12 @@ async fn try_run_streaming(
                                     }
 
                                     // 2. Publish the dispatch into the durable
-                                    //    work queue and, only after the publish
-                                    //    ack, emit the conductor's `delivered`
-                                    //    task event — the dispatch hand-off.
-                                    //    `Delivered` now means "durably staged":
-                                    //    the task waits in the substrate for an
-                                    //    executor to pull, surviving a relay blip.
+                                    //    work queue and, only after its publish
+                                    //    acknowledgement, stage `Delivered` in
+                                    //    the selected durable TaskEvents role.
                                     if let Err(e) = publish_dispatch_and_deliver(
                                         task_dispatch_clone.as_ref(),
-                                        &tx_for_updates,
+                                        task_event_writer.as_ref(),
                                         msg.payload.to_vec(),
                                         Uuid::parse_str(&task_queue_item.task_instance_id)?,
                                         Uuid::parse_str(&task_queue_item.task_id)?,
@@ -2866,199 +3751,165 @@ async fn try_run_streaming(
                                 } else {
                                     eprintln!("Failed to deserialize TaskQueueRepoItem");
                                 }
+                                if let Some(delivery) = control_plane_delivery.as_ref() {
+                                    settle_control_plane_delivery(
+                                        definition_repository.as_ref(),
+                                        &tx_for_updates,
+                                        delivery,
+                                    )
+                                    .await?;
+                                }
                             },
                             Ok(EntityType::CancelTask) => {
                                 // The selected TaskCancellation adapter fsync-proves
                                 // the exact request/generation/owner fence before
                                 // owner notification. Failure leaves the request
                                 // recoverable and crosses no source acknowledgement.
-                                if let Err(error) = task_cancellation_clone
+                                task_cancellation_clone
                                     .stage(&msg.payload)
                                     .await
-                                {
-                                    eprintln!(
-                                        "Failed to stage cancellation through selected role: {error}"
-                                    );
+                                    .map_err(anyhow::Error::msg)?;
+                                if let Some(delivery) = control_plane_delivery.as_ref() {
+                                    settle_control_plane_delivery(
+                                        definition_repository.as_ref(),
+                                        &tx_for_updates,
+                                        delivery,
+                                    )
+                                    .await?;
                                 }
                             },
                             Ok(EntityType::Compaction) => {
-                                // Relay receipt only durably stages the exact envelope. The
-                                // drain publishes CompactionAck after archive commit and exact
-                                // read-back; until then the Control plane retains live state.
-                                let staging = compaction_staging_clone.clone();
-                                tokio::spawn(async move {
-                                    match stage_compaction_through_role(
-                                        staging.as_ref(),
+                                // Application is the selected role's durable
+                                // staging boundary. Archive completion remains
+                                // the Compaction domain's separate acknowledgement.
+                                let (workflow_instance_id, state) =
+                                    stage_compaction_through_role(
+                                        compaction_staging_clone.as_ref(),
                                         msg.payload.to_vec(),
                                     )
-                                    .await
-                                    {
-                                        Ok((wfi_id, state)) => {
-                                            println!(
-                                                "Staged compaction job for workflow {} (state={})",
-                                                wfi_id, state
-                                            );
-                                        }
-                                        Err(error) => {
-                                            eprintln!(
-                                                "compaction staging failed: {error:#} (server retains live state and will re-ship)"
-                                            );
-                                        }
-                                    }
-                                });
+                                    .await?;
+                                println!(
+                                    "Staged compaction job for workflow {} (state={})",
+                                    workflow_instance_id, state
+                                );
+                                if let Some(delivery) = control_plane_delivery.as_ref() {
+                                    settle_control_plane_delivery(
+                                        definition_repository.as_ref(),
+                                        &tx_for_updates,
+                                        delivery,
+                                    )
+                                    .await?;
+                                }
                             },
                             Ok(EntityType::CancelPrecondition) => {
-                                // Server has emitted a precondition cleanup
-                                // envelope for a gate that reached a terminal
-                                // non-`Satisfied` state (timer fired or
-                                // sibling cascade invalidated the edge).
-                                // Drop the matching entry from the
-                                // per-instance index. Idempotent on a
-                                // missing entry — duplicate envelopes from
-                                // racing timer-fire / cascade producers are
-                                // absorbed silently.
-                                match tc::CancelPrecondition::decode(&msg.payload[..]) {
-                                    Ok(cancel) => match (
-                                        Uuid::parse_str(&cancel.workflow_instance_id),
-                                        Uuid::parse_str(&cancel.edge_id),
-                                    ) {
-                                        (Ok(workflow_instance_id), Ok(edge_id)) => {
-                                            crate::gate_index_lifecycle::gate_index()
-                                                .unregister(workflow_instance_id, edge_id);
-                                        }
-                                        _ => eprintln!("CancelPrecondition carries invalid UUIDs"),
-                                    },
-                                    Err(e) => {
-                                        eprintln!("Failed to deserialize CancelPrecondition: {}", e);
-                                    }
+                                let cancel = tc::CancelPrecondition::decode(&msg.payload[..])?;
+                                let workflow_instance_id =
+                                    Uuid::parse_str(&cancel.workflow_instance_id)?;
+                                let edge_id = Uuid::parse_str(&cancel.edge_id)?;
+                                crate::gate_index_lifecycle::gate_index()
+                                    .unregister(workflow_instance_id, edge_id);
+                                if let Some(delivery) = control_plane_delivery.as_ref() {
+                                    settle_control_plane_delivery(
+                                        definition_repository.as_ref(),
+                                        &tx_for_updates,
+                                        delivery,
+                                    )
+                                    .await?;
                                 }
                             },
                             Ok(EntityType::DispatchPrecondition) => {
-                                // Server has emitted a precondition envelope
-                                // for a hyperedge gate whose source set just
-                                // grounded. Register the gate in the
-                                // per-instance index so the wakeup translator
-                                // can match a payload-bearing signal against
-                                // it. A bad predicate string is logged and
-                                // dropped — the server's parser validates at
-                                // registration so a parse error here would
-                                // only be reachable through corrupted state.
-                                match tc::DispatchPrecondition::decode(&msg.payload[..]) {
-                                    Ok(precondition) => match (
-                                        Uuid::parse_str(&precondition.workflow_instance_id),
-                                        Uuid::parse_str(&precondition.edge_id),
-                                    ) {
-                                        (Ok(workflow_instance_id), Ok(edge_id)) => {
-                                            let idx = crate::gate_index_lifecycle::gate_index();
-                                            if let Err(e) = idx.register(
-                                                workflow_instance_id,
-                                                edge_id,
-                                                &precondition.signal_name,
-                                                precondition.predicate.as_deref(),
-                                                precondition.captures_spec,
-                                            ) {
-                                                eprintln!(
-                                                    "DispatchPrecondition register failed for ({workflow_instance_id}, {edge_id}): {e}"
-                                                );
-                                            }
-                                        }
-                                        _ => eprintln!("DispatchPrecondition carries invalid UUIDs"),
-                                    },
-                                    Err(e) => {
-                                        eprintln!("Failed to deserialize DispatchPrecondition: {}", e);
-                                    }
+                                let precondition =
+                                    tc::DispatchPrecondition::decode(&msg.payload[..])?;
+                                let workflow_instance_id =
+                                    Uuid::parse_str(&precondition.workflow_instance_id)?;
+                                let edge_id = Uuid::parse_str(&precondition.edge_id)?;
+                                crate::gate_index_lifecycle::gate_index().register(
+                                    workflow_instance_id,
+                                    edge_id,
+                                    &precondition.signal_name,
+                                    precondition.predicate.as_deref(),
+                                    precondition.captures_spec,
+                                )?;
+                                if let Some(delivery) = control_plane_delivery.as_ref() {
+                                    settle_control_plane_delivery(
+                                        definition_repository.as_ref(),
+                                        &tx_for_updates,
+                                        delivery,
+                                    )
+                                    .await?;
                                 }
                             },
+                            Ok(EntityType::RelaySettlement) => {
+                                apply_relay_settlement(
+                                    definition_repository.as_ref(),
+                                    &tx_for_updates,
+                                    &msg.payload,
+                                )
+                                .await?;
+                            },
                             Ok(EntityType::SignalApplied) => {
-                                // Persist authoritative evidence before emitting
-                                // the optional latency hint. A hint failure cannot
-                                // erase or acknowledge durable Signal state.
-                                match sp::SignalApplied::decode(&msg.payload[..]) {
-                                    Ok(applied) => {
-                                        match persist_signal_applied_evidence(
-                                            definition_repository.as_ref(),
-                                            &applied,
-                                        )
-                                        .await
-                                        {
-                                            Ok(signal_id) => signal_applied_notifier
-                                                .notify_bytag_cancel_materialized(signal_id),
-                                            Err(error) => {
-                                                if error.downcast_ref::<uuid::Error>().is_some() {
-                                                    eprintln!(
-                                                        "SignalApplied carries invalid signal_id: {error}"
-                                                    );
-                                                } else {
-                                                    return Err(error);
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Err(error) => {
-                                        eprintln!("Failed to deserialize SignalApplied: {error}");
-                                    }
+                                let applied = sp::SignalApplied::decode(&msg.payload[..])?;
+                                let signal_id = persist_signal_applied_evidence(
+                                    definition_repository.as_ref(),
+                                    &applied,
+                                )
+                                .await?;
+                                signal_applied_notifier
+                                    .notify_bytag_cancel_materialized(signal_id);
+                                if let Some(delivery) = control_plane_delivery.as_ref() {
+                                    settle_control_plane_delivery(
+                                        definition_repository.as_ref(),
+                                        &tx_for_updates,
+                                        delivery,
+                                    )
+                                    .await?;
                                 }
                             },
                             Ok(EntityType::PatchOutcome) => {
-                                // Server-emitted terminal outcome of a relayed
-                                // Patch. Correlate it onto the lifecycle row
-                                // keyed by patch_key; a row that already
-                                // settled absorbs the duplicate silently (the
-                                // re-drive loop can echo outcomes).
-                                match pp::PatchOutcome::decode(&msg.payload[..]) {
-                                    Ok(outcome) => {
-                                        match crate::patch_pipeline::correlate_outcome(&definition_repository, &outcome).await {
-                                            Ok(crate::patch_pipeline::OutcomeCorrelation::Settled) => {
-                                                // Only the winning terminal correlation may
-                                                // mirror the reshaped graph. Duplicate or late
-                                                // outcomes are storage and ctx side-effect-free.
-                                                let applied = matches!(
-                                                    outcome.outcome.as_ref().and_then(|o| o.kind.as_ref()),
-                                                    Some(pp::patch_outcome_kind::Kind::Applied(_))
-                                                );
-                                                if let (true, Some(graph_json), Ok(run_id)) = (
-                                                    applied,
-                                                    &outcome.reshaped_graph_json,
-                                                    uuid::Uuid::parse_str(&outcome.workflow_instance_id),
-                                                ) {
-                                                    if let Err(e) = crate::ctx_graph_mirror::mirror_reshaped_ctx_graph(
-                                                        &nats_clone,
-                                                        run_id,
-                                                        graph_json,
-                                                    )
-                                                    .await
-                                                    {
-                                                        eprintln!(
-                                                            "ctx graph re-mirror on patch apply failed for run {}: {} (mirror stays at prior value)",
-                                                            outcome.workflow_instance_id, e
-                                                        );
-                                                    }
-                                                }
-                                                println!(
-                                                    "PatchOutcome settled patch {} on instance {}",
-                                                    outcome.patch_key, outcome.workflow_instance_id
-                                                );
-                                            }
-                                            Ok(crate::patch_pipeline::OutcomeCorrelation::Absorbed) => {
-                                                println!(
-                                                    "PatchOutcome for patch {} absorbed (row already terminal or unknown)",
-                                                    outcome.patch_key
-                                                );
-                                            }
-                                            Err(e) => {
-                                                // Leave the row unsettled — the
-                                                // re-drive loop re-sends and the
-                                                // server replays the outcome.
+                                let outcome = pp::PatchOutcome::decode(&msg.payload[..])?;
+                                match crate::patch_pipeline::correlate_outcome(
+                                    &definition_repository,
+                                    &outcome,
+                                )
+                                .await?
+                                {
+                                    crate::patch_pipeline::OutcomeCorrelation::Settled => {
+                                        let applied = matches!(
+                                            outcome
+                                                .outcome
+                                                .as_ref()
+                                                .and_then(|outcome| outcome.kind.as_ref()),
+                                            Some(pp::patch_outcome_kind::Kind::Applied(_))
+                                        );
+                                        if let (true, Some(graph_json), Ok(run_id)) = (
+                                            applied,
+                                            &outcome.reshaped_graph_json,
+                                            Uuid::parse_str(&outcome.workflow_instance_id),
+                                        ) {
+                                            if let Err(error) =
+                                                crate::ctx_graph_mirror::mirror_reshaped_ctx_graph(
+                                                    &nats_clone,
+                                                    run_id,
+                                                    graph_json,
+                                                )
+                                                .await
+                                            {
                                                 eprintln!(
-                                                    "PatchOutcome correlation failed for {}: {}",
-                                                    outcome.patch_key, e
+                                                    "ctx graph re-mirror on Patch apply failed for run {}: {}",
+                                                    outcome.workflow_instance_id, error
                                                 );
                                             }
                                         }
                                     }
-                                    Err(e) => {
-                                        eprintln!("Failed to deserialize PatchOutcome: {}", e);
-                                    }
+                                    crate::patch_pipeline::OutcomeCorrelation::Absorbed => {}
+                                }
+                                if let Some(delivery) = control_plane_delivery.as_ref() {
+                                    settle_control_plane_delivery(
+                                        definition_repository.as_ref(),
+                                        &tx_for_updates,
+                                        delivery,
+                                    )
+                                    .await?;
                                 }
                             },
                             Ok(EntityType::LoopControlResponse) => {
@@ -3168,12 +4019,16 @@ pub async fn run_streaming_lite(
     roles: Arc<dyn LiteRelayRoles>,
     readiness: watch::Sender<bool>,
 ) -> Result<()> {
+    let gate_snapshot_client =
+        DispatchGatesClient::from_env(Some(tickr_proto::config::ctrl_http_url()))?
+            .context("Tickr Lite requires the Control-plane gate snapshot client")?;
     run_streaming_lite_at(
         shutdown_token,
         relay_config,
         definition_repository,
         roles,
         readiness,
+        Some(gate_snapshot_client),
     )
     .await
 }
@@ -3184,6 +4039,7 @@ async fn run_streaming_lite_at(
     definition_repository: Arc<tickr_migrations::backend::WriterRepositoryBundle>,
     roles: Arc<dyn LiteRelayRoles>,
     readiness: watch::Sender<bool>,
+    gate_snapshot_client: Option<DispatchGatesClient>,
 ) -> Result<()> {
     use std::time::{Duration, Instant};
 
@@ -3193,9 +4049,29 @@ async fn run_streaming_lite_at(
 
     let mut backoff_ms = INITIAL_BACKOFF_MS;
     readiness.send_replace(false);
+    let _recipient_fence =
+        install_relay_recipient_fence(definition_repository.as_ref(), &relay_config).await?;
+    let tenant = relay_config
+        .tenant_id()
+        .parse::<TenantId>()
+        .context("Tickr Lite relay TenantId is malformed")?;
     loop {
         if shutdown_token.is_cancelled() {
             return Ok(());
+        }
+        if let Some(gate_snapshot_client) = gate_snapshot_client.as_ref() {
+            if let Err(error) = rebuild_gate_index_for_reconnect(gate_snapshot_client, tenant).await
+            {
+                eprintln!(
+                "Tickr Lite relay projection rebuild failed: {error}; retrying in {backoff_ms}ms..."
+            );
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                    _ = shutdown_token.cancelled() => return Ok(()),
+                }
+                backoff_ms = (backoff_ms * 2).min(MAX_BACKOFF_MS);
+                continue;
+            }
         }
         let started = Instant::now();
         match try_run_streaming_lite(
@@ -3210,7 +4086,7 @@ async fn run_streaming_lite_at(
             Ok(()) if shutdown_token.is_cancelled() => return Ok(()),
             Ok(()) => eprintln!("Tickr Lite relay stream ended; reconnecting..."),
             Err(error) => {
-                eprintln!("Tickr Lite relay error: {error}; reconnecting in {backoff_ms}ms...")
+                eprintln!("Tickr Lite relay error: {error:#}; reconnecting in {backoff_ms}ms...")
             }
         }
         if started.elapsed() >= STABLE_THRESHOLD {
@@ -3231,10 +4107,14 @@ async fn try_run_streaming_lite(
     roles: Arc<dyn LiteRelayRoles>,
     readiness: watch::Sender<bool>,
 ) -> Result<()> {
+    clear_relay_settlements();
+    let _settlement_cycle = RelaySettlementCycleGuard;
     let mut client = connect_relay_client(relay_config).await?;
     let (tx, rx) = mpsc::channel::<ConductorRelayMessage>(32);
-    let outbound = tokio_stream::once(relay_handshake(relay_config))
-        .chain(tokio_stream::wrappers::ReceiverStream::new(rx));
+    let handshake =
+        relay_handshake(relay_config).context("building authoritative relay handshake")?;
+    let outbound =
+        tokio_stream::once(handshake).chain(tokio_stream::wrappers::ReceiverStream::new(rx));
     let mut inbound = establish_relay_stream(&mut client, outbound, relay_config).await?;
 
     init_relay_tx(tx.clone()).await;
@@ -3247,6 +4127,15 @@ async fn try_run_streaming_lite(
         result = async {
             while let Some(message) = inbound.next().await {
                 let message = message?;
+                let (message, control_plane_delivery) = accept_control_plane_delivery(
+                    definition_repository.as_ref(),
+                    &tx,
+                    message,
+                )
+                .await?;
+                let Some(message) = message else {
+                    continue;
+                };
                 match EntityType::try_from(message.entity_type) {
                     Ok(EntityType::TaskQueueItem) => {
                         let dispatch = tc::TaskDispatch::decode(&message.payload[..])?;
@@ -3291,41 +4180,82 @@ async fn try_run_streaming_lite(
                         }).await.map_err(|error| anyhow::anyhow!(
                             "send local Delivered event: {error}"
                         ))?;
+                        if let Some(delivery) = control_plane_delivery.as_ref() {
+                            settle_control_plane_delivery(
+                                definition_repository.as_ref(),
+                                &tx,
+                                delivery,
+                            )
+                            .await?;
+                        }
                     }
                     Ok(EntityType::CancelTask) => {
                         roles.stage_task_cancellation(&message.payload).await?;
+                        if let Some(delivery) = control_plane_delivery.as_ref() {
+                            settle_control_plane_delivery(
+                                definition_repository.as_ref(),
+                                &tx,
+                                delivery,
+                            )
+                            .await?;
+                        }
                     }
                     Ok(EntityType::Compaction) => {
                         roles.stage_compaction(&message.payload).await?;
+                        if let Some(delivery) = control_plane_delivery.as_ref() {
+                            settle_control_plane_delivery(
+                                definition_repository.as_ref(),
+                                &tx,
+                                delivery,
+                            )
+                            .await?;
+                        }
                     }
                     Ok(EntityType::CancelPrecondition) => {
-                        if let Ok(cancel) = tc::CancelPrecondition::decode(&message.payload[..]) {
-                            if let (Ok(workflow_instance_id), Ok(edge_id)) = (
-                                Uuid::parse_str(&cancel.workflow_instance_id),
-                                Uuid::parse_str(&cancel.edge_id),
-                            ) {
-                                crate::gate_index_lifecycle::gate_index()
-                                    .unregister(workflow_instance_id, edge_id);
-                            }
+                        let cancel = tc::CancelPrecondition::decode(&message.payload[..])?;
+                        let workflow_instance_id =
+                            Uuid::parse_str(&cancel.workflow_instance_id)?;
+                        let edge_id = Uuid::parse_str(&cancel.edge_id)?;
+                        crate::gate_index_lifecycle::gate_index()
+                            .unregister(workflow_instance_id, edge_id);
+                        if let Some(delivery) = control_plane_delivery.as_ref() {
+                            settle_control_plane_delivery(
+                                definition_repository.as_ref(),
+                                &tx,
+                                delivery,
+                            )
+                            .await?;
                         }
                     }
                     Ok(EntityType::DispatchPrecondition) => {
-                        if let Ok(precondition) =
-                            tc::DispatchPrecondition::decode(&message.payload[..])
-                        {
-                            if let (Ok(workflow_instance_id), Ok(edge_id)) = (
-                                Uuid::parse_str(&precondition.workflow_instance_id),
-                                Uuid::parse_str(&precondition.edge_id),
-                            ) {
-                                crate::gate_index_lifecycle::gate_index().register(
-                                    workflow_instance_id,
-                                    edge_id,
-                                    &precondition.signal_name,
-                                    precondition.predicate.as_deref(),
-                                    precondition.captures_spec,
-                                )?;
-                            }
+                        let precondition =
+                            tc::DispatchPrecondition::decode(&message.payload[..])?;
+                        let workflow_instance_id =
+                            Uuid::parse_str(&precondition.workflow_instance_id)?;
+                        let edge_id = Uuid::parse_str(&precondition.edge_id)?;
+                        crate::gate_index_lifecycle::gate_index().register(
+                            workflow_instance_id,
+                            edge_id,
+                            &precondition.signal_name,
+                            precondition.predicate.as_deref(),
+                            precondition.captures_spec,
+                        )?;
+                        if let Some(delivery) = control_plane_delivery.as_ref() {
+                            settle_control_plane_delivery(
+                                definition_repository.as_ref(),
+                                &tx,
+                                delivery,
+                            )
+                            .await?;
                         }
+                    }
+                    Ok(EntityType::RelaySettlement) => {
+                        apply_relay_settlement(
+                            definition_repository.as_ref(),
+                            &tx,
+                            &message.payload,
+                        )
+                        .await?;
                     }
                     Ok(EntityType::SignalApplied) => {
                         let applied = sp::SignalApplied::decode(&message.payload[..])?;
@@ -3335,6 +4265,14 @@ async fn try_run_streaming_lite(
                         )
                         .await?;
                         roles.signal_applied(signal_id);
+                        if let Some(delivery) = control_plane_delivery.as_ref() {
+                            settle_control_plane_delivery(
+                                definition_repository.as_ref(),
+                                &tx,
+                                delivery,
+                            )
+                            .await?;
+                        }
                     }
                     Ok(EntityType::PatchOutcome) => {
                         let outcome = pp::PatchOutcome::decode(&message.payload[..])?;
@@ -3343,6 +4281,14 @@ async fn try_run_streaming_lite(
                             &outcome,
                         )
                         .await?;
+                        if let Some(delivery) = control_plane_delivery.as_ref() {
+                            settle_control_plane_delivery(
+                                definition_repository.as_ref(),
+                                &tx,
+                                delivery,
+                            )
+                            .await?;
+                        }
                     }
                     Ok(EntityType::LoopControlResponse) => {
                         match settle_loop_control_response(&message.payload) {
@@ -3506,9 +4452,14 @@ mod relay_security_tests {
                 }
                 drop(response_tx);
             });
-            Ok(Response::new(Box::pin(
-                tokio_stream::wrappers::ReceiverStream::new(response_rx),
-            )))
+            let stream: RelayStream =
+                Box::pin(tokio_stream::wrappers::ReceiverStream::new(response_rx));
+            let mut response = Response::new(stream);
+            response.metadata_mut().insert(
+                RELAY_ADMITTED_METADATA,
+                "true".parse().expect("static test metadata is valid"),
+            );
+            Ok(response)
         }
     }
 
@@ -3555,7 +4506,11 @@ mod relay_security_tests {
                 .await
                 .map_err(|_| Status::unavailable("relay origin unavailable"))?;
             let response = client.stream_conductor_relay(upstream_request).await?;
-            Ok(Response::new(Box::pin(response.into_inner())))
+            let metadata = response.metadata().clone();
+            let stream: RelayStream = Box::pin(response.into_inner());
+            let mut response = Response::new(stream);
+            *response.metadata_mut() = metadata;
+            Ok(response)
         }
     }
 
@@ -4351,7 +5306,7 @@ mod lite_relay_tests {
     }
 
     struct RelayEnvironment {
-        previous: [(&'static str, Option<OsString>); 5],
+        previous: [(&'static str, Option<OsString>); 9],
     }
 
     impl RelayEnvironment {
@@ -4373,12 +5328,28 @@ mod lite_relay_tests {
                     ("TICKR_TENANT_SLUG", std::env::var_os("TICKR_TENANT_SLUG")),
                     ("TICKR_TENANT_ID", std::env::var_os("TICKR_TENANT_ID")),
                     (
+                        "TICKR_FORMATION_PROFILE",
+                        std::env::var_os("TICKR_FORMATION_PROFILE"),
+                    ),
+                    (
                         "TICKR_CONTROL_PLANE_BEARER_TOKEN",
                         std::env::var_os("TICKR_CONTROL_PLANE_BEARER_TOKEN"),
                     ),
                     (
                         "TICKR_ALLOW_INSECURE_CONTROL_PLANE_LOOPBACK",
                         std::env::var_os("TICKR_ALLOW_INSECURE_CONTROL_PLANE_LOOPBACK"),
+                    ),
+                    (
+                        "TICKR_RELAY_KEEPALIVE_INTERVAL_SECONDS",
+                        std::env::var_os("TICKR_RELAY_KEEPALIVE_INTERVAL_SECONDS"),
+                    ),
+                    (
+                        "TICKR_RELAY_KEEPALIVE_TIMEOUT_SECONDS",
+                        std::env::var_os("TICKR_RELAY_KEEPALIVE_TIMEOUT_SECONDS"),
+                    ),
+                    (
+                        "TICKR_RELAY_MAX_HALF_OPEN_SECONDS",
+                        std::env::var_os("TICKR_RELAY_MAX_HALF_OPEN_SECONDS"),
                     ),
                 ],
             };
@@ -4388,6 +5359,7 @@ mod lite_relay_tests {
                 "TICKR_TENANT_ID",
                 TenantId::from_slug(tenant_slug).to_string(),
             );
+            std::env::set_var("TICKR_FORMATION_PROFILE", "lite-local");
             match bearer {
                 Some(bearer) => {
                     std::env::set_var("TICKR_CONTROL_PLANE_BEARER_TOKEN", bearer);
@@ -4395,6 +5367,9 @@ mod lite_relay_tests {
                 None => std::env::remove_var("TICKR_CONTROL_PLANE_BEARER_TOKEN"),
             }
             std::env::set_var("TICKR_ALLOW_INSECURE_CONTROL_PLANE_LOOPBACK", "true");
+            std::env::set_var("TICKR_RELAY_KEEPALIVE_INTERVAL_SECONDS", "1");
+            std::env::set_var("TICKR_RELAY_KEEPALIVE_TIMEOUT_SECONDS", "1");
+            std::env::set_var("TICKR_RELAY_MAX_HALF_OPEN_SECONDS", "2");
             environment
         }
     }
@@ -4417,6 +5392,7 @@ mod lite_relay_tests {
         connections: Arc<AtomicUsize>,
         outage: CancellationToken,
         message: Option<ConductorRelayMessage>,
+        admitted: bool,
     }
 
     #[tonic::async_trait]
@@ -4440,7 +5416,15 @@ mod lite_relay_tests {
                 outage.cancelled().await;
                 drop(tx);
             });
-            Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+            let stream: RelayStream = Box::pin(ReceiverStream::new(rx));
+            let mut response = Response::new(stream);
+            if self.admitted {
+                response.metadata_mut().insert(
+                    RELAY_ADMITTED_METADATA,
+                    "true".parse().expect("static test metadata is valid"),
+                );
+            }
+            Ok(response)
         }
     }
 
@@ -4493,6 +5477,7 @@ mod lite_relay_tests {
         address: std::net::SocketAddr,
         connections: Arc<AtomicUsize>,
         outage: CancellationToken,
+        admitted: bool,
         message: Option<ConductorRelayMessage>,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
@@ -4501,6 +5486,7 @@ mod lite_relay_tests {
                     connections,
                     outage,
                     message,
+                    admitted,
                 }))
                 .serve(address)
                 .await
@@ -4539,7 +5525,7 @@ mod lite_relay_tests {
         assert!(config.authorization().is_none());
         assert_eq!(config.tenant_slug(), slug);
         assert_eq!(config.tenant_id(), TenantId::from_slug(slug).to_string());
-        let handshake = relay_handshake(&config);
+        let handshake = relay_handshake(&config).unwrap();
         assert_eq!(handshake.tenant_slug.as_deref(), Some(slug));
         assert_eq!(handshake.tenant_id.as_deref(), Some(config.tenant_id()));
     }
@@ -4557,6 +5543,7 @@ mod lite_relay_tests {
             address,
             Arc::clone(&connections),
             CancellationToken::new(),
+            true,
             None,
         )
         .await;
@@ -4564,7 +5551,7 @@ mod lite_relay_tests {
             RelayEnvironment::set(&format!("http://{address}"), "configured-relay-tenant");
         let relay_config = ControlPlaneRelayConfig::from_env().unwrap();
         assert!(relay_config.authorization_is_sensitive());
-        let handshake = relay_handshake(&relay_config);
+        let handshake = relay_handshake(&relay_config).unwrap();
         assert_eq!(
             handshake.tenant_slug.as_deref(),
             Some("configured-relay-tenant")
@@ -4576,16 +5563,66 @@ mod lite_relay_tests {
         let (_directory, repository) = definition_repository().await;
         let shutdown = CancellationToken::new();
         let (readiness_tx, mut readiness) = watch::channel(false);
-        let relay = tokio::spawn(run_streaming_lite(
+        let relay = tokio::spawn(run_streaming_lite_at(
             shutdown.clone(),
             relay_config,
             repository,
             Arc::new(NoopRoles),
             readiness_tx,
+            None,
         ));
 
         await_connections(&connections, 1).await;
         await_readiness(&mut readiness, true).await;
+        shutdown.cancel();
+        relay.await.unwrap().unwrap();
+        assert!(!*readiness.borrow());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn lite_relay_readiness_waits_for_frontend_admission_proof() {
+        let _lock = ENVIRONMENT_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = probe.local_addr().unwrap();
+        drop(probe);
+        let connections = Arc::new(AtomicUsize::new(0));
+        let server = start_relay(
+            address,
+            Arc::clone(&connections),
+            CancellationToken::new(),
+            false,
+            None,
+        )
+        .await;
+        let _environment =
+            RelayEnvironment::set(&format!("http://{address}"), "unadmitted-relay-tenant");
+        let relay_config = ControlPlaneRelayConfig::from_env().unwrap();
+        let (_directory, repository) = definition_repository().await;
+        let shutdown = CancellationToken::new();
+        let (readiness_tx, mut readiness) = watch::channel(false);
+        let relay = tokio::spawn(run_streaming_lite_at(
+            shutdown.clone(),
+            relay_config,
+            repository,
+            Arc::new(NoopRoles),
+            readiness_tx,
+            None,
+        ));
+
+        await_connections(&connections, 1).await;
+        let opened = tokio::time::timeout(
+            Duration::from_millis(500),
+            readiness.wait_for(|ready| *ready),
+        )
+        .await;
+        assert!(
+            opened.is_err(),
+            "transport establishment without Frontend admission proof opened readiness"
+        );
+        drop(opened);
         shutdown.cancel();
         relay.await.unwrap().unwrap();
         assert!(!*readiness.borrow());
@@ -4604,6 +5641,7 @@ mod lite_relay_tests {
             address,
             Arc::clone(&connections),
             first_outage.clone(),
+            true,
             None,
         )
         .await;
@@ -4620,6 +5658,7 @@ mod lite_relay_tests {
             repository,
             Arc::new(NoopRoles),
             readiness_tx,
+            None,
         ));
 
         await_connections(&connections, 1).await;
@@ -4636,6 +5675,7 @@ mod lite_relay_tests {
             address,
             Arc::clone(&connections),
             CancellationToken::new(),
+            true,
             None,
         )
         .await;
@@ -4671,9 +5711,15 @@ mod lite_relay_tests {
             loop_execution_context: None,
             loop_capability: None,
         };
-        let message = ConductorRelayMessage {
-            entity_type: EntityType::TaskQueueItem as i32,
+        let delivery = RelayDelivery {
+            effect_id: format!("task-dispatch:{}", dispatch.task_instance_id),
+            source_adapter: TASK_DISPATCH_SOURCE_ADAPTER.to_owned(),
+            effect_kind: EntityType::TaskQueueItem as i32,
             payload: dispatch.encode_to_vec(),
+        };
+        let message = ConductorRelayMessage {
+            entity_type: EntityType::RelayDelivery as i32,
+            payload: delivery.encode_to_vec(),
             tenant_id: None,
             tenant_slug: None,
         };
@@ -4687,6 +5733,7 @@ mod lite_relay_tests {
             address,
             Arc::clone(&connections),
             outage.clone(),
+            true,
             Some(message),
         )
         .await;
@@ -4708,6 +5755,7 @@ mod lite_relay_tests {
             Arc::clone(&repository),
             Arc::new(NoopRoles),
             readiness_tx,
+            None,
         ));
 
         await_connections(&connections, 1).await;
@@ -4739,7 +5787,14 @@ mod lite_relay_tests {
         drop(socket);
         let connections = Arc::new(AtomicUsize::new(0));
         let outage = CancellationToken::new();
-        let server = start_relay(address, Arc::clone(&connections), outage.clone(), None).await;
+        let server = start_relay(
+            address,
+            Arc::clone(&connections),
+            outage.clone(),
+            true,
+            None,
+        )
+        .await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         let config =
             ControlPlaneRelayConfig::new(&format!("http://{address}"), TEST_BEARER_TOKEN, true)

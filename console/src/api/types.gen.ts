@@ -706,6 +706,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/workflows/{workflow_id}/activate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Activate Workflow
+         * @description Public API contract.
+         */
+        post: operations["activate_workflow_handler"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/workflows/{workflow_id}/deactivate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Deactivate Workflow
+         * @description Public API contract.
+         */
+        post: operations["deactivate_workflow_handler"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/workflows/{workflow_id}/instances/{workflow_instance_id}/tasks/{task_instance_id}/logs": {
         parameters: {
             query?: never;
@@ -1111,6 +1151,20 @@ export interface components {
             workflow_version: number;
         } | {
             /** @enum {string} */
+            kind: "workflow_active";
+            /** Format: uuid */
+            workflow_id: string;
+            /** Format: int64 */
+            workflow_version: number;
+        } | {
+            /** @enum {string} */
+            kind: "workflow_inactive";
+            /** Format: uuid */
+            workflow_id: string;
+            /** Format: int64 */
+            workflow_version: number;
+        } | {
+            /** @enum {string} */
             kind: "workflow_instance_created";
             /** Format: uuid */
             originating_signal_id?: string | null;
@@ -1452,7 +1506,7 @@ export interface components {
          * @description Public API contract.
          * @enum {string}
          */
-        EventType: "CreateWorkflowInstance" | "CancelWorkflowInstance" | "WorkflowSubmitted" | "WorkflowInstanceCreated" | "WorkflowTriggered" | "WorkflowCompleted" | "WorkflowFailed" | "WorkflowCancelled" | "WorkflowInstancePatched" | "TaskInstanceCreated" | "TaskQueued" | "TaskDelivered" | "TaskAssigned" | "TaskStarted" | "TaskCompleted" | "TaskFailed" | "TaskParked" | "TaskCancelled" | "GateDispatched" | "GateOutcome" | "GateTimeoutFired" | "LoopActivated" | "LoopIterationAdvanced" | "LoopEntryCoalesced" | "LoopSucceeded" | "LoopFailed" | "LoopExhausted" | "LoopCancelled" | "LoopControlIgnored";
+        EventType: "CreateWorkflowInstance" | "CancelWorkflowInstance" | "WorkflowSubmitted" | "WorkflowActive" | "WorkflowInactive" | "WorkflowInstanceCreated" | "WorkflowTriggered" | "WorkflowCompleted" | "WorkflowFailed" | "WorkflowCancelled" | "WorkflowInstancePatched" | "TaskInstanceCreated" | "TaskQueued" | "TaskDelivered" | "TaskAssigned" | "TaskStarted" | "TaskCompleted" | "TaskFailed" | "TaskParked" | "TaskCancelled" | "GateDispatched" | "GateOutcome" | "GateTimeoutFired" | "LoopActivated" | "LoopIterationAdvanced" | "LoopEntryCoalesced" | "LoopSucceeded" | "LoopFailed" | "LoopExhausted" | "LoopCancelled" | "LoopControlIgnored";
         /**
          * @description Public API contract.
          * @enum {string}
@@ -1511,6 +1565,11 @@ export interface components {
             note?: string | null;
             target?: null | components["schemas"]["CancelTargetBody"];
         };
+        /**
+         * @description Public API contract.
+         * @enum {string}
+         */
+        GuestLifecycleResponse: "active" | "draining" | "fenced" | "expired";
         /**
          * @description Public API contract.
          * @enum {string}
@@ -1786,6 +1845,8 @@ export interface components {
             task_instance_id: string;
             turn_id: string;
         };
+        /** @enum {string} */
+        MutationAdmissionResponse: "allowed" | "closed";
         NormalizedEvent: {
             facts: components["schemas"]["EventFacts"];
             references: components["schemas"]["EventReference"][];
@@ -2057,10 +2118,17 @@ export interface components {
             marker_present: boolean;
         };
         TaskLogsDocument: components["schemas"]["TaskLogs"] | components["schemas"]["TaskLogBatchResponse"];
-        /** @description Public API contract. */
         TenantInfo: {
+            /** Format: date-time */
+            drain_deadline?: string | null;
+            guest_frontend_url?: string | null;
             id: string;
+            /** Format: date-time */
+            lease_deadline?: string | null;
+            lifecycle?: null | components["schemas"]["GuestLifecycleResponse"];
+            mutation_admission: components["schemas"]["MutationAdmissionResponse"];
             slug: string;
+            tier?: string | null;
             /** Format: int64 */
             workflow_count: number;
         };
@@ -2159,6 +2227,7 @@ export interface components {
             /** @description Public API contract. */
             namespace: string;
             slug: string;
+            status: components["schemas"]["WorkflowDefinitionStatus"];
             trigger: components["schemas"]["Trigger"];
             /** Format: int64 */
             version?: number | null;
@@ -2168,6 +2237,8 @@ export interface components {
          * @enum {string}
          */
         WorkflowBuildStatus: "Building" | "Ready" | "BuildFailed";
+        /** @enum {string} */
+        WorkflowDefinitionStatus: "Active" | "Inactive";
         /** @description Public API contract. */
         WorkflowDetail: {
             available_versions: components["schemas"]["AvailableVersion"][];
@@ -2205,6 +2276,24 @@ export interface components {
         WorkflowInstanceIdentityRef: {
             code: string;
             id: string;
+        };
+        WorkflowStatusApplication: {
+            /** @enum {string} */
+            kind: "Applied";
+        } | {
+            /** Format: int64 */
+            current_version: number;
+            /** @enum {string} */
+            kind: "Superseded";
+        };
+        WorkflowStatusResponse: {
+            application: components["schemas"]["WorkflowStatusApplication"];
+            created: boolean;
+            effect_id: string;
+            status: components["schemas"]["WorkflowDefinitionStatus"];
+            workflow_id: string;
+            /** Format: int64 */
+            workflow_version: number;
         };
     };
     responses: never;
@@ -3872,6 +3961,120 @@ export interface operations {
             };
             /** @description Public API contract. */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    activate_workflow_handler: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                workflow_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Public API contract. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkflowStatusResponse"];
+                };
+            };
+            /** @description Public API contract. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Public API contract. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Public API contract. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Public API contract. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Public API contract. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deactivate_workflow_handler: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                workflow_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Public API contract. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkflowStatusResponse"];
+                };
+            };
+            /** @description Public API contract. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Public API contract. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Public API contract. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Public API contract. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Public API contract. */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

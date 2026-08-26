@@ -46,6 +46,7 @@ use tickr_migrations::signal_repository::SignalCapturesInput;
 use tickr_proto::archive::{ArchiveProjection, CompactionEnvelope};
 use tickr_proto::instance::{SnapshotTaskInstance, TriggerProvenanceView};
 use tickr_proto::runnable as rp;
+use tickr_proto::{EntityType, RelayDelivery, RelaySettlement, RelaySettlementState};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -334,7 +335,22 @@ async fn start_postgres_with_migrations() -> Option<(common::DbGuard, sqlx::PgPo
 async fn install_compaction_ack_sink() {
     let (tx, mut rx) = tokio::sync::mpsc::channel(64);
     tickr_conductor::relay::init_relay_tx(tx).await;
-    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    tokio::spawn(async move {
+        while let Some(message) = rx.recv().await {
+            assert_eq!(message.entity_type, EntityType::RelayDelivery as i32);
+            let delivery =
+                RelayDelivery::decode(message.payload.as_slice()).expect("decode RelayDelivery");
+            assert_eq!(delivery.effect_kind, EntityType::CompactionAck as i32);
+            tickr_conductor::relay::record_relay_settlement(&RelaySettlement {
+                effect_id: delivery.effect_id,
+                source_adapter: delivery.source_adapter,
+                effect_kind: delivery.effect_kind,
+                state: RelaySettlementState::Applied as i32,
+                domain_result: None,
+            })
+            .expect("settle Compaction acknowledgement application");
+        }
+    });
 }
 
 /// Poll until the archive holds the workflow_instance row or the deadline

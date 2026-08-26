@@ -13,6 +13,76 @@ message ConductorRelayMessage {
   // ignore it until admission explicitly consumes the additive field.
   optional string tenant_slug = 4;
 }
+// Generic durable-delivery wrapper. The sending-side driver assigns the stable
+// identity and source-adapter key; transport and receiving dispatch remain
+// independent of the effect payload.
+message RelayDelivery {
+  string effect_id = 1;
+  string source_adapter = 2;
+  EntityType effect_kind = 3;
+  bytes payload = 4;
+}
+
+// Terminal application acknowledgement emitted only after the receiving
+// authority durably applies the effect or derives expiry from its installed
+// recipient fence.
+message RelaySettlement {
+  string effect_id = 1;
+  string source_adapter = 2;
+  EntityType effect_kind = 3;
+  RelaySettlementState state = 4;
+  optional RelayDomainResult domain_result = 5;
+}
+
+enum RelaySettlementState {
+  RELAY_SETTLEMENT_STATE_UNSPECIFIED = 0;
+  RELAY_SETTLEMENT_STATE_APPLIED = 1;
+  RELAY_SETTLEMENT_STATE_TENANT_EXPIRED = 2;
+}
+
+// Typed terminal domain results remain separate from transport settlement.
+// New result families are additive oneof members.
+message RelayDomainResult {
+  oneof result {
+    WorkflowSuperseded workflow_superseded = 1;
+  }
+}
+
+message WorkflowSuperseded {
+  int64 current_version = 1;
+}
+
+// Server-originated delivery acceptance. This proves the Conductor durably
+// recorded the effect identity under its recipient fence; it is not application
+// completion for the original domain effect.
+message RelayAccepted {
+  string effect_id = 1;
+  string source_adapter = 2;
+  EntityType effect_kind = 3;
+  optional string tenant_slug = 4;
+  optional string tenant_id = 5;
+  optional string formation_profile = 6;
+  optional string expiry_operation_id = 7;
+  optional string drain_deadline = 8;
+  optional int64 fence_generation = 9;
+}
+
+// The first relay frame installs the authority-supplied Guest admission
+// projection before any definition or instance effect can reach Server.
+message RelayHandshake {
+  optional GuestAdmission guest_admission = 1;
+}
+
+
+message GuestAdmission {
+  string expiry_operation_id = 1;
+  string lease_deadline = 2;
+  string drain_deadline = 3;
+  uint32 active_definition_limit = 4;
+  uint32 concurrent_workflow_instance_limit = 5;
+  uint32 concurrent_tenant_instance_limit = 6;
+}
+
 
 // Stable public relay discriminator. Removed values are reserved permanently;
 // numbers must never be reused.
@@ -38,6 +108,10 @@ enum EntityType {
   CANCEL_TASK_ACK = 17;
   LOOP_CONTROL_REQUEST = 18;
   LOOP_CONTROL_RESPONSE = 19;
+  RELAY_DELIVERY = 20;
+  RELAY_SETTLEMENT = 21;
+  RELAY_ACCEPTED = 22;
+  RELAY_HANDSHAKE = 23;
 }
 
 // The public bidirectional Conductor-relay stream. Its package,

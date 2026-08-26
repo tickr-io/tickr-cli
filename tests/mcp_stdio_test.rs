@@ -38,7 +38,10 @@ use tickr_proto::installation::{
     InstallationBootstrap, InstallationCredential, TenantTier, TickrLiteCompatibility,
     INSTALLATION_BOOTSTRAP_SCHEMA_VERSION,
 };
-use tickr_proto::{signal as sp, task as tc, workflow as wf, ConductorRelayMessage, EntityType};
+use tickr_proto::{
+    signal as sp, task as tc, workflow as wf, ConductorRelayMessage, EntityType, RelayDelivery,
+    RelaySettlement, RelaySettlementState,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
@@ -3630,6 +3633,7 @@ async fn cancel_workflow_instance_never_retries_ambiguous_transport_or_timeout()
 }
 
 const TRACER_TIMEOUT: Duration = Duration::from_secs(240);
+const TRACER_STATE_TIMEOUT: Duration = Duration::from_secs(60);
 const TRACER_CONTROL_PLANE_TOKEN: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const TRACER_LOG_SEQUENCE: &str = "mcp-tracer:first\nmcp-tracer:second\n";
 
@@ -3709,27 +3713,34 @@ fn tracer_dispatch(run: &TracerRunProjection, task_name: &str) -> ConductorRelay
         .iter()
         .find(|task| task.definition.name == task_name)
         .expect("tracer Task definition");
+    let payload = tc::TaskDispatch {
+        task_instance_id: task.instance_id.clone(),
+        task_id: task.definition.id.clone(),
+        workflow_instance_id: run.instance_id.clone(),
+        workflow_id: run.workflow_id.clone(),
+        name: task.definition.name.clone(),
+        task_type: task.definition.task_type,
+        nix_expression_path: task.definition.nix_expression_path.clone(),
+        nix_args: task.definition.nix_args.clone(),
+        outputs: task.definition.outputs.clone(),
+        inputs: task.definition.inputs.clone(),
+        secrets: task.definition.secrets.clone(),
+        tenant_id: String::new(),
+        originating_signal_id: Some(run.signal_id.clone()),
+        gate_signal_ids: Default::default(),
+        gate_signal_ids_ambient: Vec::new(),
+        active_loop_targets: Vec::new(),
+        loop_execution_context: None,
+        loop_capability: None,
+    }
+    .encode_to_vec();
     ConductorRelayMessage {
-        entity_type: EntityType::TaskQueueItem as i32,
-        payload: tc::TaskDispatch {
-            task_instance_id: task.instance_id.clone(),
-            task_id: task.definition.id.clone(),
-            workflow_instance_id: run.instance_id.clone(),
-            workflow_id: run.workflow_id.clone(),
-            name: task.definition.name.clone(),
-            task_type: task.definition.task_type,
-            nix_expression_path: task.definition.nix_expression_path.clone(),
-            nix_args: task.definition.nix_args.clone(),
-            outputs: task.definition.outputs.clone(),
-            inputs: task.definition.inputs.clone(),
-            secrets: task.definition.secrets.clone(),
-            tenant_id: String::new(),
-            originating_signal_id: Some(run.signal_id.clone()),
-            gate_signal_ids: Default::default(),
-            gate_signal_ids_ambient: Vec::new(),
-            active_loop_targets: Vec::new(),
-            loop_execution_context: None,
-            loop_capability: None,
+        entity_type: EntityType::RelayDelivery as i32,
+        payload: RelayDelivery {
+            effect_id: format!("task-dispatch:{}", task.instance_id),
+            source_adapter: "task-dispatch".to_owned(),
+            effect_kind: EntityType::TaskQueueItem as i32,
+            payload,
         }
         .encode_to_vec(),
         tenant_id: None,
@@ -3787,22 +3798,30 @@ fn materialize_tracer_trigger(
 fn handle_tracer_relay_message(state: &TracerControlState, encoded: &[u8]) -> VecDeque<Bytes> {
     let message =
         ConductorRelayMessage::decode(encoded).expect("decode tracer Conductor relay message");
+    let entity_type = EntityType::try_from(message.entity_type).expect("tracer relay entity type");
+    if entity_type != EntityType::RelayDelivery {
+        return VecDeque::new();
+    }
+
+    let delivery = RelayDelivery::decode(message.payload.as_slice()).expect("decode RelayDelivery");
+    let effect_kind =
+        EntityType::try_from(delivery.effect_kind).expect("tracer delivery effect kind");
     let mut model = state.model.lock().expect("tracer Control-plane state");
-    match EntityType::try_from(message.entity_type).expect("tracer relay entity type") {
+    let mut outbound = match effect_kind {
         EntityType::SubmitWorkflow => {
             model.workflow = Some(
-                wf::WorkflowDefinition::decode(message.payload.as_slice())
+                wf::WorkflowDefinition::decode(delivery.payload.as_slice())
                     .expect("decode published tracer Workflow"),
             );
-            if let Some(signal) = model.pending_trigger.take() {
-                materialize_tracer_trigger(&mut model, signal)
-            } else {
-                VecDeque::new()
-            }
+            model
+                .pending_trigger
+                .take()
+                .map(|signal| materialize_tracer_trigger(&mut model, signal))
+                .unwrap_or_default()
         }
         EntityType::Signal => {
             let signal =
-                sp::Signal::decode(message.payload.as_slice()).expect("decode tracer Signal");
+                sp::Signal::decode(delivery.payload.as_slice()).expect("decode tracer Signal");
             match signal.variant.as_ref() {
                 Some(sp::signal::Variant::Trigger(_)) => {
                     materialize_tracer_trigger(&mut model, signal)
@@ -3826,8 +3845,14 @@ fn handle_tracer_relay_message(state: &TracerControlState, encoded: &[u8]) -> Ve
                         loop_execution_context: None,
                     };
                     VecDeque::from([tracer_grpc_frame(ConductorRelayMessage {
-                        entity_type: EntityType::CancelTask as i32,
-                        payload: cancellation.encode_to_vec(),
+                        entity_type: EntityType::RelayDelivery as i32,
+                        payload: RelayDelivery {
+                            effect_id: format!("task-cancellation:{}", task.instance_id),
+                            source_adapter: "task-cancellation".to_owned(),
+                            effect_kind: EntityType::CancelTask as i32,
+                            payload: cancellation.encode_to_vec(),
+                        }
+                        .encode_to_vec(),
                         tenant_id: None,
                         tenant_slug: None,
                     })])
@@ -3836,8 +3861,8 @@ fn handle_tracer_relay_message(state: &TracerControlState, encoded: &[u8]) -> Ve
             }
         }
         EntityType::TaskEvent => {
-            let event =
-                tc::TaskEvent::decode(message.payload.as_slice()).expect("decode tracer TaskEvent");
+            let event = tc::TaskEvent::decode(delivery.payload.as_slice())
+                .expect("decode tracer TaskEvent");
             let Some(run) = model.run.as_mut() else {
                 return VecDeque::new();
             };
@@ -3882,7 +3907,21 @@ fn handle_tracer_relay_message(state: &TracerControlState, encoded: &[u8]) -> Ve
             }
         }
         _ => VecDeque::new(),
-    }
+    };
+    outbound.push_front(tracer_grpc_frame(ConductorRelayMessage {
+        entity_type: EntityType::RelaySettlement as i32,
+        payload: RelaySettlement {
+            effect_id: delivery.effect_id,
+            source_adapter: delivery.source_adapter,
+            effect_kind: delivery.effect_kind,
+            state: RelaySettlementState::Applied as i32,
+            domain_result: None,
+        }
+        .encode_to_vec(),
+        tenant_id: None,
+        tenant_slug: None,
+    }));
+    outbound
 }
 
 async fn accept_tracer_relay(
@@ -3936,6 +3975,7 @@ async fn accept_tracer_relay(
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "application/grpc")
+        .header("x-tickr-relay-admitted", "true")
         .body(Body::from_stream(outbound))
         .expect("build tracer relay response")
 }
@@ -4089,6 +4129,10 @@ impl TracerFormation {
                 post(accept_tracer_relay),
             )
             .route(
+                "/api/internal/dispatched-gates",
+                get(|| async { Json(Vec::<Value>::new()) }),
+            )
+            .route(
                 "/api/internal/events",
                 get(|| async { Json(Vec::<Value>::new()) }),
             )
@@ -4195,6 +4239,9 @@ impl TracerFormation {
                 TRACER_CONTROL_PLANE_TOKEN,
             )
             .env("TICKR_ALLOW_INSECURE_CONTROL_PLANE_LOOPBACK", "true")
+            .env("TICKR_RELAY_KEEPALIVE_INTERVAL_SECONDS", "1")
+            .env("TICKR_RELAY_KEEPALIVE_TIMEOUT_SECONDS", "1")
+            .env("TICKR_RELAY_MAX_HALF_OPEN_SECONDS", "2")
             .env("TICKR_LOG_BATCH_INTERVAL_MS", "10")
             .env("TICKR_LOG_FLUSH_DEADLINE_MS", "5000")
             .stdin(Stdio::null())
@@ -4447,6 +4494,10 @@ impl AllNatsTracerFormation {
                 post(accept_tracer_relay),
             )
             .route(
+                "/api/internal/dispatched-gates",
+                get(|| async { Json(Vec::<Value>::new()) }),
+            )
+            .route(
                 "/api/internal/events",
                 get(|| async { Json(Vec::<Value>::new()) }),
             )
@@ -4527,7 +4578,16 @@ impl AllNatsTracerFormation {
                     .await
                     .ok()
                     .is_some_and(|response| response.status() == StatusCode::OK);
-                if api_ready && relay_connected.load(Ordering::Acquire) {
+                let command_bus_ready =
+                    match client.get(format!("{endpoint}/api/health")).send().await {
+                        Ok(response) if response.status() == StatusCode::OK => response
+                            .json::<Value>()
+                            .await
+                            .ok()
+                            .is_some_and(|report| report["conductor"]["status"] == "healthy"),
+                        _ => false,
+                    };
+                if api_ready && command_bus_ready && relay_connected.load(Ordering::Acquire) {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -4587,6 +4647,9 @@ fn configure_all_nats_tracer_process(
             TRACER_CONTROL_PLANE_TOKEN,
         )
         .env("TICKR_ALLOW_INSECURE_CONTROL_PLANE_LOOPBACK", "true")
+        .env("TICKR_RELAY_KEEPALIVE_INTERVAL_SECONDS", "1")
+        .env("TICKR_RELAY_KEEPALIVE_TIMEOUT_SECONDS", "1")
+        .env("TICKR_RELAY_MAX_HALF_OPEN_SECONDS", "2")
         .env("TICKR_LOG_STORAGE_ENDPOINT", object_storage_url)
         .env("TICKR_LOG_STORAGE_BUCKET", "tickr-logs")
         .env("TICKR_LOG_STORAGE_ACCESS_KEY_ID", "minioadmin")
@@ -4728,10 +4791,11 @@ async fn await_direct_http_state(
     endpoint: &str,
     path: &str,
     description: &str,
+    deadline: Duration,
     predicate: impl Fn(&Value) -> bool,
 ) -> Value {
     let mut last_observation = None;
-    match timeout(TRACER_TIMEOUT, async {
+    match timeout(deadline, async {
         loop {
             if let Ok(response) = client.get(format!("{endpoint}{path}")).send().await {
                 if response.status() == StatusCode::OK {
@@ -4879,6 +4943,7 @@ async fn run_mcp_tracer(mut formation: impl TracerFormationHarness) {
         formation.endpoint(),
         "/api/workflows?limit=10",
         "registered Workflow build readiness",
+        TRACER_TIMEOUT,
         |value| {
             rows(value).iter().any(|row| {
                 row["id"] == workflow_id && row["build_status"].as_str() == Some("Ready")
@@ -4920,6 +4985,7 @@ async fn run_mcp_tracer(mut formation: impl TracerFormationHarness) {
         formation.endpoint(),
         &direct_instances_path,
         "triggered Workflow instance",
+        TRACER_STATE_TIMEOUT,
         |value| !rows(value).is_empty(),
     )
     .await;
@@ -4951,6 +5017,7 @@ async fn run_mcp_tracer(mut formation: impl TracerFormationHarness) {
         formation.endpoint(),
         &direct_tasks_path,
         "completed Log Task and cancellable later Task",
+        TRACER_STATE_TIMEOUT,
         |value| {
             let rows = rows(value);
             rows.iter().any(|row| {
@@ -5011,6 +5078,7 @@ async fn run_mcp_tracer(mut formation: impl TracerFormationHarness) {
         formation.endpoint(),
         &direct_logs_path,
         "terminal bounded Log page",
+        TRACER_STATE_TIMEOUT,
         |value| {
             let text = rows(&value["batches"])
                 .iter()
@@ -5066,6 +5134,7 @@ async fn run_mcp_tracer(mut formation: impl TracerFormationHarness) {
         formation.endpoint(),
         &direct_detail_path,
         "canonical Workflow-instance cancellation",
+        TRACER_STATE_TIMEOUT,
         |value| value["state"].as_str() == Some("Cancelled"),
     )
     .await;
