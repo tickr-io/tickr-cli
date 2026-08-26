@@ -10,6 +10,8 @@ const TENANT_VISIBLE = [
   'CreateWorkflowInstance',
   'CancelWorkflowInstance',
   'WorkflowSubmitted',
+  'WorkflowActive',
+  'WorkflowInactive',
   'WorkflowInstanceCreated',
   'WorkflowTriggered',
   'WorkflowCompleted',
