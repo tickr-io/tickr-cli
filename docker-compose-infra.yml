@@ -24,6 +24,10 @@ services:
 
   nats:
     image: nats:2.14.3@sha256:67ac7866d010e8d83302dd30332eeae1a2b7a8ee051155e2eb5a5485b720cd4b
+    # JetStream's configured 1G memory-store ceiling needs process/index headroom.
+    # Recover from an OOM/crash without turning a persistent fault into an unbounded loop.
+    mem_limit: 2g
+    restart: "on-failure:5"
     command: ["-c", "/etc/nats/nats-server.conf"]
     ports:
       - "127.0.0.1:4222:4222"
