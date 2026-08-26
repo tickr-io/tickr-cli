@@ -247,25 +247,23 @@ impl LocalLogStagingStream {
     /// Append and sync an Accepted Log record. The returned success is the
     /// acceptance boundary: retrying the same identity and digest is a lookup.
     pub fn accept(&mut self, submission: LogRecordSubmission) -> Result<AcceptOutcome> {
-        let mut prospective = self.state.clone();
-        let outcome = prospective.apply_accepted(submission.clone())?;
+        let outcome = self.state.validate_accepted(&submission)?;
         if outcome == AcceptOutcome::AlreadyAccepted {
             return Ok(outcome);
         }
-        self.append_frame(&JournalFrame::Accepted(submission))?;
-        self.state = prospective;
+        self.append_frame(&JournalFrame::Accepted(submission.clone()))?;
+        self.state.apply_accepted(submission)?;
         Ok(AcceptOutcome::Accepted)
     }
 
     /// Durably cover telemetry discarded before acceptance.
     pub fn declare_pre_acceptance_gap(&mut self, gap: PreAcceptanceGap) -> Result<GapOutcome> {
-        let mut prospective = self.state.clone();
-        let outcome = prospective.apply_gap(gap.clone())?;
+        let outcome = self.state.validate_gap(&gap)?;
         if outcome == GapOutcome::AlreadyDeclared {
             return Ok(outcome);
         }
-        self.append_frame(&JournalFrame::PreAcceptanceGap(gap))?;
-        self.state = prospective;
+        self.append_frame(&JournalFrame::PreAcceptanceGap(gap.clone()))?;
+        self.state.apply_gap(gap)?;
         Ok(GapOutcome::Declared)
     }
 
@@ -273,13 +271,12 @@ impl LocalLogStagingStream {
     /// and all pre-acceptance loss has been covered by a durable gap.
     pub fn finish_cleanly(&mut self, exit: LogExit) -> Result<TerminalOutcome> {
         let terminal = LogTerminal::EndOfStream { exit };
-        let mut prospective = self.state.clone();
-        let outcome = prospective.apply_terminal(terminal.clone())?;
+        let outcome = self.state.validate_terminal(&terminal)?;
         if outcome == TerminalOutcome::AlreadyRecorded {
             return Ok(outcome);
         }
-        self.append_frame(&JournalFrame::Terminal(terminal))?;
-        self.state = prospective;
+        self.append_frame(&JournalFrame::Terminal(terminal.clone()))?;
+        self.state.apply_terminal(terminal)?;
         Ok(TerminalOutcome::Recorded)
     }
 
@@ -292,10 +289,9 @@ impl LocalLogStagingStream {
         let terminal = LogTerminal::AbnormalClosure {
             committed_frontier: self.state.committed_frontier(),
         };
-        let mut prospective = self.state.clone();
-        prospective.apply_terminal(terminal.clone())?;
-        self.append_frame(&JournalFrame::Terminal(terminal))?;
-        self.state = prospective;
+        self.state.validate_terminal(&terminal)?;
+        self.append_frame(&JournalFrame::Terminal(terminal.clone()))?;
+        self.state.apply_terminal(terminal)?;
         Ok(TerminalOutcome::Recorded)
     }
 

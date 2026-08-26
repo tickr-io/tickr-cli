@@ -32,7 +32,7 @@ use crate::{
 };
 
 pub const REDIS_LOG_STAGING_PROTOCOL: ProtocolIdentity =
-    ProtocolIdentity::new("tickr.log-staging.redis-accepted-stream", 1);
+    ProtocolIdentity::new("tickr.log-staging.redis-accepted-stream", 2);
 
 const DEFAULT_MAX_RECORD_BYTES: usize = 1024 * 1024;
 const DEFAULT_SOFT_LIMIT_BYTES: u64 = 192 * 1024 * 1024;
@@ -42,20 +42,22 @@ const STATE_ACCOUNTED_BYTES: u64 = 256;
 const REDIS_LOG_STAGING_COMMANDS: &[&str] = &[
     "DEL", "EVAL", "GET", "HDEL", "HGET", "HGETALL", "HINCRBY", "HMGET", "HSET", "SET", "WAITAOF",
 ];
-const LOG_STAGING_SCRIPT_NAME: &str = "log-staging-v1";
+const LOG_STAGING_SCRIPT_NAME: &str = "log-staging-v2";
 const LOG_STAGING_SCRIPT_SHA256: &str =
-    "7d48a98b3c17035d169ded41fc50dece33444d0a2580869f90a89482a6ece5b9";
+    "5fef211b1e73f0833ffc68117c80259c954fd81383d345a151143514d600cc20";
 
 const LOG_STAGING_SCRIPT: &str = r#"local operation = ARGV[1]
 local operation_identity = ARGV[2]
 local operation_fingerprint = ARGV[3]
-local expected_state = ARGV[4]
-local next_state = ARGV[5]
+local expected_head = ARGV[4]
+local next_head = ARGV[5]
 local expected_metrics = ARGV[6]
 local next_metrics = ARGV[7]
 local stream_identity = ARGV[8]
 local stream_document = ARGV[9]
 local hard_limit = tonumber(ARGV[10])
+local record_field = ARGV[11]
+local record_payload = ARGV[12]
 
 local metric_fields = {
     'used_bytes',
@@ -101,12 +103,16 @@ if prior then
         or redis.call('HGET', KEYS[6], stream_identity) ~= stream_document then
         return state('accounting')
     end
+    if operation == 'accept'
+        and redis.call('HGET', KEYS[7], record_field) ~= record_payload then
+        return state('accounting')
+    end
     return state('replayed')
 end
 
-local current_state = redis.call('GET', KEYS[1]) or ''
+local current_head = redis.call('GET', KEYS[1]) or ''
 local current_metrics = redis.call('HGET', KEYS[3], stream_identity) or ''
-if current_state ~= expected_state then
+if current_head ~= expected_head then
     return state('stale')
 end
 if current_metrics ~= expected_metrics then
@@ -119,10 +125,10 @@ if current_metrics ~= '' then
 end
 
 if operation == 'purge' then
-    if current_state == '' or not old then
+    if current_head == '' or not old then
         return state('ineligible')
     end
-    local document = cjson.decode(current_state)
+    local document = cjson.decode(current_head)
     if not document.seal or not document.archive_commit then
         return state('ineligible')
     end
@@ -135,7 +141,7 @@ if operation == 'purge' then
             return state('accounting')
         end
     end
-    redis.call('DEL', KEYS[1], KEYS[2])
+    redis.call('DEL', KEYS[1], KEYS[2], KEYS[7])
     redis.call('HDEL', KEYS[3], stream_identity)
     redis.call('HDEL', KEYS[6], stream_identity)
     for _, field in ipairs(metric_fields) do
@@ -145,14 +151,36 @@ if operation == 'purge' then
     return state('purged')
 end
 
-if next_state == '' or next_metrics == '' then
+if next_head == '' or next_metrics == '' then
     return state('accounting')
 end
 local new = cjson.decode(next_metrics)
-if tonumber(new.used_bytes) ~= string.len(next_state) + 256 then
+local old_used = old and tonumber(old.used_bytes) or 0
+local old_accepted = old and tonumber(old.accepted_records) or 0
+local old_head_charge = current_head == '' and 0 or string.len(current_head) + 256
+local record_charge = 0
+if operation == 'accept' then
+    local existing = redis.call('HGET', KEYS[7], record_field)
+    if existing then
+        if existing == record_payload then
+            return state('replayed')
+        end
+        return state('conflict')
+    end
+    if record_field == '' or record_payload == '' then
+        return state('accounting')
+    end
+    record_charge = string.len(record_field) + string.len(record_payload)
+    if tonumber(new.accepted_records) ~= old_accepted + 1 then
+        return state('accounting')
+    end
+elseif tonumber(new.accepted_records) ~= old_accepted then
     return state('accounting')
 end
-local old_used = old and tonumber(old.used_bytes) or 0
+local expected_used = old_used - old_head_charge + string.len(next_head) + 256 + record_charge
+if tonumber(new.used_bytes) ~= expected_used then
+    return state('accounting')
+end
 local projected = number_field(KEYS[4], 'used_bytes') - old_used + tonumber(new.used_bytes)
 if projected > hard_limit then
     return state('fenced')
@@ -164,7 +192,10 @@ for _, field in ipairs(metric_fields) do
     end
 end
 
-redis.call('SET', KEYS[1], next_state)
+redis.call('SET', KEYS[1], next_head)
+if operation == 'accept' then
+    redis.call('HSET', KEYS[7], record_field, record_payload)
+end
 redis.call('HSET', KEYS[2], operation_identity, operation_fingerprint)
 redis.call('HSET', KEYS[6], stream_identity, stream_document)
 redis.call('HSET', KEYS[3], stream_identity, next_metrics)
@@ -215,6 +246,7 @@ impl RedisLogStagingConfig {
 #[derive(Clone)]
 struct RedisLogStagingKeys {
     stream: String,
+    records: String,
     operations: String,
     stream_metrics: String,
     quota: String,
@@ -232,6 +264,7 @@ impl RedisLogStagingKeys {
         let prefix = format!("tickr:{{{namespace}}}:log-staging");
         Ok(Self {
             stream: format!("{prefix}:streams:{stream_identity}"),
+            records: format!("{prefix}:records:{stream_identity}"),
             operations: format!("{prefix}:operations:{stream_identity}"),
             stream_metrics: format!("{prefix}:stream-metrics"),
             quota: format!("{prefix}:quota"),
@@ -331,7 +364,6 @@ struct VerifiedArchiveCommit {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct StoredLogStream {
     identity: LogStreamIdentity,
-    accepted_records: Vec<AcceptedLogRecord>,
     declared_gaps: Vec<PreAcceptanceGap>,
     committed_frontier: Option<u64>,
     terminal: Option<LogTerminal>,
@@ -343,7 +375,6 @@ impl StoredLogStream {
     fn empty(identity: LogStreamIdentity) -> Self {
         Self {
             identity,
-            accepted_records: Vec::new(),
             declared_gaps: Vec::new(),
             committed_frontier: None,
             terminal: None,
@@ -352,21 +383,12 @@ impl StoredLogStream {
         }
     }
 
-    fn from_state(state: &LogStreamState) -> Self {
-        Self {
-            identity: state.identity().clone(),
-            accepted_records: state.accepted_records(),
-            declared_gaps: state.declared_gaps(),
-            committed_frontier: state.committed_frontier(),
-            terminal: state.terminal().cloned(),
-            seal: None,
-            archive_commit: None,
-        }
-    }
-
-    fn state(&self) -> Result<LogStreamState, RedisLogStagingError> {
+    fn state(
+        &self,
+        accepted_records: &[AcceptedLogRecord],
+    ) -> Result<LogStreamState, RedisLogStagingError> {
         let mut state = LogStreamState::new(self.identity.clone());
-        for record in &self.accepted_records {
+        for record in accepted_records {
             state
                 .apply_accepted(LogRecordSubmission {
                     identity: record.identity.clone(),
@@ -404,13 +426,6 @@ impl StoredLogStream {
         }
         Ok(state)
     }
-
-    fn with_state(&self, state: &LogStreamState) -> Self {
-        let mut stored = Self::from_state(state);
-        stored.seal = self.seal.clone();
-        stored.archive_commit = self.archive_commit.clone();
-        stored
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -425,14 +440,19 @@ struct StoredMetrics {
 }
 
 impl StoredMetrics {
-    fn for_encoded(stored: &StoredLogStream, encoded_len: usize) -> Self {
+    fn for_parts(
+        stored: &StoredLogStream,
+        encoded_head_len: usize,
+        accepted_records: u64,
+        accepted_record_bytes: u64,
+    ) -> Self {
         Self {
-            used_bytes: STATE_ACCOUNTED_BYTES.saturating_add(encoded_len as u64),
-            accepted_records: stored.accepted_records.len() as u64,
+            used_bytes: STATE_ACCOUNTED_BYTES
+                .saturating_add(encoded_head_len as u64)
+                .saturating_add(accepted_record_bytes),
+            accepted_records,
             declared_gaps: stored.declared_gaps.len() as u64,
-            frontiers: u64::from(
-                !stored.accepted_records.is_empty() || !stored.declared_gaps.is_empty(),
-            ),
+            frontiers: u64::from(accepted_records > 0 || !stored.declared_gaps.is_empty()),
             terminal_records: u64::from(stored.terminal.is_some()),
             sealed_streams: u64::from(stored.seal.is_some()),
             archive_commits: u64::from(stored.archive_commit.is_some()),
@@ -472,6 +492,7 @@ pub struct RedisLogStagingStream {
     capability: Arc<dyn RedisLogStagingCapability>,
     stored: StoredLogStream,
     state: LogStreamState,
+    metrics: StoredMetrics,
     persisted: bool,
     purged: bool,
 }
@@ -520,6 +541,7 @@ impl RedisLogStagingStream {
             capability,
             stored,
             state,
+            metrics: StoredMetrics::default(),
             persisted: false,
             purged: false,
         };
@@ -554,21 +576,53 @@ impl RedisLogStagingStream {
         {
             return Err(RedisLogStagingError::InvalidOperation);
         }
-        self.reload().await?;
-        let mut prospective = self.state.clone();
-        let outcome = prospective
-            .apply_accepted(submission.clone())
+        let outcome = self
+            .state
+            .validate_accepted(&submission)
             .map_err(|_| RedisLogStagingError::IdentityConflict)?;
-        let next = self.stored.with_state(&prospective);
+        if outcome == AcceptOutcome::AlreadyAccepted {
+            return Ok(outcome);
+        }
+        let mut next = self.stored.clone();
+        next.committed_frontier = self
+            .state
+            .frontier_after_accepted(submission.identity.sequence);
         let operation_identity = format!("accept:{}", submission.identity.sequence);
         let stable_payload =
             serde_json::to_vec(&submission).map_err(|_| RedisLogStagingError::InvalidOperation)?;
-        let status = self
-            .commit_state(operation_identity, stable_payload, next)
+        let record = AcceptedLogRecord {
+            identity: submission.identity.clone(),
+            content_digest: submission.content_digest.clone(),
+            bytes: submission.bytes.clone(),
+        };
+        let record_field = submission.identity.sequence.to_string();
+        let record_payload =
+            serde_json::to_vec(&record).map_err(|_| RedisLogStagingError::InvalidOperation)?;
+        let (status, metrics) = self
+            .commit_state(
+                "accept",
+                operation_identity,
+                stable_payload,
+                next.clone(),
+                Some((record_field, record_payload)),
+            )
             .await?;
         match status {
-            MutationStatus::Applied => Ok(outcome),
-            MutationStatus::Replayed => Ok(AcceptOutcome::AlreadyAccepted),
+            MutationStatus::Applied => {
+                self.state
+                    .apply_accepted(submission)
+                    .map_err(|_| RedisLogStagingError::Accounting)?;
+                self.stored = next;
+                self.metrics = metrics;
+                self.persisted = true;
+                Ok(AcceptOutcome::Accepted)
+            }
+            MutationStatus::Replayed => {
+                self.reload().await?;
+                self.state
+                    .validate_accepted(&submission)
+                    .map_err(|_| RedisLogStagingError::IdentityConflict)
+            }
             MutationStatus::Fenced => Err(RedisLogStagingError::CapacityFenced),
             _ => Err(self.status_error(status)),
         }
@@ -578,21 +632,45 @@ impl RedisLogStagingStream {
         &mut self,
         gap: PreAcceptanceGap,
     ) -> Result<GapOutcome, RedisLogStagingError> {
-        self.reload().await?;
-        let mut prospective = self.state.clone();
-        let outcome = prospective
-            .apply_gap(gap.clone())
+        let outcome = self
+            .state
+            .validate_gap(&gap)
             .map_err(|_| RedisLogStagingError::IdentityConflict)?;
-        let next = self.stored.with_state(&prospective);
+        if outcome == GapOutcome::AlreadyDeclared {
+            return Ok(outcome);
+        }
+        let mut next = self.stored.clone();
+        next.declared_gaps.push(gap.clone());
+        next.declared_gaps.sort_by_key(|entry| entry.first_sequence);
+        next.committed_frontier = self.state.frontier_after_gap(&gap);
         let operation_identity = format!("gap:{}", gap.first_sequence);
         let stable_payload =
             serde_json::to_vec(&gap).map_err(|_| RedisLogStagingError::InvalidOperation)?;
-        let status = self
-            .commit_state(operation_identity, stable_payload, next)
+        let (status, metrics) = self
+            .commit_state(
+                "gap",
+                operation_identity,
+                stable_payload,
+                next.clone(),
+                None,
+            )
             .await?;
         match status {
-            MutationStatus::Applied => Ok(outcome),
-            MutationStatus::Replayed => Ok(GapOutcome::AlreadyDeclared),
+            MutationStatus::Applied => {
+                self.state
+                    .apply_gap(gap)
+                    .map_err(|_| RedisLogStagingError::Accounting)?;
+                self.stored = next;
+                self.metrics = metrics;
+                self.persisted = true;
+                Ok(GapOutcome::Declared)
+            }
+            MutationStatus::Replayed => {
+                self.reload().await?;
+                self.state
+                    .validate_gap(&gap)
+                    .map_err(|_| RedisLogStagingError::IdentityConflict)
+            }
             MutationStatus::Fenced => Err(RedisLogStagingError::CapacityFenced),
             _ => Err(self.status_error(status)),
         }
@@ -615,7 +693,7 @@ impl RedisLogStagingStream {
         let terminal = LogTerminal::AbnormalClosure {
             committed_frontier: self.state.committed_frontier(),
         };
-        self.write_terminal_from_loaded(terminal).await
+        self.write_terminal(terminal).await
     }
 
     pub async fn replay(&mut self) -> Result<Vec<ReplayedLogRecord>, RedisLogStagingError> {
@@ -639,15 +717,23 @@ impl RedisLogStagingStream {
         }
         let mut next = self.stored.clone();
         next.seal = Some(seal.clone());
-        let status = self
+        let (status, metrics) = self
             .commit_state(
+                "seal",
                 "seal".to_owned(),
                 seal.record_digest().as_bytes().to_vec(),
-                next,
+                next.clone(),
+                None,
             )
             .await?;
         match status {
-            MutationStatus::Applied | MutationStatus::Replayed => Ok(seal),
+            MutationStatus::Applied => {
+                self.stored = next;
+                self.metrics = metrics;
+                self.persisted = true;
+                Ok(seal)
+            }
+            MutationStatus::Replayed => Ok(seal),
             MutationStatus::Fenced => Err(RedisLogStagingError::CapacityFenced),
             _ => Err(self.status_error(status)),
         }
@@ -676,11 +762,22 @@ impl RedisLogStagingStream {
         }
         let mut next = self.stored.clone();
         next.archive_commit = Some(commit);
-        let status = self
-            .commit_state("archive".to_owned(), archive_identity.to_vec(), next)
+        let (status, metrics) = self
+            .commit_state(
+                "archive",
+                "archive".to_owned(),
+                archive_identity.to_vec(),
+                next.clone(),
+                None,
+            )
             .await?;
         match status {
-            MutationStatus::Applied if !already_recorded => Ok(RedisArchiveCommitOutcome::Recorded),
+            MutationStatus::Applied if !already_recorded => {
+                self.stored = next;
+                self.metrics = metrics;
+                self.persisted = true;
+                Ok(RedisArchiveCommitOutcome::Recorded)
+            }
             MutationStatus::Applied | MutationStatus::Replayed => {
                 Ok(RedisArchiveCommitOutcome::AlreadyRecorded)
             }
@@ -720,6 +817,7 @@ impl RedisLogStagingStream {
         let mutation = ScriptMutation::purge(
             &self.keys,
             &self.stored,
+            self.metrics,
             self.persisted,
             archive_identity.to_vec(),
             self.config.hard_limit_bytes,
@@ -780,58 +878,130 @@ impl RedisLogStagingStream {
         &mut self,
         terminal: LogTerminal,
     ) -> Result<TerminalOutcome, RedisLogStagingError> {
-        self.reload().await?;
-        self.write_terminal_from_loaded(terminal).await
-    }
-
-    async fn write_terminal_from_loaded(
-        &mut self,
-        terminal: LogTerminal,
-    ) -> Result<TerminalOutcome, RedisLogStagingError> {
-        let mut prospective = self.state.clone();
-        let outcome = prospective
-            .apply_terminal(terminal.clone())
+        let outcome = self
+            .state
+            .validate_terminal(&terminal)
             .map_err(|_| RedisLogStagingError::IdentityConflict)?;
-        let next = self.stored.with_state(&prospective);
+        if outcome == TerminalOutcome::AlreadyRecorded {
+            return Ok(outcome);
+        }
+        let mut next = self.stored.clone();
+        next.terminal = Some(terminal.clone());
         let stable_payload =
             serde_json::to_vec(&terminal).map_err(|_| RedisLogStagingError::InvalidOperation)?;
-        let status = self
-            .commit_state("terminal".to_owned(), stable_payload, next)
+        let (status, metrics) = self
+            .commit_state(
+                "terminal",
+                "terminal".to_owned(),
+                stable_payload,
+                next.clone(),
+                None,
+            )
             .await?;
         match status {
-            MutationStatus::Applied => Ok(outcome),
-            MutationStatus::Replayed => Ok(TerminalOutcome::AlreadyRecorded),
+            MutationStatus::Applied => {
+                self.state
+                    .apply_terminal(terminal)
+                    .map_err(|_| RedisLogStagingError::Accounting)?;
+                self.stored = next;
+                self.metrics = metrics;
+                self.persisted = true;
+                Ok(TerminalOutcome::Recorded)
+            }
+            MutationStatus::Replayed => {
+                self.reload().await?;
+                self.state
+                    .validate_terminal(&terminal)
+                    .map_err(|_| RedisLogStagingError::IdentityConflict)
+            }
             MutationStatus::Fenced => Err(RedisLogStagingError::CapacityFenced),
             _ => Err(self.status_error(status)),
         }
     }
 
+    fn next_metrics(
+        &self,
+        next: &StoredLogStream,
+        encoded_next: &[u8],
+        record: Option<(&str, &[u8])>,
+    ) -> Result<StoredMetrics, RedisLogStagingError> {
+        let current_head_charge = if self.persisted {
+            STATE_ACCOUNTED_BYTES.saturating_add(
+                serde_json::to_vec(&self.stored)
+                    .map_err(|_| RedisLogStagingError::InvalidOperation)?
+                    .len() as u64,
+            )
+        } else {
+            0
+        };
+        let record_charge = record
+            .map(|(field, payload)| field.len() as u64 + payload.len() as u64)
+            .unwrap_or(0);
+        let accepted_records = self
+            .metrics
+            .accepted_records
+            .checked_add(u64::from(record.is_some()))
+            .ok_or(RedisLogStagingError::Accounting)?;
+        let used_bytes = self
+            .metrics
+            .used_bytes
+            .checked_sub(current_head_charge)
+            .and_then(|value| {
+                value.checked_add(
+                    STATE_ACCOUNTED_BYTES
+                        .saturating_add(encoded_next.len() as u64)
+                        .saturating_add(record_charge),
+                )
+            })
+            .ok_or(RedisLogStagingError::Accounting)?;
+        Ok(StoredMetrics {
+            used_bytes,
+            accepted_records,
+            declared_gaps: next.declared_gaps.len() as u64,
+            frontiers: u64::from(accepted_records > 0 || !next.declared_gaps.is_empty()),
+            terminal_records: u64::from(next.terminal.is_some()),
+            sealed_streams: u64::from(next.seal.is_some()),
+            archive_commits: u64::from(next.archive_commit.is_some()),
+        })
+    }
+
     async fn commit_state(
         &mut self,
+        operation_kind: &'static str,
         operation_identity: String,
         stable_payload: Vec<u8>,
         next: StoredLogStream,
-    ) -> Result<MutationStatus, RedisLogStagingError> {
+        record: Option<(String, Vec<u8>)>,
+    ) -> Result<(MutationStatus, StoredMetrics), RedisLogStagingError> {
         let generation = self.capability.guard_admission()?;
+        let encoded_next =
+            serde_json::to_vec(&next).map_err(|_| RedisLogStagingError::InvalidOperation)?;
+        let next_metrics = self.next_metrics(
+            &next,
+            &encoded_next,
+            record
+                .as_ref()
+                .map(|(field, payload)| (field.as_str(), payload.as_slice())),
+        )?;
         let mutation = ScriptMutation::replace(
             &self.keys,
+            operation_kind,
             operation_identity,
             stable_payload,
             &self.stored,
+            self.metrics,
             self.persisted,
-            next,
+            encoded_next,
+            next_metrics,
+            record,
             self.config.hard_limit_bytes,
         )?;
         let output = self.commit_mutation(&mutation).await?;
         let status = decode_status(&output)?;
         let quota = self.decode_quota(&output)?;
         self.capability.report_quota(quota);
-        match status {
-            MutationStatus::Applied | MutationStatus::Replayed => self.reload().await?,
-            _ => {}
-        }
         self.capability.guard_acknowledgement(generation)?;
-        Ok(status)
+        Ok((status, next_metrics))
     }
 
     async fn commit_mutation(
@@ -851,11 +1021,21 @@ impl RedisLogStagingStream {
             return Err(RedisLogStagingError::Purged);
         }
         let mut connection = self.connection.clone();
-        let (encoded, purged): (Option<Vec<u8>>, Option<String>) = redis::pipe()
+        let (encoded, encoded_records, purged, actual_metrics): (
+            Option<Vec<u8>>,
+            Vec<(String, Vec<u8>)>,
+            Option<String>,
+            Option<String>,
+        ) = redis::pipe()
             .cmd("GET")
             .arg(&self.keys.stream)
+            .cmd("HGETALL")
+            .arg(&self.keys.records)
             .cmd("HGET")
             .arg(&self.keys.purged)
+            .arg(&self.keys.stream_identity)
+            .cmd("HGET")
+            .arg(&self.keys.stream_metrics)
             .arg(&self.keys.stream_identity)
             .query_async(&mut connection)
             .await
@@ -866,9 +1046,13 @@ impl RedisLogStagingStream {
             return Err(RedisLogStagingError::Purged);
         }
         let Some(encoded) = encoded else {
+            if !encoded_records.is_empty() || actual_metrics.is_some() {
+                return Err(self.accounting_failure());
+            }
             self.persisted = false;
             self.stored = StoredLogStream::empty(self.state.identity().clone());
             self.state = LogStreamState::new(self.state.identity().clone());
+            self.metrics = StoredMetrics::default();
             return Ok(());
         };
         let stored: StoredLogStream =
@@ -876,14 +1060,26 @@ impl RedisLogStagingStream {
         if stored.identity != *self.state.identity() {
             return Err(self.accounting_failure());
         }
-        let state = stored.state()?;
-        let actual_metrics: Option<String> = redis::cmd("HGET")
-            .arg(&self.keys.stream_metrics)
-            .arg(&self.keys.stream_identity)
-            .query_async(&mut connection)
-            .await
-            .map_err(|error| self.redis_error(error))?;
-        let expected_metrics = StoredMetrics::for_encoded(&stored, encoded.len());
+        let mut records = Vec::with_capacity(encoded_records.len());
+        let mut record_bytes = 0_u64;
+        for (field, payload) in &encoded_records {
+            let record: AcceptedLogRecord =
+                serde_json::from_slice(payload).map_err(|_| self.accounting_failure())?;
+            if field != &record.identity.sequence.to_string()
+                || record.identity.stream != stored.identity
+            {
+                return Err(self.accounting_failure());
+            }
+            record_bytes = record_bytes
+                .checked_add(field.len() as u64)
+                .and_then(|value| value.checked_add(payload.len() as u64))
+                .ok_or_else(|| self.accounting_failure())?;
+            records.push(record);
+        }
+        records.sort_by_key(|record| record.identity.sequence);
+        let state = stored.state(&records)?;
+        let expected_metrics =
+            StoredMetrics::for_parts(&stored, encoded.len(), records.len() as u64, record_bytes);
         if actual_metrics
             .as_deref()
             .and_then(|value| serde_json::from_str::<StoredMetrics>(value).ok())
@@ -893,6 +1089,7 @@ impl RedisLogStagingStream {
         }
         self.stored = stored;
         self.state = state;
+        self.metrics = expected_metrics;
         self.persisted = true;
         Ok(())
     }
@@ -1063,19 +1260,25 @@ async fn audit_persisted_streams(
         if keys.stream_identity != stream_key || keys.stream_document != encoded_identity {
             return Err(RedisLogStagingError::Accounting);
         }
-        let (encoded, actual_metrics, purged): (Option<Vec<u8>>, Option<String>, Option<String>) =
-            redis::pipe()
-                .cmd("GET")
-                .arg(&keys.stream)
-                .cmd("HGET")
-                .arg(&keys.stream_metrics)
-                .arg(&keys.stream_identity)
-                .cmd("HGET")
-                .arg(&keys.purged)
-                .arg(&keys.stream_identity)
-                .query_async(&mut connection)
-                .await
-                .map_err(|_| RedisLogStagingError::Unavailable)?;
+        let (encoded, encoded_records, actual_metrics, purged): (
+            Option<Vec<u8>>,
+            Vec<(String, Vec<u8>)>,
+            Option<String>,
+            Option<String>,
+        ) = redis::pipe()
+            .cmd("GET")
+            .arg(&keys.stream)
+            .cmd("HGETALL")
+            .arg(&keys.records)
+            .cmd("HGET")
+            .arg(&keys.stream_metrics)
+            .arg(&keys.stream_identity)
+            .cmd("HGET")
+            .arg(&keys.purged)
+            .arg(&keys.stream_identity)
+            .query_async(&mut connection)
+            .await
+            .map_err(|_| RedisLogStagingError::Unavailable)?;
         let encoded = encoded.ok_or(RedisLogStagingError::Accounting)?;
         if purged.is_some() {
             return Err(RedisLogStagingError::Accounting);
@@ -1085,8 +1288,26 @@ async fn audit_persisted_streams(
         if stored.identity != identity {
             return Err(RedisLogStagingError::Accounting);
         }
-        stored.state()?;
-        let expected_metrics = StoredMetrics::for_encoded(&stored, encoded.len());
+        let mut records = Vec::with_capacity(encoded_records.len());
+        let mut record_bytes = 0_u64;
+        for (field, payload) in &encoded_records {
+            let record: AcceptedLogRecord =
+                serde_json::from_slice(payload).map_err(|_| RedisLogStagingError::Accounting)?;
+            if field != &record.identity.sequence.to_string()
+                || record.identity.stream != stored.identity
+            {
+                return Err(RedisLogStagingError::Accounting);
+            }
+            record_bytes = record_bytes
+                .checked_add(field.len() as u64)
+                .and_then(|value| value.checked_add(payload.len() as u64))
+                .ok_or(RedisLogStagingError::Accounting)?;
+            records.push(record);
+        }
+        records.sort_by_key(|record| record.identity.sequence);
+        stored.state(&records)?;
+        let expected_metrics =
+            StoredMetrics::for_parts(&stored, encoded.len(), records.len() as u64, record_bytes);
         let indexed_metrics = metrics_by_stream
             .remove(&stream_key)
             .and_then(|value| serde_json::from_str::<StoredMetrics>(&value).ok());
@@ -1443,6 +1664,7 @@ pub fn redis_log_staging_operation_manifest(
         vec![script],
         vec![
             "tickr:{namespace}:log-staging:streams:*",
+            "tickr:{namespace}:log-staging:records:*",
             "tickr:{namespace}:log-staging:operations:*",
             "tickr:{namespace}:log-staging:stream-metrics",
             "tickr:{namespace}:log-staging:quota",
@@ -1474,17 +1696,23 @@ struct ScriptMutation {
     next_state: Vec<u8>,
     expected_metrics: Vec<u8>,
     next_metrics: Vec<u8>,
+    record_field: String,
+    record_payload: Vec<u8>,
     hard_limit_bytes: u64,
 }
 
 impl ScriptMutation {
     fn replace(
         keys: &RedisLogStagingKeys,
+        operation_kind: &'static str,
         operation_identity: String,
         stable_payload: Vec<u8>,
         current: &StoredLogStream,
+        current_metrics: StoredMetrics,
         persisted: bool,
-        next: StoredLogStream,
+        next_state: Vec<u8>,
+        next_metrics: StoredMetrics,
+        record: Option<(String, Vec<u8>)>,
         hard_limit_bytes: u64,
     ) -> Result<Self, RedisLogStagingError> {
         let expected_state = if persisted {
@@ -1493,24 +1721,25 @@ impl ScriptMutation {
             Vec::new()
         };
         let expected_metrics = if persisted {
-            serde_json::to_vec(&StoredMetrics::for_encoded(current, expected_state.len()))
+            serde_json::to_vec(&current_metrics)
                 .map_err(|_| RedisLogStagingError::InvalidOperation)?
         } else {
             Vec::new()
         };
-        let next_state =
-            serde_json::to_vec(&next).map_err(|_| RedisLogStagingError::InvalidOperation)?;
-        let next_metrics = serde_json::to_vec(&StoredMetrics::for_encoded(&next, next_state.len()))
+        let next_metrics = serde_json::to_vec(&next_metrics)
             .map_err(|_| RedisLogStagingError::InvalidOperation)?;
+        let (record_field, record_payload) = record.unwrap_or_default();
         Self::new(
             keys,
-            "replace",
+            operation_kind,
             operation_identity,
             stable_payload,
             expected_state,
             next_state,
             expected_metrics,
             next_metrics,
+            record_field,
+            record_payload,
             hard_limit_bytes,
         )
     }
@@ -1518,6 +1747,7 @@ impl ScriptMutation {
     fn purge(
         keys: &RedisLogStagingKeys,
         current: &StoredLogStream,
+        current_metrics: StoredMetrics,
         persisted: bool,
         stable_payload: Vec<u8>,
         hard_limit_bytes: u64,
@@ -1528,7 +1758,7 @@ impl ScriptMutation {
             Vec::new()
         };
         let expected_metrics = if persisted {
-            serde_json::to_vec(&StoredMetrics::for_encoded(current, expected_state.len()))
+            serde_json::to_vec(&current_metrics)
                 .map_err(|_| RedisLogStagingError::InvalidOperation)?
         } else {
             Vec::new()
@@ -1541,6 +1771,8 @@ impl ScriptMutation {
             expected_state,
             Vec::new(),
             expected_metrics,
+            Vec::new(),
+            String::new(),
             Vec::new(),
             hard_limit_bytes,
         )
@@ -1556,6 +1788,8 @@ impl ScriptMutation {
         next_state: Vec<u8>,
         expected_metrics: Vec<u8>,
         next_metrics: Vec<u8>,
+        record_field: String,
+        record_payload: Vec<u8>,
         hard_limit_bytes: u64,
     ) -> Result<Self, RedisLogStagingError> {
         let operation_key = format!("{}#{operation_identity}", keys.operations);
@@ -1571,6 +1805,8 @@ impl ScriptMutation {
             next_state,
             expected_metrics,
             next_metrics,
+            record_field,
+            record_payload,
             hard_limit_bytes,
         })
     }
@@ -1590,13 +1826,14 @@ impl RedisStableMutation for ScriptMutation {
     ) -> Result<RedisStableMutationOutcome<Self::Output>, RedisMutationError> {
         let output: Vec<Vec<u8>> = redis::cmd("EVAL")
             .arg(LOG_STAGING_SCRIPT)
-            .arg(6)
+            .arg(7)
             .arg(&self.keys.stream)
             .arg(&self.keys.operations)
             .arg(&self.keys.stream_metrics)
             .arg(&self.keys.quota)
             .arg(&self.keys.purged)
             .arg(&self.keys.stream_index)
+            .arg(&self.keys.records)
             .arg(self.operation_kind)
             .arg(&self.operation_identity)
             .arg(&self.operation_fingerprint)
@@ -1607,6 +1844,8 @@ impl RedisStableMutation for ScriptMutation {
             .arg(&self.keys.stream_identity)
             .arg(&self.keys.stream_document)
             .arg(self.hard_limit_bytes)
+            .arg(&self.record_field)
+            .arg(&self.record_payload)
             .query_async(connection)
             .await
             .map_err(RedisMutationError::from_redis)?;

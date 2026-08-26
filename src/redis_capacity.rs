@@ -93,7 +93,7 @@ pub const CALIBRATED_ROLE_CAPACITIES: [RedisRoleCapacityCalibration; 14] = [
     ),
     calibration(
         CoordinationRole::LogStaging,
-        "tickr.log-staging.redis-accepted-stream/1",
+        "tickr.log-staging.redis-accepted-stream/2",
         "accepted record, gap, frontier, terminal, seal, archive commit",
         RedisQuotaCleanupBoundary::LogArchiveCommitted,
         measured(256, 16, 256, 8, 8),

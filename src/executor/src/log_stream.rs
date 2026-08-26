@@ -16,6 +16,7 @@ use tickr_proto::coord::log_stream::{
 use tokio::sync::OnceCell;
 use tokio::time::timeout;
 use tokio_util::bytes::Bytes;
+const NATS_EXPECTED_LAST_SUBJECT_SEQUENCE_HEADER: &str = "Nats-Expected-Last-Subject-Sequence";
 use uuid::Uuid;
 
 const NATS_MSG_ID_HEADER: &str = "Nats-Msg-Id";
@@ -102,6 +103,8 @@ pub struct AllNatsLogStream {
     js: Arc<jetstream::Context>,
     subject: String,
     publish_timeout: Duration,
+    last_subject_sequence: u64,
+    reconstruction_count: u64,
     state: LogStreamState,
 }
 
@@ -120,10 +123,15 @@ impl AllNatsLogStream {
             js,
             subject,
             publish_timeout,
+            last_subject_sequence: 0,
+            reconstruction_count: 0,
             state: LogStreamState::new(identity),
         };
         stream.reload().await?;
         Ok(stream)
+    }
+    pub fn reconstruction_count(&self) -> u64 {
+        self.reconstruction_count
     }
 
     pub fn subject(&self) -> &str {
@@ -135,8 +143,12 @@ impl AllNatsLogStream {
         msg_id: String,
         mut headers: HeaderMap,
         payload: Bytes,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         headers.insert(NATS_MSG_ID_HEADER, msg_id.as_str());
+        headers.insert(
+            NATS_EXPECTED_LAST_SUBJECT_SEQUENCE_HEADER,
+            self.last_subject_sequence.to_string().as_str(),
+        );
         let ack = self
             .js
             .publish_with_headers(self.subject.clone(), headers, payload)
@@ -148,13 +160,16 @@ impl AllNatsLogStream {
         timeout(self.publish_timeout, ack)
             .await
             .map_err(|_| anyhow!("Accepted Log acknowledgement timed out"))?
-            .context("await Accepted Log acknowledgement")?;
-        Ok(())
+            .context("await Accepted Log acknowledgement")
+            .map(|ack| ack.sequence)
     }
 
     async fn reload(&mut self) -> Result<()> {
+        self.reconstruction_count = self.reconstruction_count.saturating_add(1);
         let mut rebuilt = LogStreamState::new(self.state.identity().clone());
-        for record in read_all_nats_records(&self.js, &self.subject).await? {
+        let (records, last_subject_sequence) =
+            read_all_nats_records(&self.js, &self.subject).await?;
+        for record in records {
             if record_stream(&record) != rebuilt.identity() {
                 continue;
             }
@@ -179,6 +194,7 @@ impl AllNatsLogStream {
             }
         }
         self.state = rebuilt;
+        self.last_subject_sequence = last_subject_sequence;
         Ok(())
     }
 
@@ -242,13 +258,10 @@ impl LogStream for AllNatsLogStream {
     }
 
     async fn accept(&mut self, submission: LogRecordSubmission) -> Result<AcceptOutcome> {
-        self.reload().await?;
-        let mut prospective = self.state.clone();
-        let outcome = prospective.apply_accepted(submission.clone())?;
+        let outcome = self.state.validate_accepted(&submission)?;
         if outcome == AcceptOutcome::AlreadyAccepted {
             return Ok(outcome);
         }
-
         let mut headers = self.base_headers(all_nats::LOG_KIND_ACCEPTED);
         headers.insert(
             all_nats::LOG_SEQUENCE_HEADER,
@@ -258,27 +271,34 @@ impl LogStream for AllNatsLogStream {
             all_nats::LOG_CONTENT_DIGEST_HEADER,
             submission.content_digest.as_str(),
         );
-        Self::add_frontier(&mut headers, prospective.committed_frontier());
-        self.publish_record(
-            Self::record_message_id(&submission.identity.stream, submission.identity.sequence),
-            headers,
-            Bytes::from(submission.bytes.clone()),
-        )
-        .await?;
-        self.reload().await?;
-        match self.state.apply_accepted(submission)? {
-            AcceptOutcome::Accepted | AcceptOutcome::AlreadyAccepted => Ok(AcceptOutcome::Accepted),
+        match self
+            .publish_record(
+                Self::record_message_id(&submission.identity.stream, submission.identity.sequence),
+                headers,
+                Bytes::from(submission.bytes.clone()),
+            )
+            .await
+        {
+            Ok(sequence) => {
+                self.state.apply_accepted(submission)?;
+                self.last_subject_sequence = sequence;
+                Ok(AcceptOutcome::Accepted)
+            }
+            Err(error) => {
+                self.reload().await?;
+                match self.state.validate_accepted(&submission)? {
+                    AcceptOutcome::AlreadyAccepted => Ok(AcceptOutcome::AlreadyAccepted),
+                    AcceptOutcome::Accepted => Err(error),
+                }
+            }
         }
     }
 
     async fn declare_pre_acceptance_gap(&mut self, gap: PreAcceptanceGap) -> Result<GapOutcome> {
-        self.reload().await?;
-        let mut prospective = self.state.clone();
-        let outcome = prospective.apply_gap(gap.clone())?;
+        let outcome = self.state.validate_gap(&gap)?;
         if outcome == GapOutcome::AlreadyDeclared {
             return Ok(outcome);
         }
-
         let mut headers = self.base_headers(all_nats::LOG_KIND_GAP);
         headers.insert(
             all_nats::LOG_GAP_FIRST_HEADER,
@@ -292,20 +312,28 @@ impl LogStream for AllNatsLogStream {
             all_nats::LOG_GAP_DROPPED_HEADER,
             gap.dropped_records.to_string().as_str(),
         );
-        Self::add_frontier(&mut headers, prospective.committed_frontier());
-        self.publish_record(Self::gap_message_id(&gap), headers, Bytes::new())
-            .await?;
-        self.reload().await?;
-        match self.state.apply_gap(gap)? {
-            GapOutcome::Declared | GapOutcome::AlreadyDeclared => Ok(GapOutcome::Declared),
+        match self
+            .publish_record(Self::gap_message_id(&gap), headers, Bytes::new())
+            .await
+        {
+            Ok(sequence) => {
+                self.state.apply_gap(gap)?;
+                self.last_subject_sequence = sequence;
+                Ok(GapOutcome::Declared)
+            }
+            Err(error) => {
+                self.reload().await?;
+                match self.state.validate_gap(&gap)? {
+                    GapOutcome::AlreadyDeclared => Ok(GapOutcome::AlreadyDeclared),
+                    GapOutcome::Declared => Err(error),
+                }
+            }
         }
     }
 
     async fn finish_cleanly(&mut self, exit: LogExit) -> Result<TerminalOutcome> {
-        self.reload().await?;
         let terminal = LogTerminal::EndOfStream { exit: exit.clone() };
-        let mut prospective = self.state.clone();
-        let outcome = prospective.apply_terminal(terminal.clone())?;
+        let outcome = self.state.validate_terminal(&terminal)?;
         if outcome == TerminalOutcome::AlreadyRecorded {
             return Ok(outcome);
         }
@@ -327,40 +355,60 @@ impl LogStream for AllNatsLogStream {
                 headers.insert(all_nats::LOG_EXIT_REASON_HEADER, one_line.as_str());
             }
         }
-        Self::add_frontier(&mut headers, prospective.committed_frontier());
-        self.publish_record(
-            Self::terminal_message_id(self.state.identity()),
-            headers,
-            Bytes::new(),
-        )
-        .await?;
-        self.reload().await?;
-        Ok(TerminalOutcome::Recorded)
+        match self
+            .publish_record(
+                Self::terminal_message_id(self.state.identity()),
+                headers,
+                Bytes::new(),
+            )
+            .await
+        {
+            Ok(sequence) => {
+                self.state.apply_terminal(terminal)?;
+                self.last_subject_sequence = sequence;
+                Ok(TerminalOutcome::Recorded)
+            }
+            Err(error) => {
+                self.reload().await?;
+                match self.state.validate_terminal(&terminal)? {
+                    TerminalOutcome::AlreadyRecorded => Ok(TerminalOutcome::AlreadyRecorded),
+                    TerminalOutcome::Recorded => Err(error),
+                }
+            }
+        }
     }
 
     async fn recover_abnormal_closure(&mut self) -> Result<TerminalOutcome> {
-        self.reload().await?;
         if self.state.terminal().is_some() {
             return Ok(TerminalOutcome::AlreadyRecorded);
         }
         let terminal = LogTerminal::AbnormalClosure {
             committed_frontier: self.state.committed_frontier(),
         };
-        let mut prospective = self.state.clone();
-        let outcome = prospective.apply_terminal(terminal)?;
-        if outcome == TerminalOutcome::AlreadyRecorded {
-            return Ok(outcome);
-        }
+        self.state.validate_terminal(&terminal)?;
         let mut headers = self.base_headers(all_nats::LOG_KIND_ABNORMAL);
         Self::add_frontier(&mut headers, self.state.committed_frontier());
-        self.publish_record(
-            Self::terminal_message_id(self.state.identity()),
-            headers,
-            Bytes::new(),
-        )
-        .await?;
-        self.reload().await?;
-        Ok(TerminalOutcome::Recorded)
+        match self
+            .publish_record(
+                Self::terminal_message_id(self.state.identity()),
+                headers,
+                Bytes::new(),
+            )
+            .await
+        {
+            Ok(sequence) => {
+                self.state.apply_terminal(terminal)?;
+                self.last_subject_sequence = sequence;
+                Ok(TerminalOutcome::Recorded)
+            }
+            Err(error) => {
+                self.reload().await?;
+                match self.state.validate_terminal(&terminal)? {
+                    TerminalOutcome::AlreadyRecorded => Ok(TerminalOutcome::AlreadyRecorded),
+                    TerminalOutcome::Recorded => Err(error),
+                }
+            }
+        }
     }
 
     async fn replay(&mut self) -> Result<Vec<ReplayedLogRecord>> {
@@ -423,7 +471,7 @@ impl LogStreamProvider for AllNatsLogStreamProvider {
 
     async fn replay_task(&self, route: LogStreamRoute) -> Result<Vec<ReplayedLogRecord>> {
         let subject = all_nats_subject(&route);
-        let records = read_all_nats_records(self.context().await?.as_ref(), &subject).await?;
+        let (records, _) = read_all_nats_records(self.context().await?.as_ref(), &subject).await?;
         let streams = rebuild_log_streams(records)?;
         Ok(streams
             .into_values()
@@ -451,7 +499,7 @@ pub async fn ensure_all_nats_log_stream(nats: &NatsClient) -> Result<Arc<jetstre
 async fn read_all_nats_records(
     js: &jetstream::Context,
     subject: &str,
-) -> Result<Vec<ReplayedLogRecord>> {
+) -> Result<(Vec<ReplayedLogRecord>, u64)> {
     let stream = js
         .get_stream(all_nats::LOG_STREAM)
         .await
@@ -466,6 +514,7 @@ async fn read_all_nats_records(
         .await
         .context("create all-NATS Log replay consumer")?;
     let mut records = Vec::new();
+    let mut last_subject_sequence = 0_u64;
     loop {
         let mut fetched = consumer
             .fetch()
@@ -478,6 +527,10 @@ async fn read_all_nats_records(
         while let Some(message) = fetched.next().await {
             let message =
                 message.map_err(|error| anyhow!("read all-NATS Log replay record: {error}"))?;
+            last_subject_sequence = message
+                .info()
+                .map_err(|error| anyhow!("read all-NATS Log replay sequence: {error}"))?
+                .stream_sequence;
             records.push(
                 all_nats::decode_log_record(
                     |name| {
@@ -497,7 +550,7 @@ async fn read_all_nats_records(
             break;
         }
     }
-    Ok(records)
+    Ok((records, last_subject_sequence))
 }
 
 fn record_stream(record: &ReplayedLogRecord) -> &LogStreamIdentity {

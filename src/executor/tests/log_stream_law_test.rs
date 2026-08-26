@@ -88,14 +88,17 @@ async fn all_nats_adapter_satisfies_log_stream_laws_and_ambiguous_retry() -> Res
         Duration::ZERO,
     )
     .await?;
-    assert!(timed_out
-        .accept(log_stream_laws::submission(
-            &ambiguous,
-            0,
-            b"accepted before lost ack",
-        ))
-        .await
-        .is_err());
+    assert_eq!(
+        timed_out
+            .accept(log_stream_laws::submission(
+                &ambiguous,
+                0,
+                b"accepted before lost ack",
+            ))
+            .await?,
+        AcceptOutcome::AlreadyAccepted,
+        "ambiguous acknowledgement reconstructs once and resolves the committed record",
+    );
     let mut accepted_before_lost_ack = false;
     for _ in 0..50 {
         if storage.info().await?.state.messages > messages_before_timeout {
@@ -130,6 +133,60 @@ async fn all_nats_adapter_satisfies_log_stream_laws_and_ambiguous_retry() -> Res
             .count(),
         1
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn all_nats_accepts_ten_thousand_records_without_per_append_reconstruction() -> Result<()> {
+    let Some((_container, nats)) = start_nats().await else {
+        return Ok(());
+    };
+    ensure_all_nats_log_stream(&nats).await?;
+    let js = Arc::new(jetstream::new(nats));
+    let identity = log_stream_laws::identity(Uuid::new_v4(), 1);
+    let route = LogStreamRoute {
+        workflow_id: Uuid::new_v4(),
+        workflow_instance_id: Uuid::new_v4(),
+        task_instance_id: identity.task_instance_id,
+    };
+    let mut storage = js.get_stream(all_nats::LOG_STREAM).await?;
+    let messages_before = storage.info().await?.state.messages;
+    let consumers_after_open;
+    let mut stream = AllNatsLogStream::open(
+        Arc::clone(&js),
+        route,
+        identity.clone(),
+        Duration::from_secs(2),
+    )
+    .await?;
+    consumers_after_open = storage.info().await?.state.consumer_count;
+    assert_eq!(stream.reconstruction_count(), 1);
+
+    for sequence in 0..10_000 {
+        assert_eq!(
+            stream
+                .accept(log_stream_laws::submission(
+                    &identity,
+                    sequence,
+                    b"linear accepted Log record",
+                ))
+                .await?,
+            AcceptOutcome::Accepted,
+        );
+    }
+
+    let info = storage.info().await?;
+    assert_eq!(info.state.messages - messages_before, 10_000);
+    assert!(
+        info.state.consumer_count <= consumers_after_open,
+        "ordinary appends must not create replay consumers",
+    );
+    assert_eq!(
+        stream.reconstruction_count(),
+        1,
+        "ordinary appends must retain the state reconstructed once on open",
+    );
+    assert_eq!(stream.committed_frontier(), Some(9_999));
     Ok(())
 }
 

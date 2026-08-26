@@ -248,9 +248,9 @@ impl LogStreamState {
         })
     }
 
-    pub fn apply_accepted(
-        &mut self,
-        submission: LogRecordSubmission,
+    pub fn validate_accepted(
+        &self,
+        submission: &LogRecordSubmission,
     ) -> Result<AcceptOutcome, LogStreamViolation> {
         self.require_open()?;
         if submission.identity.stream != self.identity {
@@ -272,6 +272,18 @@ impl LogStreamState {
         if self.gap_covering(sequence).is_some() {
             return Err(LogStreamViolation::AcceptedIdentityCoveredByGap);
         }
+        Ok(AcceptOutcome::Accepted)
+    }
+
+    pub fn apply_accepted(
+        &mut self,
+        submission: LogRecordSubmission,
+    ) -> Result<AcceptOutcome, LogStreamViolation> {
+        let outcome = self.validate_accepted(&submission)?;
+        if outcome == AcceptOutcome::AlreadyAccepted {
+            return Ok(outcome);
+        }
+        let sequence = submission.identity.sequence;
         self.accepted.insert(
             sequence,
             AcceptedLogRecord {
@@ -284,7 +296,7 @@ impl LogStreamState {
         Ok(AcceptOutcome::Accepted)
     }
 
-    pub fn apply_gap(&mut self, gap: PreAcceptanceGap) -> Result<GapOutcome, LogStreamViolation> {
+    pub fn validate_gap(&self, gap: &PreAcceptanceGap) -> Result<GapOutcome, LogStreamViolation> {
         self.require_open()?;
         if gap.stream != self.identity {
             return Err(LogStreamViolation::WrongStream);
@@ -292,7 +304,7 @@ impl LogStreamState {
         if gap.first_sequence > gap.last_sequence || gap.dropped_records == 0 {
             return Err(LogStreamViolation::InvalidGap);
         }
-        if self.gaps.get(&gap.first_sequence) == Some(&gap) {
+        if self.gaps.get(&gap.first_sequence) == Some(gap) {
             return Ok(GapOutcome::AlreadyDeclared);
         }
         if self
@@ -300,24 +312,33 @@ impl LogStreamState {
             .range(gap.first_sequence..=gap.last_sequence)
             .next()
             .is_some()
-            || self.gaps.values().any(|existing| {
-                existing.first_sequence <= gap.last_sequence
-                    && gap.first_sequence <= existing.last_sequence
-            })
+            || self
+                .gaps
+                .range(..=gap.last_sequence)
+                .next_back()
+                .is_some_and(|(_, existing)| gap.first_sequence <= existing.last_sequence)
         {
             return Err(LogStreamViolation::GapOverlap);
+        }
+        Ok(GapOutcome::Declared)
+    }
+
+    pub fn apply_gap(&mut self, gap: PreAcceptanceGap) -> Result<GapOutcome, LogStreamViolation> {
+        let outcome = self.validate_gap(&gap)?;
+        if outcome == GapOutcome::AlreadyDeclared {
+            return Ok(outcome);
         }
         self.gaps.insert(gap.first_sequence, gap);
         self.advance_frontier();
         Ok(GapOutcome::Declared)
     }
 
-    pub fn apply_terminal(
-        &mut self,
-        terminal: LogTerminal,
+    pub fn validate_terminal(
+        &self,
+        terminal: &LogTerminal,
     ) -> Result<TerminalOutcome, LogStreamViolation> {
         if let Some(existing) = &self.terminal {
-            return if existing == &terminal {
+            return if existing == terminal {
                 Ok(TerminalOutcome::AlreadyRecorded)
             } else {
                 Err(LogStreamViolation::TerminalConflict)
@@ -326,8 +347,58 @@ impl LogStreamState {
         if matches!(terminal, LogTerminal::EndOfStream { .. }) && self.frontier_has_hole() {
             return Err(LogStreamViolation::CleanTerminalBeforeContiguousFrontier);
         }
+        Ok(TerminalOutcome::Recorded)
+    }
+
+    pub fn apply_terminal(
+        &mut self,
+        terminal: LogTerminal,
+    ) -> Result<TerminalOutcome, LogStreamViolation> {
+        let outcome = self.validate_terminal(&terminal)?;
+        if outcome == TerminalOutcome::AlreadyRecorded {
+            return Ok(outcome);
+        }
         self.terminal = Some(terminal);
         Ok(TerminalOutcome::Recorded)
+    }
+    pub fn frontier_after_accepted(&self, sequence: u64) -> Option<u64> {
+        self.projected_frontier(Some(sequence), None)
+    }
+
+    pub fn frontier_after_gap(&self, gap: &PreAcceptanceGap) -> Option<u64> {
+        self.projected_frontier(None, Some(gap))
+    }
+
+    fn projected_frontier(
+        &self,
+        accepted_sequence: Option<u64>,
+        added_gap: Option<&PreAcceptanceGap>,
+    ) -> Option<u64> {
+        let mut frontier = self.committed_frontier;
+        let mut next = frontier.map_or(0, |value| value.saturating_add(1));
+        loop {
+            if self.accepted.contains_key(&next) || accepted_sequence == Some(next) {
+                frontier = Some(next);
+                let Some(following) = next.checked_add(1) else {
+                    break;
+                };
+                next = following;
+                continue;
+            }
+            let gap = self
+                .gaps
+                .get(&next)
+                .or_else(|| added_gap.filter(|gap| gap.first_sequence == next));
+            let Some(gap) = gap else {
+                break;
+            };
+            frontier = Some(gap.last_sequence);
+            let Some(following) = gap.last_sequence.checked_add(1) else {
+                break;
+            };
+            next = following;
+        }
+        frontier
     }
 
     pub fn replay(&self) -> Vec<ReplayedLogRecord> {

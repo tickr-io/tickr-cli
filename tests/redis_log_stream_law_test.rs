@@ -652,6 +652,49 @@ async fn real_redis_log_stream_laws_cover_crash_pressure_seal_archive_and_purge(
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Docker and OpenSSL"]
+async fn real_redis_accepts_ten_thousand_independent_records_and_recovers_once() -> Result<()> {
+    let namespace = format!("log-linear-{}", Uuid::new_v4().simple());
+    let mut fixture = RedisFixture::start(&namespace).await;
+    let capability = Arc::new(ToggleCapability::open());
+    let config = RedisLogStagingConfig::new(namespace);
+    let identity = log_stream_laws::identity(Uuid::new_v4(), 1);
+    let mut stream = open_stream(
+        fixture.client(),
+        identity.clone(),
+        config.clone(),
+        Arc::clone(&capability),
+    )
+    .await?;
+
+    for sequence in 0..10_000 {
+        assert_eq!(
+            stream
+                .accept(log_stream_laws::submission(
+                    &identity,
+                    sequence,
+                    b"linear accepted Log record",
+                ))
+                .await?,
+            AcceptOutcome::Accepted,
+        );
+    }
+    assert_eq!(stream.committed_frontier(), Some(9_999));
+    assert_eq!(stream.quota_state().await?.accepted_records, 10_000);
+    stream.finish_cleanly(LogExit::Status(0)).await?;
+    let seal = stream.seal().await?;
+    drop(stream);
+
+    fixture.restart().await;
+    let mut recovered =
+        open_stream(fixture.client(), identity, config, Arc::clone(&capability)).await?;
+    assert_eq!(recovered.replay().await?.len(), 10_001);
+    assert_eq!(recovered.committed_frontier(), Some(9_999));
+    assert_eq!(recovered.seal().await?, seal);
+    Ok(())
+}
+
 fn docker_port(name: &str) -> u16 {
     let output = Command::new("docker")
         .args(["port", name, "6379/tcp"])
