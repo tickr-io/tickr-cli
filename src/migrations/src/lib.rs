@@ -107,6 +107,14 @@ pub const LOGICAL_MIGRATIONS: &[LogicalMigrationIdentity] = &[
         version: 17,
         name: "instance_admission_results",
     },
+    LogicalMigrationIdentity {
+        version: 18,
+        name: "guest_mutation_projection",
+    },
+    LogicalMigrationIdentity {
+        version: 19,
+        name: "relay_accepted_effect_settlement",
+    },
 ];
 
 struct PairedMigrationSet {

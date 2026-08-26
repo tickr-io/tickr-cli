@@ -3,6 +3,7 @@
 pub mod dispatch_gates;
 mod service;
 
+pub use service::authoritative_guest_admission;
 pub use service::await_relay_settlement;
 pub use service::cancel_ack_consumer;
 pub use service::cancel_relay_settlement;

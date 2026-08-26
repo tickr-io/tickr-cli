@@ -73,6 +73,7 @@ message RelayHandshake {
   optional GuestAdmission guest_admission = 1;
 }
 
+
 message GuestAdmission {
   string expiry_operation_id = 1;
   string lease_deadline = 2;

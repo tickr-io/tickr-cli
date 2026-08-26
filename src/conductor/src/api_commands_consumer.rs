@@ -118,6 +118,7 @@ pub struct ApiCommandsState {
 #[derive(Clone)]
 pub struct LiteApiCommandsState {
     pub definition_repository: Arc<tickr_migrations::backend::WriterRepositoryBundle>,
+    pub trigger_scope_store: Arc<dyn tickr_migrations::scope_repository::ScopeStore>,
     pub relay_sender: Arc<dyn WakeupRelaySender>,
     pub patch_relay_sender: Arc<dyn crate::patch_pipeline::PatchRelaySender>,
     pub replay_relay_sender: Arc<dyn crate::replay_pipeline::ReplayRelaySender>,
@@ -184,7 +185,7 @@ impl ApiCommandDispatchState for LiteApiCommandsState {
         None
     }
     fn trigger_scope_store(&self) -> Option<&dyn tickr_migrations::scope_repository::ScopeStore> {
-        None
+        Some(self.trigger_scope_store.as_ref())
     }
 
     fn relay_sender(&self) -> &Arc<dyn WakeupRelaySender> {
@@ -485,6 +486,40 @@ async fn handle(state: &impl ApiCommandDispatchState, payload: &[u8]) -> api::Ap
         }
     };
 
+    let is_mutation = is_mutating_request(&request.body);
+    if is_mutation {
+        use tickr_migrations::definition_repository::GuestMutationAdmission;
+
+        match state
+            .repositories()
+            .guest_mutation_admission(Utc::now())
+            .await
+        {
+            Ok(GuestMutationAdmission::Allowed) => {}
+            Ok(GuestMutationAdmission::LeaseExpired { lease_deadline }) => {
+                return error_response(
+                    409,
+                    api::CommandErrorCode::GuestLeaseExpired,
+                    format!("Guest lease expired at {lease_deadline}"),
+                );
+            }
+            Ok(GuestMutationAdmission::TenantLifecycle { lifecycle }) => {
+                return error_response(
+                    409,
+                    api::CommandErrorCode::GuestTenantLifecycle,
+                    format!("Guest Tenant lifecycle is {}", lifecycle.as_str()),
+                );
+            }
+            Err(_) => {
+                return error_response(
+                    503,
+                    api::CommandErrorCode::Internal,
+                    "Guest mutation admission authority unavailable".to_owned(),
+                );
+            }
+        }
+    }
+
     match request.body {
         Some(api::api_command_request::Body::Register(req)) => dispatch_register(state, req).await,
         Some(api::api_command_request::Body::Trigger(req)) => dispatch_trigger(state, req).await,
@@ -501,6 +536,10 @@ async fn handle(state: &impl ApiCommandDispatchState, payload: &[u8]) -> api::Ap
         }
         None => unsupported_response(),
     }
+}
+
+fn is_mutating_request(body: &Option<api::api_command_request::Body>) -> bool {
+    !matches!(body, Some(api::api_command_request::Body::Ping(_)) | None)
 }
 
 /// Dispatch one encoded production Command envelope without selecting a
@@ -1723,6 +1762,29 @@ fn unsupported_response() -> api::ApiCommandResponse {
 mod instance_admission_response_tests {
     use super::*;
     use tickr_migrations::activity_repository::InstanceAdmissionRejectionRecord;
+
+    #[test]
+    fn every_public_mutation_enters_the_guest_fence() {
+        use api::api_command_request::Body;
+
+        let mutations = [
+            Body::Register(api::RegisterRequest::default()),
+            Body::Trigger(api::TriggerRequest::default()),
+            Body::Wakeup(api::WakeupRequest::default()),
+            Body::Cancel(api::CancelRequest::default()),
+            Body::Patch(api::PatchRequest::default()),
+            Body::Replay(api::ReplayRequest::default()),
+            Body::CompactionRedrive(api::CompactionRedriveRequest::default()),
+            Body::SetWorkflowStatus(api::SetWorkflowStatusRequest::default()),
+        ];
+        for mutation in mutations {
+            assert!(is_mutating_request(&Some(mutation)));
+        }
+        assert!(!is_mutating_request(&Some(Body::Ping(
+            api::PingRequest::default()
+        ))));
+        assert!(!is_mutating_request(&None));
+    }
 
     #[test]
     fn public_command_rejections_keep_specific_stable_codes_and_messages() {

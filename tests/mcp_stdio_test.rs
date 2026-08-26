@@ -3971,6 +3971,7 @@ async fn accept_tracer_relay(
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "application/grpc")
+        .header("x-tickr-relay-admitted", "true")
         .body(Body::from_stream(outbound))
         .expect("build tracer relay response")
 }
@@ -4234,6 +4235,9 @@ impl TracerFormation {
                 TRACER_CONTROL_PLANE_TOKEN,
             )
             .env("TICKR_ALLOW_INSECURE_CONTROL_PLANE_LOOPBACK", "true")
+            .env("TICKR_RELAY_KEEPALIVE_INTERVAL_SECONDS", "1")
+            .env("TICKR_RELAY_KEEPALIVE_TIMEOUT_SECONDS", "1")
+            .env("TICKR_RELAY_MAX_HALF_OPEN_SECONDS", "2")
             .env("TICKR_LOG_BATCH_INTERVAL_MS", "10")
             .env("TICKR_LOG_FLUSH_DEADLINE_MS", "5000")
             .stdin(Stdio::null())
@@ -4639,6 +4643,9 @@ fn configure_all_nats_tracer_process(
             TRACER_CONTROL_PLANE_TOKEN,
         )
         .env("TICKR_ALLOW_INSECURE_CONTROL_PLANE_LOOPBACK", "true")
+        .env("TICKR_RELAY_KEEPALIVE_INTERVAL_SECONDS", "1")
+        .env("TICKR_RELAY_KEEPALIVE_TIMEOUT_SECONDS", "1")
+        .env("TICKR_RELAY_MAX_HALF_OPEN_SECONDS", "2")
         .env("TICKR_LOG_STORAGE_ENDPOINT", object_storage_url)
         .env("TICKR_LOG_STORAGE_BUCKET", "tickr-logs")
         .env("TICKR_LOG_STORAGE_ACCESS_KEY_ID", "minioadmin")

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import {
   MemoryRouter,
   Route,
@@ -205,7 +205,7 @@ describe('detail-page URL tabs', () => {
     expect(screen.getByRole('tab', { name: 'Overview' })).toHaveAttribute('data-state', 'active');
   });
 
-  it('opens a Patch marker source through durable URL state and browser back', () => {
+  it('opens a Patch marker source through durable URL state and browser back', async () => {
     const patchedSnapshot = {
       ...snapshot,
       version: 1,
@@ -250,7 +250,12 @@ describe('detail-page URL tabs', () => {
       <InstanceDetailPage />,
     );
 
-    fireEvent.click(container.querySelector('[data-patch-marker="patch-1"]')!);
+    const marker = await waitFor(() => {
+      const element = container.querySelector('[data-patch-key="patch-1"]');
+      expect(element).not.toBeNull();
+      return element!;
+    });
+    fireEvent.click(marker);
     expect(screen.getByTestId('location')).toHaveTextContent(
       '/workflows/workflow-1/instances/instance-1?tab=code&instanceVersion=1',
     );

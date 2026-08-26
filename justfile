@@ -279,6 +279,27 @@ disabled-lite-smoke ctrl_root:
     CARGO_TARGET_DIR="{{ctrl_root}}/target" cargo build --locked --manifest-path "{{ctrl_root}}/Cargo.toml" -p tickr_frontend --features smoke-test-harness --example disabled_lite_smoke_harness
     TICKR_DISABLED_LITE_SMOKE_HARNESS="{{ctrl_root}}/target/debug/examples/disabled_lite_smoke_harness" cargo test --locked -p tickr --test disabled_lite_smoke_test disabled_lite_smoke -- --ignored --exact --test-threads=1
 
+# Complete Guest Onboarding release proof over both product repositories.
+# Production threshold selection remains an external deployed-path GA staging gate.
+guest-onboarding-release ctrl_root:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    docker info >/dev/null
+    CARGO_TARGET_DIR="{{ctrl_root}}/target" cargo build --locked --manifest-path "{{ctrl_root}}/Cargo.toml" -p tickr_frontend --features smoke-test-harness --example guest_onboarding_smoke_harness
+    TICKR_GUEST_ONBOARDING_SMOKE_HARNESS="{{ctrl_root}}/target/debug/examples/guest_onboarding_smoke_harness" cargo test --locked -p tickr --test guest_onboarding_release_smoke_test guest_onboarding_release_smoke -- --ignored --exact --test-threads=1
+    export TICKR_TENANT_SLUG=guest-release-regression
+    cargo test --locked -p tickr --lib
+    cargo test --locked -p tickr_conductor --lib -- --test-threads=1
+    cargo test --locked -p tickr_migrations --lib -- --test-threads=1
+    cargo test --locked -p tickr_api --lib
+    cargo test --locked --manifest-path "{{ctrl_root}}/Cargo.toml" -p tickr_frontend --lib -- --test-threads=1
+    cargo test --locked --manifest-path "{{ctrl_root}}/Cargo.toml" -p tickr_server --lib -- --test-threads=1
+    python3 "{{ctrl_root}}/deploy/lightsail/test_measure_guest_admission.py"
+    npm --prefix console ci
+    npm --prefix console test -- GuestLifecycleBanner.test.tsx
+    printf '%s\n' 'Guest Onboarding release proof: build-and-green complete.'
+    printf '%s\n' 'External GA staging gate remains open: select Guest source-admission and relay keepalive values from the deployed-path measurements in docs/production-hardening.md.'
+
 # Expensive selection audit; the canonical gate checks lane ownership from the
 # same complete nextest inventory without rebuilding Cargo's serial inventory.
 test-inventory:

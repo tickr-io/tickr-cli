@@ -19,6 +19,7 @@ import { StateBadge } from '@/components/StateBadge';
 import { OperatorCode } from '@/components/OperatorCode';
 import { TaskLogsTab } from '@/components/TaskLogsTab';
 import { TaskContextTab } from '@/components/TaskContextTab';
+import { useTenantLifecycle } from '@/contexts/TenantLifecycleContext';
 import { TaskGatesTab } from '@/components/TaskGatesTab';
 import { normalizeState, killConfirmationLabel } from '@/api/normalize';
 import { taskTypeView } from '@/lib/taskType';
@@ -285,6 +286,7 @@ export function TaskDetailPage() {
   // per-attempt instance id — the cancel is a forced attempt-failure on the
   // node. Offered only while the task is non-terminal (still live).
   const cancelTask = useCancelTask(instanceId);
+  const { mutationAllowed } = useTenantLifecycle();
   const cancellable = !!taskInstance && !isTerminalTaskState(taskInstance.state);
 
   // "Resume" replays the run from THIS task's failed HyperNode — the page the
@@ -349,7 +351,7 @@ export function TaskDetailPage() {
             {taskDef ? ` / ${taskDef.max_attempts}` : ''}
           </span>
         )}
-        {cancellable && (
+      {cancellable && mutationAllowed && (
           <Button
             variant="destructive"
             size="sm"
@@ -360,7 +362,7 @@ export function TaskDetailPage() {
             {cancelTask.isPending ? 'Cancelling…' : 'Cancel task'}
           </Button>
         )}
-        {canResume && (
+      {canResume && mutationAllowed && (
           <Button
             variant="default"
             size="sm"

@@ -11,10 +11,12 @@ import { QueryError, TableLoading, EmptyState } from '@/components/QueryStates';
 import { StateBadge } from '@/components/StateBadge';
 import { TriggerCell } from '@/components/TriggerCell';
 import { BuildCell } from '@/components/BuildCell';
+import { useTenantLifecycle } from '@/contexts/TenantLifecycleContext';
 
 export function WorkflowsPage() {
   const { data, isLoading, error, refetch } = useWorkflows();
   const statusMutation = useSetWorkflowStatus();
+  const { mutationAllowed } = useTenantLifecycle();
   const [q, setQ] = useState('');
   const navigate = useNavigate();
 
@@ -132,26 +134,32 @@ export function WorkflowsPage() {
                       </TableCell>
                       <TableCell className="text-right tabular-nums">{w.completed_runs}</TableCell>
                       <TableCell className="text-right">
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          disabled={statusMutation.isPending}
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            statusMutation.mutate({
-                              workflowId: w.id,
-                              target: w.status === 'Active' ? 'Inactive' : 'Active',
-                            });
-                          }}
-                        >
-                          {statusMutation.isPending &&
-                          statusMutation.variables?.workflowId === w.id
-                            ? 'Applying…'
-                            : w.status === 'Active'
-                              ? 'Deactivate'
-                              : 'Activate'}
-                        </Button>
+                        {mutationAllowed ? (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={statusMutation.isPending}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              statusMutation.mutate({
+                                workflowId: w.id,
+                                target: w.status === 'Active' ? 'Inactive' : 'Active',
+                              });
+                            }}
+                          >
+                            {statusMutation.isPending &&
+                            statusMutation.variables?.workflowId === w.id
+                              ? 'Applying…'
+                              : w.status === 'Active'
+                                ? 'Deactivate'
+                                : 'Activate'}
+                          </Button>
+                        ) : (
+                          <span className="text-xs font-medium text-muted-foreground">
+                            Read only
+                          </span>
+                        )}
                       </TableCell>
                     </TableRow>
                   ))}

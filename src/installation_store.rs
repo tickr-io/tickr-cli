@@ -305,6 +305,7 @@ impl Installation {
             ("TICKR_STATE_DIR", data_dir.as_os_str().to_owned()),
             ("TICKR_TENANT_SLUG", self.tenant_slug.clone().into()),
             ("TICKR_TENANT_ID", self.tenant_id.clone().into()),
+            ("TICKR_TENANT_TIER", self.tenant_tier.clone().into()),
             (FORMATION_PROFILE_ENV, self.formation_profile.clone().into()),
             (
                 "TICKR_CTRL_HTTP_URL",
@@ -395,7 +396,9 @@ fn validate_stored_guest_lease(
         .drain_deadline
         .parse::<DateTime<Utc>>()
         .context("Installation has invalid Guest drain deadline")?;
-    if created_at >= lease_deadline || lease_deadline >= drain_deadline {
+    if lease_deadline - created_at != chrono::Duration::hours(3)
+        || drain_deadline - lease_deadline != chrono::Duration::minutes(5)
+    {
         bail!("Installation has invalid Guest lifecycle ordering");
     }
     Ok(())

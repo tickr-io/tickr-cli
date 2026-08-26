@@ -123,11 +123,33 @@ struct ReadinessResponse {
 /// workflow definitions registered under it. Snake-case on the wire, matching
 /// the other DTOs.
 #[derive(Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+enum GuestLifecycleResponse {
+    Active,
+    Draining,
+    Fenced,
+    Expired,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+enum MutationAdmissionResponse {
+    Allowed,
+    Closed,
+}
+
+#[derive(Serialize, ToSchema)]
 #[schema(as = TenantInfo)]
 struct TenantInfoResponse {
     slug: String,
     id: String,
     workflow_count: i64,
+    tier: Option<String>,
+    lease_deadline: Option<DateTime<Utc>>,
+    drain_deadline: Option<DateTime<Utc>>,
+    lifecycle: Option<GuestLifecycleResponse>,
+    mutation_admission: MutationAdmissionResponse,
+    guest_frontend_url: Option<String>,
 }
 #[derive(Serialize, ToSchema)]
 struct CompactionQuarantineResponse {
@@ -394,18 +416,66 @@ async fn api_health_handler(
 /// (`TenantId`), so the two always agree.
 #[utoipa::path(summary = "API operation", description = "Public HTTP operation.", get, path = "/api/tenant", responses((status = 200, body = TenantInfoResponse), (status = 500)))]
 async fn tenant_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    match state.repositories.count_definitions().await {
-        Ok(workflow_count) => (
-            StatusCode::OK,
-            Json(TenantInfoResponse {
-                slug: tickr_proto::TenantId::slug_from_env(),
-                id: tickr_proto::TenantId::from_env().to_string(),
-                workflow_count,
-            }),
-        )
-            .into_response(),
+    let result = async {
+        let workflow_count = state.repositories.count_definitions().await?;
+        let guest = state
+            .repositories
+            .guest_tenant_information(Utc::now())
+            .await?;
+        Ok::<_, tickr_migrations::backend::RepositoryError>((workflow_count, guest))
+    }
+    .await;
+
+    match result {
+        Ok((workflow_count, guest)) => {
+            use tickr_migrations::definition_repository::{
+                GuestMutationAdmission, GuestMutationLifecycle,
+            };
+            let tier = guest
+                .as_ref()
+                .map(|_| "guest".to_owned())
+                .or_else(|| std::env::var("TICKR_TENANT_TIER").ok());
+            let lease_deadline = guest.as_ref().map(|guest| guest.lease_deadline);
+            let drain_deadline = guest.as_ref().map(|guest| guest.drain_deadline);
+            let lifecycle = guest.as_ref().map(|guest| match guest.lifecycle {
+                GuestMutationLifecycle::Active => GuestLifecycleResponse::Active,
+                GuestMutationLifecycle::Draining => GuestLifecycleResponse::Draining,
+                GuestMutationLifecycle::Fenced => GuestLifecycleResponse::Fenced,
+                GuestMutationLifecycle::Expired => GuestLifecycleResponse::Expired,
+            });
+            let mutation_admission =
+                guest
+                    .as_ref()
+                    .map_or(MutationAdmissionResponse::Allowed, |guest| {
+                        match guest.mutation_admission {
+                            GuestMutationAdmission::Allowed => MutationAdmissionResponse::Allowed,
+                            GuestMutationAdmission::LeaseExpired { .. }
+                            | GuestMutationAdmission::TenantLifecycle { .. } => {
+                                MutationAdmissionResponse::Closed
+                            }
+                        }
+                    });
+            let guest_frontend_url = guest
+                .as_ref()
+                .and_then(|_| std::env::var("TICKR_CTRL_HTTP_URL").ok());
+            (
+                StatusCode::OK,
+                Json(TenantInfoResponse {
+                    slug: tickr_proto::TenantId::slug_from_env(),
+                    id: tickr_proto::TenantId::from_env().to_string(),
+                    workflow_count,
+                    tier,
+                    lease_deadline,
+                    drain_deadline,
+                    lifecycle,
+                    mutation_admission,
+                    guest_frontend_url,
+                }),
+            )
+                .into_response()
+        }
         Err(e) => {
-            eprintln!("tenant_handler: workflow-count read failed: {e}");
+            eprintln!("tenant_handler: Tenant-information read failed: {e}");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"error": "tenant info unavailable"})),
@@ -5469,15 +5539,16 @@ mod tests {
         decode_event_cursor, encode_event_cursor, event_filter_fingerprint, lite_admits_request,
         logs_error_response, order_upcoming, parse_events_query, project_normalized_event_rows,
         public_http_error, readiness_status, render_trigger, run_name_within_cap,
-        EventCursorDirection, PatchAcceptedResponse, PatchAcceptedStatus, PatchRejectedResponse,
-        PatchRejectedStatus, PatchStatusResponse, RegisterQueuedResponse, RegisterQueuedStatus,
-        RegisterSettledResponse, RegisterSettledStatus, ReplayBody, TenantInfoResponse,
-        TriggerBody, RUN_NAME_MAX_CHARS,
+        EventCursorDirection, GuestLifecycleResponse, MutationAdmissionResponse,
+        PatchAcceptedResponse, PatchAcceptedStatus, PatchRejectedResponse, PatchRejectedStatus,
+        PatchStatusResponse, RegisterQueuedResponse, RegisterQueuedStatus, RegisterSettledResponse,
+        RegisterSettledStatus, ReplayBody, TenantInfoResponse, TriggerBody, RUN_NAME_MAX_CHARS,
     };
     use crate::http::{
         dto::UpcomingInstanceResponse, event_enrichment::normalized_rows, logs_resolver::LogsError,
     };
     use axum::{body::to_bytes, http::StatusCode};
+    use chrono::{DateTime, Utc};
     use tickr_proto::tickr_api as api;
     use uuid::Uuid;
     #[test]
@@ -5932,23 +6003,32 @@ mod tests {
         );
     }
 
-    /// Wire-contract guard: `TenantInfoResponse` must serialize to exactly the
-    /// snake-case shape the openapi `TenantInfo` schema (and the UI type) expect
-    /// — `slug`, `id`, `workflow_count`. If a field is renamed or re-cased here
-    /// without updating `console/openapi.yaml`, the Console silently reads `undefined`;
-    /// this pins the three keys so that drift fails a test instead.
+    /// Wire-contract guard: `TenantInfoResponse` stays snake-case while exposing
+    /// the local Guest lifecycle without adding identity to Health.
     #[test]
-    fn tenant_info_response_serializes_snake_case() {
+    fn tenant_info_response_serializes_guest_lifecycle() {
+        let lease_deadline = "2030-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let drain_deadline = "2030-01-01T00:05:00Z".parse::<DateTime<Utc>>().unwrap();
         let json = serde_json::to_value(TenantInfoResponse {
-            slug: "default".to_string(),
+            slug: "gentle-comet".to_string(),
             id: "4f1c0000-0000-5000-8000-000000000000".to_string(),
             workflow_count: 12,
+            tier: Some("guest".to_owned()),
+            lease_deadline: Some(lease_deadline),
+            drain_deadline: Some(drain_deadline),
+            lifecycle: Some(GuestLifecycleResponse::Draining),
+            mutation_admission: MutationAdmissionResponse::Closed,
+            guest_frontend_url: Some("https://guest.tickr.io".to_owned()),
         })
         .expect("serialize");
-        assert_eq!(json["slug"], "default");
-        assert_eq!(json["id"], "4f1c0000-0000-5000-8000-000000000000");
+        assert_eq!(json["slug"], "gentle-comet");
         assert_eq!(json["workflow_count"], 12);
-        // No camelCase leak.
+        assert_eq!(json["tier"], "guest");
+        assert_eq!(json["lease_deadline"], "2030-01-01T00:00:00Z");
+        assert_eq!(json["drain_deadline"], "2030-01-01T00:05:00Z");
+        assert_eq!(json["lifecycle"], "draining");
+        assert_eq!(json["mutation_admission"], "closed");
+        assert_eq!(json["guest_frontend_url"], "https://guest.tickr.io");
         assert!(json.get("workflowCount").is_none());
     }
 

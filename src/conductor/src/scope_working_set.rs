@@ -19,10 +19,6 @@ pub async fn write_event_captures(
     operation_owner: Uuid,
     captures: &[NamedEnvelope],
 ) -> Result<()> {
-    if captures.is_empty() {
-        return Ok(());
-    }
-
     let owner = tickr_ctx::scope::sanitize_segment(run_id);
     let mut values = captures
         .iter()
@@ -91,6 +87,11 @@ fn capture_claim_id<'a>(operation_owner: Uuid, keys: impl Iterator<Item = &'a st
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sqlx::sqlite::SqlitePoolOptions;
+    use tickr_migrations::backend::{RepositoryFactory, WriterRepositoryBundle};
+    use tickr_migrations::scope_repository::ScopeReadOutcome;
+    use tickr_migrations::{apply_sqlite, sqlite_writer_options, MigrationTarget};
+    use tickr_proto::config::DataPlaneSql;
 
     #[test]
     fn claim_identity_depends_on_owner_and_ordered_keys_not_payload() {
@@ -100,5 +101,44 @@ mod tests {
         let changed_keys = capture_claim_id(owner, ["run/a", "run/c"].into_iter());
         assert_eq!(first, retry);
         assert_ne!(first, changed_keys);
+    }
+
+    #[tokio::test]
+    async fn empty_event_variables_still_create_signal_owned_scope() {
+        let directory = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", directory.path().join("scope.db").display());
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(sqlite_writer_options(&url, true).unwrap())
+            .await
+            .unwrap();
+        apply_sqlite(MigrationTarget::Conductor, &pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        let writer: WriterRepositoryBundle = RepositoryFactory::new(DataPlaneSql::Sqlite { url })
+            .open_writer()
+            .await
+            .unwrap();
+        let signal_id = Uuid::new_v4();
+
+        write_event_captures(
+            &writer,
+            "default",
+            signal_id,
+            &signal_id.to_string(),
+            signal_id,
+            &[],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            writer
+                .read_tickr_ctx_scope(signal_id, Utc::now())
+                .await
+                .unwrap(),
+            ScopeReadOutcome::Present(Vec::new())
+        );
     }
 }

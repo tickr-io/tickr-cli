@@ -19,6 +19,8 @@ import { Breadcrumb } from './Breadcrumb';
 import { Separator } from './ui/separator';
 import { Button } from './ui/button';
 import { useTheme } from '@/contexts/ThemeContext';
+import { TenantLifecycleProvider } from '@/contexts/TenantLifecycleContext';
+import { GuestLifecycleBanner } from './GuestLifecycleBanner';
 
 interface NavItem {
   to: string;
@@ -86,6 +88,7 @@ export function Layout() {
       : '/activity/events';
 
   return (
+    <TenantLifecycleProvider>
     <div className="flex h-screen w-screen overflow-hidden bg-background text-foreground">
       <aside
         className={cn(
@@ -181,10 +184,12 @@ export function Layout() {
           <Breadcrumb />
           <div className={collapsed ? undefined : 'md:hidden'}><ThemeToggle /></div>
         </header>
+        <GuestLifecycleBanner />
         <div className="flex-1 overflow-y-auto p-6">
           <Outlet />
         </div>
       </main>
     </div>
+    </TenantLifecycleProvider>
   );
 }

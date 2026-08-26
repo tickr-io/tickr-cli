@@ -214,7 +214,9 @@ fn validate_lease(
     let created_at = parse_timestamp(&lease.created_at, "lease creation")?;
     let expires_at = parse_timestamp(&lease.expires_at, "lease expiry")?;
     let drain_deadline = parse_timestamp(&lease.drain_deadline, "lease drain deadline")?;
-    if created_at >= expires_at || expires_at >= drain_deadline {
+    if expires_at - created_at != chrono::Duration::hours(3)
+        || drain_deadline - expires_at != chrono::Duration::minutes(5)
+    {
         return Err(BootstrapValidationError::InvalidLeaseLifecycle);
     }
     if expires_at <= now {

@@ -1428,6 +1428,11 @@ export interface components {
          * @description Public API contract.
          * @enum {string}
          */
+        GuestLifecycleResponse: "active" | "draining" | "fenced" | "expired";
+        /**
+         * @description Public API contract.
+         * @enum {string}
+         */
         HealthCoordinationRole: "command_bus" | "task_dispatch" | "task_events" | "task_cancellation" | "compaction_staging" | "lifecycle_work" | "log_staging" | "scope_store" | "scope_reader" | "ingress_idempotency_store" | "liveness_watchdog" | "signal_applied_notifier" | "executor_fleet_status" | "event_ingress";
         /**
          * @description Public API contract.
@@ -1570,6 +1575,8 @@ export interface components {
                 [key: string]: number;
             };
         };
+        /** @enum {string} */
+        MutationAdmissionResponse: "allowed" | "closed";
         NormalizedEvent: {
             facts: components["schemas"]["EventFacts"];
             references: components["schemas"]["EventReference"][];
@@ -1841,10 +1848,17 @@ export interface components {
             marker_present: boolean;
         };
         TaskLogsDocument: components["schemas"]["TaskLogs"] | components["schemas"]["TaskLogBatchResponse"];
-        /** @description Public API contract. */
         TenantInfo: {
+            /** Format: date-time */
+            drain_deadline?: string | null;
+            guest_frontend_url?: string | null;
             id: string;
+            /** Format: date-time */
+            lease_deadline?: string | null;
+            lifecycle?: null | components["schemas"]["GuestLifecycleResponse"];
+            mutation_admission: components["schemas"]["MutationAdmissionResponse"];
             slug: string;
+            tier?: string | null;
             /** Format: int64 */
             workflow_count: number;
         };

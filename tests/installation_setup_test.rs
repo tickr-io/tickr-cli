@@ -51,17 +51,23 @@ fn authenticated_bootstrap_with_credential(
 
 fn guest_bootstrap(tenant_slug: &str) -> InstallationBootstrap {
     let mut bootstrap = authenticated_bootstrap(tenant_slug);
-    let Some(Variant::Authenticated(authenticated)) = bootstrap.variant.take() else {
-        unreachable!("authenticated_bootstrap always carries its authenticated variant");
+    let Some(Variant::Authenticated(mut authenticated)) = bootstrap.variant.take() else {
+        unreachable!();
     };
+    let credential = authenticated
+        .credential
+        .as_mut()
+        .expect("fixture credential");
+    credential.created_at = "2999-01-01T00:00:00Z".to_owned();
+    credential.expires_at = "2999-01-01T03:00:00Z".to_owned();
     bootstrap.tenant_tier = TenantTier::Guest as i32;
     bootstrap.variant = Some(Variant::Guest(GuestBootstrap {
         credential: authenticated.credential,
         lease: Some(GuestLease {
             lease_id: GUEST_LEASE_ID.to_owned(),
-            created_at: "2026-01-01T00:00:00Z".to_owned(),
-            expires_at: "2999-01-01T00:00:00Z".to_owned(),
-            drain_deadline: "2999-01-01T00:05:00Z".to_owned(),
+            created_at: "2999-01-01T00:00:00Z".to_owned(),
+            expires_at: "2999-01-01T03:00:00Z".to_owned(),
+            drain_deadline: "2999-01-01T03:05:00Z".to_owned(),
             expiry_operation_id: "00000000-0000-4000-8000-000000000002".to_owned(),
         }),
     }));
@@ -168,6 +174,9 @@ impl CommandRoots {
             .env("TICKR_HOME", self.unrelated_release.join("missing-release"))
             .env_remove("TICKR_CONTROL_PLANE_BEARER_TOKEN")
             .env_remove("TICKR_ALLOW_INSECURE_CONTROL_PLANE_LOOPBACK")
+            .env("TICKR_RELAY_KEEPALIVE_INTERVAL_SECONDS", "30")
+            .env("TICKR_RELAY_KEEPALIVE_TIMEOUT_SECONDS", "10")
+            .env("TICKR_RELAY_MAX_HALF_OPEN_SECONDS", "40")
             .env("NO_COLOR", "1");
         if let Some(bearer) = inherited_bearer {
             command.env("TICKR_CONTROL_PLANE_BEARER_TOKEN", bearer);
@@ -269,8 +278,8 @@ fn guest_bootstrap_reaches_shared_store_selector_and_startup_path() {
     assert!(created.status.success(), "{}", rendered(&created));
     assert!(!rendered(&created).contains(RAW_CREDENTIAL));
     let output = rendered(&created);
-    assert!(output.contains("Guest lease expires: 2999-01-01T00:00:00Z"));
-    assert!(output.contains("Guest drain deadline: 2999-01-01T00:05:00Z"));
+    assert!(output.contains("Guest lease expires: 2999-01-01T03:00:00Z"));
+    assert!(output.contains("Guest drain deadline: 2999-01-01T03:05:00Z"));
     assert!(output.contains("Expiry operation: 00000000-0000-4000-8000-000000000002"));
 
     assert_eq!(
@@ -290,7 +299,7 @@ fn guest_bootstrap_reaches_shared_store_selector_and_startup_path() {
     assert_eq!(configuration["guest_lease"]["lease_id"], GUEST_LEASE_ID);
     assert_eq!(
         configuration["guest_lease"]["created_at"],
-        "2026-01-01T00:00:00Z"
+        "2999-01-01T00:00:00Z"
     );
     assert_eq!(
         configuration["guest_lease"]["expires_at"],
@@ -298,7 +307,7 @@ fn guest_bootstrap_reaches_shared_store_selector_and_startup_path() {
     );
     assert_eq!(
         configuration["guest_lease"]["drain_deadline"],
-        "2999-01-01T00:05:00Z"
+        "2999-01-01T03:05:00Z"
     );
     assert_eq!(
         configuration["guest_lease"]["expiry_operation_id"],

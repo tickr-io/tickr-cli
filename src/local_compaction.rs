@@ -1109,28 +1109,30 @@ mod tests {
             Corruption::CorruptCompactionPayload,
             Corruption::UnknownCompactionVersion,
         ];
+        let tenant_id = tickr_proto::TenantId::from_slug("local-compaction-corruption");
         for corruption in cases {
             let formation = drain_formation().await;
             corrupt(&formation, corruption).await;
             let data_directory = DataDirectory::admit(&formation.data_path).unwrap();
             let writer = open_writer(&formation.database_url).await;
-            let quarantined = match LocalCompactionDrain::new(&writer, &data_directory)
-                .drain_next()
-                .await
-            {
-                Ok(progressed) => {
-                    assert!(progressed, "quarantine must settle the staged delivery");
-                    true
-                }
-                Err(error) => {
-                    assert!(
-                        format!("{error:#}").contains(corruption.expected()),
-                        "unexpected retryable error for {}: {error:#}",
-                        corruption.expected()
-                    );
-                    false
-                }
-            };
+            let quarantined =
+                match LocalCompactionDrain::new_for_tenant(&writer, &data_directory, tenant_id)
+                    .drain_next()
+                    .await
+                {
+                    Ok(progressed) => {
+                        assert!(progressed, "quarantine must settle the staged delivery");
+                        true
+                    }
+                    Err(error) => {
+                        assert!(
+                            format!("{error:#}").contains(corruption.expected()),
+                            "unexpected retryable error for {}: {error:#}",
+                            corruption.expected()
+                        );
+                        false
+                    }
+                };
             writer.close().await;
             drop(data_directory);
 

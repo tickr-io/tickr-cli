@@ -53,6 +53,7 @@ use tonic::{Code, Request, Status, Streaming};
 use uuid::Uuid;
 
 const FORMATION_PROFILE_METADATA: &str = "x-tickr-formation-profile";
+const RELAY_ADMITTED_METADATA: &str = "x-tickr-relay-admitted";
 
 // Global channel for sending relay messages
 static RELAY_TX: LazyLock<Arc<Mutex<Option<mpsc::Sender<ConductorRelayMessage>>>>> =
@@ -165,12 +166,14 @@ async fn accept_control_plane_delivery(
     repositories: &tickr_migrations::backend::WriterRepositoryBundle,
     outbound: &mpsc::Sender<ConductorRelayMessage>,
     message: ConductorRelayMessage,
-) -> Result<(ConductorRelayMessage, Option<RelayDelivery>)> {
+) -> Result<(Option<ConductorRelayMessage>, Option<RelayDelivery>)> {
+    use tickr_migrations::definition_repository::RelayAcceptedEffectSettlement;
+
     if message.entity_type != EntityType::RelayDelivery as i32 {
         if is_unsettled_control_plane_effect(message.entity_type) {
             anyhow::bail!("unsettled Control-plane effect envelope is no longer admitted");
         }
-        return Ok((message, None));
+        return Ok((Some(message), None));
     }
 
     let delivery = RelayDelivery::decode(&message.payload[..])
@@ -183,12 +186,13 @@ async fn accept_control_plane_delivery(
         anyhow::bail!("Control-plane relay delivery carries inconsistent identity or route");
     }
     let payload_fingerprint = hex::encode(Sha256::digest(&delivery.payload));
-    let fence = repositories
+    let acceptance = repositories
         .accept_control_plane_delivery(
             &delivery.effect_id,
             &delivery.source_adapter,
             delivery.effect_kind,
             &payload_fingerprint,
+            Utc::now(),
         )
         .await
         .context("persist Control-plane delivery acceptance")?
@@ -197,12 +201,12 @@ async fn accept_control_plane_delivery(
         effect_id: delivery.effect_id.clone(),
         source_adapter: delivery.source_adapter.clone(),
         effect_kind: delivery.effect_kind,
-        tenant_slug: Some(fence.tenant_slug),
-        tenant_id: Some(fence.tenant_id.to_string()),
-        formation_profile: Some(fence.formation_profile),
-        expiry_operation_id: Some(fence.expiry_operation_id.to_string()),
-        drain_deadline: Some(fence.drain_deadline.to_rfc3339()),
-        fence_generation: Some(fence.generation),
+        tenant_slug: Some(acceptance.fence.tenant_slug),
+        tenant_id: Some(acceptance.fence.tenant_id.to_string()),
+        formation_profile: Some(acceptance.fence.formation_profile),
+        expiry_operation_id: Some(acceptance.fence.expiry_operation_id.to_string()),
+        drain_deadline: Some(acceptance.fence.drain_deadline.to_rfc3339()),
+        fence_generation: Some(acceptance.fence.generation),
     };
     outbound
         .send(ConductorRelayMessage {
@@ -214,26 +218,39 @@ async fn accept_control_plane_delivery(
         .await
         .context("send durable Control-plane delivery acceptance")?;
 
-    Ok((
-        ConductorRelayMessage {
-            entity_type: delivery.effect_kind,
-            payload: delivery.payload.clone(),
-            tenant_id: message.tenant_id,
-            tenant_slug: message.tenant_slug,
-        },
-        Some(delivery),
-    ))
+    match acceptance.settlement {
+        RelayAcceptedEffectSettlement::Pending => Ok((
+            Some(ConductorRelayMessage {
+                entity_type: delivery.effect_kind,
+                payload: delivery.payload.clone(),
+                tenant_id: message.tenant_id,
+                tenant_slug: message.tenant_slug,
+            }),
+            Some(delivery),
+        )),
+        RelayAcceptedEffectSettlement::Applied => {
+            send_control_plane_settlement(outbound, &delivery, RelaySettlementState::Applied)
+                .await?;
+            Ok((None, None))
+        }
+        RelayAcceptedEffectSettlement::TenantExpired => {
+            send_control_plane_settlement(outbound, &delivery, RelaySettlementState::TenantExpired)
+                .await?;
+            Ok((None, None))
+        }
+    }
 }
 
-async fn settle_control_plane_delivery(
+async fn send_control_plane_settlement(
     outbound: &mpsc::Sender<ConductorRelayMessage>,
     delivery: &RelayDelivery,
+    state: RelaySettlementState,
 ) -> Result<()> {
     let settlement = RelaySettlement {
         effect_id: delivery.effect_id.clone(),
         source_adapter: delivery.source_adapter.clone(),
         effect_kind: delivery.effect_kind,
-        state: RelaySettlementState::Applied as i32,
+        state: state as i32,
         domain_result: None,
     };
     outbound
@@ -245,6 +262,27 @@ async fn settle_control_plane_delivery(
         })
         .await
         .context("send terminal Control-plane application settlement")
+}
+
+async fn settle_control_plane_delivery(
+    repositories: &tickr_migrations::backend::WriterRepositoryBundle,
+    outbound: &mpsc::Sender<ConductorRelayMessage>,
+    delivery: &RelayDelivery,
+) -> Result<()> {
+    use tickr_migrations::definition_repository::RelayAcceptedEffectSettlement;
+
+    let settlement = repositories
+        .settle_control_plane_delivery(&delivery.effect_id)
+        .await
+        .context("persist terminal Control-plane application settlement")?;
+    let state = match settlement {
+        RelayAcceptedEffectSettlement::Applied => RelaySettlementState::Applied,
+        RelayAcceptedEffectSettlement::TenantExpired => RelaySettlementState::TenantExpired,
+        RelayAcceptedEffectSettlement::Pending => {
+            anyhow::bail!("Control-plane application remained pending after durable settlement")
+        }
+    };
+    send_control_plane_settlement(outbound, delivery, state).await
 }
 
 struct PendingRelaySettlement {
@@ -578,6 +616,8 @@ mod relay_settlement_tests {
                 "lite-local",
                 Uuid::new_v4(),
                 Utc::now() + chrono::Duration::minutes(5),
+                Some(Utc::now()),
+                Some(tickr_migrations::definition_repository::GuestMutationLifecycle::Active),
             )
             .await
             .unwrap();
@@ -611,7 +651,7 @@ mod relay_settlement_tests {
             "acceptance is not terminal settlement"
         );
 
-        settle_control_plane_delivery(&tx, &accepted_delivery)
+        settle_control_plane_delivery(&repository, &tx, &accepted_delivery)
             .await
             .unwrap();
         let settled = rx.recv().await.unwrap();
@@ -769,13 +809,20 @@ where
             .parse()
             .expect("validated Formation profile is gRPC metadata"),
     );
-    client
+    let response = client
         .stream_conductor_relay(request)
         .await
-        .map(tonic::Response::into_inner)
-        .map_err(classify_relay_status)
+        .map_err(classify_relay_status)?;
+    if !response
+        .metadata()
+        .get(RELAY_ADMITTED_METADATA)
+        .is_some_and(|value| value.as_encoded_bytes() == b"true")
+    {
+        return Err(RelayEstablishmentError::Protocol);
+    }
+    Ok(response.into_inner())
 }
-fn authoritative_guest_admission() -> Result<Option<GuestAdmission>> {
+pub fn authoritative_guest_admission() -> Result<Option<GuestAdmission>> {
     use tickr_proto::installation::{
         GUEST_ACTIVE_DEFINITION_LIMIT, GUEST_CONCURRENT_TENANT_INSTANCE_LIMIT,
         GUEST_CONCURRENT_WORKFLOW_INSTANCE_LIMIT, GUEST_DRAIN_DEADLINE_ENV,
@@ -796,7 +843,6 @@ fn authoritative_guest_admission() -> Result<Option<GuestAdmission>> {
         }
         return Ok(None);
     };
-
     let operation = Uuid::parse_str(&expiry_operation_id)
         .context("Guest Expiry operation identity is malformed")?;
     if operation.is_nil() {
@@ -808,10 +854,9 @@ fn authoritative_guest_admission() -> Result<Option<GuestAdmission>> {
     let drain = DateTime::parse_from_rfc3339(&drain_deadline)
         .context("Guest drain deadline is malformed")?
         .with_timezone(&Utc);
-    if drain != lease + chrono::Duration::minutes(5) {
-        anyhow::bail!("Guest drain deadline must be exactly five minutes after lease deadline");
+    if drain - lease != chrono::Duration::minutes(5) {
+        anyhow::bail!("Guest admission deadlines are inconsistent");
     }
-
     Ok(Some(GuestAdmission {
         expiry_operation_id,
         lease_deadline,
@@ -3220,20 +3265,35 @@ async fn install_relay_recipient_fence(
     repositories: &tickr_migrations::backend::WriterRepositoryBundle,
     relay_config: &ControlPlaneRelayConfig,
 ) -> Result<tickr_migrations::definition_repository::RelayRecipientFence> {
+    use tickr_migrations::definition_repository::GuestMutationLifecycle;
+
     let guest = authoritative_guest_admission()?;
-    let (expiry_operation_id, drain_deadline) = match guest {
-        Some(guest) => (
-            Uuid::parse_str(&guest.expiry_operation_id)
-                .context("Guest Expiry operation identity is malformed")?,
-            DateTime::parse_from_rfc3339(&guest.drain_deadline)
-                .context("Guest drain deadline is malformed")?
-                .with_timezone(&Utc),
-        ),
+    let (expiry_operation_id, drain_deadline, lease_deadline, lifecycle) = match guest {
+        Some(guest) => {
+            let lease_deadline = DateTime::parse_from_rfc3339(&guest.lease_deadline)
+                .context("Guest lease deadline is malformed")?
+                .with_timezone(&Utc);
+            (
+                Uuid::parse_str(&guest.expiry_operation_id)
+                    .context("Guest Expiry operation identity is malformed")?,
+                DateTime::parse_from_rfc3339(&guest.drain_deadline)
+                    .context("Guest drain deadline is malformed")?
+                    .with_timezone(&Utc),
+                Some(lease_deadline),
+                Some(if Utc::now() >= lease_deadline {
+                    GuestMutationLifecycle::Draining
+                } else {
+                    GuestMutationLifecycle::Active
+                }),
+            )
+        }
         None => (
             Uuid::nil(),
             DateTime::parse_from_rfc3339("9999-12-31T23:59:59Z")
                 .expect("recipient-fence sentinel is valid RFC3339")
                 .with_timezone(&Utc),
+            None,
+            None,
         ),
     };
     repositories
@@ -3244,6 +3304,8 @@ async fn install_relay_recipient_fence(
             relay_config.formation_profile(),
             expiry_operation_id,
             drain_deadline,
+            lease_deadline,
+            lifecycle,
         )
         .await
         .context("install durable relay recipient fence")
@@ -3483,6 +3545,9 @@ async fn try_run_streaming(
                                 msg,
                             )
                             .await?;
+                        let Some(msg) = msg else {
+                            continue;
+                        };
                         match EntityType::try_from(msg.entity_type) {
                             Ok(EntityType::TaskQueueItem) => {
                                 // 1. Decode the published dispatch contract and print it
@@ -3566,7 +3631,12 @@ async fn try_run_streaming(
                                     eprintln!("Failed to deserialize TaskQueueRepoItem");
                                 }
                                 if let Some(delivery) = control_plane_delivery.as_ref() {
-                                    settle_control_plane_delivery(&tx_for_updates, delivery).await?;
+                                    settle_control_plane_delivery(
+                                        definition_repository.as_ref(),
+                                        &tx_for_updates,
+                                        delivery,
+                                    )
+                                    .await?;
                                 }
                             },
                             Ok(EntityType::CancelTask) => {
@@ -3579,7 +3649,12 @@ async fn try_run_streaming(
                                     .await
                                     .map_err(anyhow::Error::msg)?;
                                 if let Some(delivery) = control_plane_delivery.as_ref() {
-                                    settle_control_plane_delivery(&tx_for_updates, delivery).await?;
+                                    settle_control_plane_delivery(
+                                        definition_repository.as_ref(),
+                                        &tx_for_updates,
+                                        delivery,
+                                    )
+                                    .await?;
                                 }
                             },
                             Ok(EntityType::Compaction) => {
@@ -3597,7 +3672,12 @@ async fn try_run_streaming(
                                     workflow_instance_id, state
                                 );
                                 if let Some(delivery) = control_plane_delivery.as_ref() {
-                                    settle_control_plane_delivery(&tx_for_updates, delivery).await?;
+                                    settle_control_plane_delivery(
+                                        definition_repository.as_ref(),
+                                        &tx_for_updates,
+                                        delivery,
+                                    )
+                                    .await?;
                                 }
                             },
                             Ok(EntityType::CancelPrecondition) => {
@@ -3608,7 +3688,12 @@ async fn try_run_streaming(
                                 crate::gate_index_lifecycle::gate_index()
                                     .unregister(workflow_instance_id, edge_id);
                                 if let Some(delivery) = control_plane_delivery.as_ref() {
-                                    settle_control_plane_delivery(&tx_for_updates, delivery).await?;
+                                    settle_control_plane_delivery(
+                                        definition_repository.as_ref(),
+                                        &tx_for_updates,
+                                        delivery,
+                                    )
+                                    .await?;
                                 }
                             },
                             Ok(EntityType::DispatchPrecondition) => {
@@ -3625,7 +3710,12 @@ async fn try_run_streaming(
                                     precondition.captures_spec,
                                 )?;
                                 if let Some(delivery) = control_plane_delivery.as_ref() {
-                                    settle_control_plane_delivery(&tx_for_updates, delivery).await?;
+                                    settle_control_plane_delivery(
+                                        definition_repository.as_ref(),
+                                        &tx_for_updates,
+                                        delivery,
+                                    )
+                                    .await?;
                                 }
                             },
                             Ok(EntityType::RelaySettlement) => {
@@ -3646,7 +3736,12 @@ async fn try_run_streaming(
                                 signal_applied_notifier
                                     .notify_bytag_cancel_materialized(signal_id);
                                 if let Some(delivery) = control_plane_delivery.as_ref() {
-                                    settle_control_plane_delivery(&tx_for_updates, delivery).await?;
+                                    settle_control_plane_delivery(
+                                        definition_repository.as_ref(),
+                                        &tx_for_updates,
+                                        delivery,
+                                    )
+                                    .await?;
                                 }
                             },
                             Ok(EntityType::PatchOutcome) => {
@@ -3688,7 +3783,12 @@ async fn try_run_streaming(
                                     crate::patch_pipeline::OutcomeCorrelation::Absorbed => {}
                                 }
                                 if let Some(delivery) = control_plane_delivery.as_ref() {
-                                    settle_control_plane_delivery(&tx_for_updates, delivery).await?;
+                                    settle_control_plane_delivery(
+                                        definition_repository.as_ref(),
+                                        &tx_for_updates,
+                                        delivery,
+                                    )
+                                    .await?;
                                 }
                             },
                             Ok(other) => {
@@ -3854,7 +3954,7 @@ async fn run_streaming_lite_at(
             Ok(()) if shutdown_token.is_cancelled() => return Ok(()),
             Ok(()) => eprintln!("Tickr Lite relay stream ended; reconnecting..."),
             Err(error) => {
-                eprintln!("Tickr Lite relay error: {error}; reconnecting in {backoff_ms}ms...")
+                eprintln!("Tickr Lite relay error: {error:#}; reconnecting in {backoff_ms}ms...")
             }
         }
         if started.elapsed() >= STABLE_THRESHOLD {
@@ -3901,6 +4001,9 @@ async fn try_run_streaming_lite(
                     message,
                 )
                 .await?;
+                let Some(message) = message else {
+                    continue;
+                };
                 match EntityType::try_from(message.entity_type) {
                     Ok(EntityType::TaskQueueItem) => {
                         let dispatch = tc::TaskDispatch::decode(&message.payload[..])?;
@@ -3945,19 +4048,34 @@ async fn try_run_streaming_lite(
                             "send local Delivered event: {error}"
                         ))?;
                         if let Some(delivery) = control_plane_delivery.as_ref() {
-                            settle_control_plane_delivery(&tx, delivery).await?;
+                            settle_control_plane_delivery(
+                                definition_repository.as_ref(),
+                                &tx,
+                                delivery,
+                            )
+                            .await?;
                         }
                     }
                     Ok(EntityType::CancelTask) => {
                         roles.stage_task_cancellation(&message.payload).await?;
                         if let Some(delivery) = control_plane_delivery.as_ref() {
-                            settle_control_plane_delivery(&tx, delivery).await?;
+                            settle_control_plane_delivery(
+                                definition_repository.as_ref(),
+                                &tx,
+                                delivery,
+                            )
+                            .await?;
                         }
                     }
                     Ok(EntityType::Compaction) => {
                         roles.stage_compaction(&message.payload).await?;
                         if let Some(delivery) = control_plane_delivery.as_ref() {
-                            settle_control_plane_delivery(&tx, delivery).await?;
+                            settle_control_plane_delivery(
+                                definition_repository.as_ref(),
+                                &tx,
+                                delivery,
+                            )
+                            .await?;
                         }
                     }
                     Ok(EntityType::CancelPrecondition) => {
@@ -3968,7 +4086,12 @@ async fn try_run_streaming_lite(
                         crate::gate_index_lifecycle::gate_index()
                             .unregister(workflow_instance_id, edge_id);
                         if let Some(delivery) = control_plane_delivery.as_ref() {
-                            settle_control_plane_delivery(&tx, delivery).await?;
+                            settle_control_plane_delivery(
+                                definition_repository.as_ref(),
+                                &tx,
+                                delivery,
+                            )
+                            .await?;
                         }
                     }
                     Ok(EntityType::DispatchPrecondition) => {
@@ -3985,7 +4108,12 @@ async fn try_run_streaming_lite(
                             precondition.captures_spec,
                         )?;
                         if let Some(delivery) = control_plane_delivery.as_ref() {
-                            settle_control_plane_delivery(&tx, delivery).await?;
+                            settle_control_plane_delivery(
+                                definition_repository.as_ref(),
+                                &tx,
+                                delivery,
+                            )
+                            .await?;
                         }
                     }
                     Ok(EntityType::RelaySettlement) => {
@@ -4005,7 +4133,12 @@ async fn try_run_streaming_lite(
                         .await?;
                         roles.signal_applied(signal_id);
                         if let Some(delivery) = control_plane_delivery.as_ref() {
-                            settle_control_plane_delivery(&tx, delivery).await?;
+                            settle_control_plane_delivery(
+                                definition_repository.as_ref(),
+                                &tx,
+                                delivery,
+                            )
+                            .await?;
                         }
                     }
                     Ok(EntityType::PatchOutcome) => {
@@ -4016,7 +4149,12 @@ async fn try_run_streaming_lite(
                         )
                         .await?;
                         if let Some(delivery) = control_plane_delivery.as_ref() {
-                            settle_control_plane_delivery(&tx, delivery).await?;
+                            settle_control_plane_delivery(
+                                definition_repository.as_ref(),
+                                &tx,
+                                delivery,
+                            )
+                            .await?;
                         }
                     }
                     Ok(other) => {
@@ -4170,9 +4308,14 @@ mod relay_security_tests {
                 }
                 drop(response_tx);
             });
-            Ok(Response::new(Box::pin(
-                tokio_stream::wrappers::ReceiverStream::new(response_rx),
-            )))
+            let stream: RelayStream =
+                Box::pin(tokio_stream::wrappers::ReceiverStream::new(response_rx));
+            let mut response = Response::new(stream);
+            response.metadata_mut().insert(
+                RELAY_ADMITTED_METADATA,
+                "true".parse().expect("static test metadata is valid"),
+            );
+            Ok(response)
         }
     }
 
@@ -4219,7 +4362,11 @@ mod relay_security_tests {
                 .await
                 .map_err(|_| Status::unavailable("relay origin unavailable"))?;
             let response = client.stream_conductor_relay(upstream_request).await?;
-            Ok(Response::new(Box::pin(response.into_inner())))
+            let metadata = response.metadata().clone();
+            let stream: RelayStream = Box::pin(response.into_inner());
+            let mut response = Response::new(stream);
+            *response.metadata_mut() = metadata;
+            Ok(response)
         }
     }
 
@@ -4982,7 +5129,7 @@ mod lite_relay_tests {
     static ENVIRONMENT_LOCK: Mutex<()> = Mutex::new(());
 
     struct RelayEnvironment {
-        previous: [(&'static str, Option<OsString>); 8],
+        previous: [(&'static str, Option<OsString>); 9],
     }
 
     impl RelayEnvironment {
@@ -5003,6 +5150,10 @@ mod lite_relay_tests {
                     ),
                     ("TICKR_TENANT_SLUG", std::env::var_os("TICKR_TENANT_SLUG")),
                     ("TICKR_TENANT_ID", std::env::var_os("TICKR_TENANT_ID")),
+                    (
+                        "TICKR_FORMATION_PROFILE",
+                        std::env::var_os("TICKR_FORMATION_PROFILE"),
+                    ),
                     (
                         "TICKR_CONTROL_PLANE_BEARER_TOKEN",
                         std::env::var_os("TICKR_CONTROL_PLANE_BEARER_TOKEN"),
@@ -5031,6 +5182,7 @@ mod lite_relay_tests {
                 "TICKR_TENANT_ID",
                 TenantId::from_slug(tenant_slug).to_string(),
             );
+            std::env::set_var("TICKR_FORMATION_PROFILE", "lite-local");
             match bearer {
                 Some(bearer) => {
                     std::env::set_var("TICKR_CONTROL_PLANE_BEARER_TOKEN", bearer);
@@ -5063,6 +5215,7 @@ mod lite_relay_tests {
         connections: Arc<AtomicUsize>,
         outage: CancellationToken,
         message: Option<ConductorRelayMessage>,
+        admitted: bool,
     }
 
     #[tonic::async_trait]
@@ -5086,7 +5239,15 @@ mod lite_relay_tests {
                 outage.cancelled().await;
                 drop(tx);
             });
-            Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+            let stream: RelayStream = Box::pin(ReceiverStream::new(rx));
+            let mut response = Response::new(stream);
+            if self.admitted {
+                response.metadata_mut().insert(
+                    RELAY_ADMITTED_METADATA,
+                    "true".parse().expect("static test metadata is valid"),
+                );
+            }
+            Ok(response)
         }
     }
 
@@ -5139,6 +5300,7 @@ mod lite_relay_tests {
         address: std::net::SocketAddr,
         connections: Arc<AtomicUsize>,
         outage: CancellationToken,
+        admitted: bool,
         message: Option<ConductorRelayMessage>,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
@@ -5147,6 +5309,7 @@ mod lite_relay_tests {
                     connections,
                     outage,
                     message,
+                    admitted,
                 }))
                 .serve(address)
                 .await
@@ -5203,6 +5366,7 @@ mod lite_relay_tests {
             address,
             Arc::clone(&connections),
             CancellationToken::new(),
+            true,
             None,
         )
         .await;
@@ -5240,6 +5404,55 @@ mod lite_relay_tests {
     }
 
     #[tokio::test]
+    async fn lite_relay_readiness_waits_for_frontend_admission_proof() {
+        let _lock = ENVIRONMENT_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = probe.local_addr().unwrap();
+        drop(probe);
+        let connections = Arc::new(AtomicUsize::new(0));
+        let server = start_relay(
+            address,
+            Arc::clone(&connections),
+            CancellationToken::new(),
+            false,
+            None,
+        )
+        .await;
+        let _environment =
+            RelayEnvironment::set(&format!("http://{address}"), "unadmitted-relay-tenant");
+        let relay_config = ControlPlaneRelayConfig::from_env().unwrap();
+        let (_directory, repository) = definition_repository().await;
+        let shutdown = CancellationToken::new();
+        let (readiness_tx, mut readiness) = watch::channel(false);
+        let relay = tokio::spawn(run_streaming_lite_at(
+            shutdown.clone(),
+            relay_config,
+            repository,
+            Arc::new(NoopRoles),
+            readiness_tx,
+            None,
+        ));
+
+        await_connections(&connections, 1).await;
+        let opened = tokio::time::timeout(
+            Duration::from_millis(500),
+            readiness.wait_for(|ready| *ready),
+        )
+        .await;
+        assert!(
+            opened.is_err(),
+            "transport establishment without Frontend admission proof opened readiness"
+        );
+        drop(opened);
+        shutdown.cancel();
+        relay.await.unwrap().unwrap();
+        assert!(!*readiness.borrow());
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn lite_relay_survives_outage_and_reconnects() {
         let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = probe.local_addr().unwrap();
@@ -5251,6 +5464,7 @@ mod lite_relay_tests {
             address,
             Arc::clone(&connections),
             first_outage.clone(),
+            true,
             None,
         )
         .await;
@@ -5284,6 +5498,7 @@ mod lite_relay_tests {
             address,
             Arc::clone(&connections),
             CancellationToken::new(),
+            true,
             None,
         )
         .await;
@@ -5338,6 +5553,7 @@ mod lite_relay_tests {
             address,
             Arc::clone(&connections),
             outage.clone(),
+            true,
             Some(message),
         )
         .await;
@@ -5391,7 +5607,14 @@ mod lite_relay_tests {
         drop(socket);
         let connections = Arc::new(AtomicUsize::new(0));
         let outage = CancellationToken::new();
-        let server = start_relay(address, Arc::clone(&connections), outage.clone(), None).await;
+        let server = start_relay(
+            address,
+            Arc::clone(&connections),
+            outage.clone(),
+            true,
+            None,
+        )
+        .await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         let config =
             ControlPlaneRelayConfig::new(&format!("http://{address}"), TEST_BEARER_TOKEN, true)

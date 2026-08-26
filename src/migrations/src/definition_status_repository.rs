@@ -6,8 +6,10 @@ use uuid::Uuid;
 
 use crate::backend::{repository_sqlx_error, RepositoryError, RepositoryErrorKind};
 use crate::definition_repository::{
-    workflow_definition_effect_id, DefinitionAdmissionPolicy, DefinitionApplicationResult,
-    DefinitionStatusTarget, DefinitionStatusVersion, RelayRecipientFence,
+    workflow_definition_effect_id, ControlPlaneDeliveryAcceptance, DefinitionAdmissionPolicy,
+    DefinitionApplicationResult, DefinitionStatusTarget, DefinitionStatusVersion,
+    GuestMutationAdmission, GuestMutationLifecycle, RelayAcceptedEffectSettlement,
+    RelayRecipientFence,
 };
 use crate::encoding::{decode_json, decode_timestamp, encode_json, encode_timestamp, encode_uuid};
 
@@ -595,6 +597,21 @@ pub(crate) async fn settle_application_sqlite(
     Ok(result)
 }
 
+fn validate_guest_projection(
+    expiry_operation_id: Uuid,
+    lease_deadline: Option<DateTime<Utc>>,
+    drain_deadline: DateTime<Utc>,
+    lifecycle: Option<GuestMutationLifecycle>,
+) -> Result<(), RepositoryError> {
+    match (expiry_operation_id.is_nil(), lease_deadline, lifecycle) {
+        (true, None, None) => Ok(()),
+        (false, Some(lease_deadline), Some(_)) if lease_deadline < drain_deadline => Ok(()),
+        _ => Err(rejected(
+            "relay recipient fence carries inconsistent Guest mutation projection",
+        )),
+    }
+}
+
 pub(crate) async fn install_fence_postgres(
     pool: &PgPool,
     tenant_id: Uuid,
@@ -602,15 +619,29 @@ pub(crate) async fn install_fence_postgres(
     formation_profile: &str,
     expiry_operation_id: Uuid,
     drain_deadline: DateTime<Utc>,
+    lease_deadline: Option<DateTime<Utc>>,
+    lifecycle: Option<GuestMutationLifecycle>,
 ) -> Result<RelayRecipientFence, RepositoryError> {
+    validate_guest_projection(
+        expiry_operation_id,
+        lease_deadline,
+        drain_deadline,
+        lifecycle,
+    )?;
     let generation: i64 = sqlx::query_scalar(
-        "INSERT INTO relay_recipient_fences \
-            (tenant_id, tenant_slug, formation_profile, expiry_operation_id, drain_deadline, generation) \
-         VALUES ($1, $2, $3, $4, $5, 1) \
-         ON CONFLICT (tenant_id) DO UPDATE SET \
-            tenant_slug = EXCLUDED.tenant_slug, formation_profile = EXCLUDED.formation_profile, \
-            expiry_operation_id = EXCLUDED.expiry_operation_id, drain_deadline = EXCLUDED.drain_deadline, \
-            generation = relay_recipient_fences.generation + 1, installed_at = now() \
+        "INSERT INTO relay_recipient_fences
+         (tenant_id, tenant_slug, formation_profile, expiry_operation_id, drain_deadline,
+          lease_deadline, guest_lifecycle, generation)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 1)
+         ON CONFLICT (tenant_id) DO UPDATE SET
+           tenant_slug = EXCLUDED.tenant_slug,
+           formation_profile = EXCLUDED.formation_profile,
+           expiry_operation_id = EXCLUDED.expiry_operation_id,
+           drain_deadline = EXCLUDED.drain_deadline,
+           lease_deadline = EXCLUDED.lease_deadline,
+           guest_lifecycle = EXCLUDED.guest_lifecycle,
+           generation = relay_recipient_fences.generation + 1,
+           installed_at = now()
          RETURNING generation",
     )
     .bind(tenant_id)
@@ -618,6 +649,8 @@ pub(crate) async fn install_fence_postgres(
     .bind(formation_profile)
     .bind(expiry_operation_id)
     .bind(drain_deadline)
+    .bind(lease_deadline)
+    .bind(lifecycle.map(GuestMutationLifecycle::as_str))
     .fetch_one(pool)
     .await
     .map_err(repository_sqlx_error)?;
@@ -627,6 +660,8 @@ pub(crate) async fn install_fence_postgres(
         formation_profile: formation_profile.to_owned(),
         expiry_operation_id,
         drain_deadline,
+        lease_deadline,
+        guest_lifecycle: lifecycle,
         generation,
     })
 }
@@ -638,7 +673,15 @@ pub(crate) async fn install_fence_sqlite(
     formation_profile: &str,
     expiry_operation_id: Uuid,
     drain_deadline: DateTime<Utc>,
+    lease_deadline: Option<DateTime<Utc>>,
+    lifecycle: Option<GuestMutationLifecycle>,
 ) -> Result<RelayRecipientFence, RepositoryError> {
+    validate_guest_projection(
+        expiry_operation_id,
+        lease_deadline,
+        drain_deadline,
+        lifecycle,
+    )?;
     let mut tx = pool.begin().await.map_err(repository_sqlx_error)?;
     let generation: Option<i64> =
         sqlx::query_scalar("SELECT generation FROM relay_recipient_fences WHERE tenant_id = ?1")
@@ -648,13 +691,19 @@ pub(crate) async fn install_fence_sqlite(
             .map_err(repository_sqlx_error)?;
     let generation = generation.unwrap_or(0) + 1;
     sqlx::query(
-        "INSERT INTO relay_recipient_fences \
-            (tenant_id, tenant_slug, formation_profile, expiry_operation_id, drain_deadline, generation, installed_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
-         ON CONFLICT (tenant_id) DO UPDATE SET \
-            tenant_slug = excluded.tenant_slug, formation_profile = excluded.formation_profile, \
-            expiry_operation_id = excluded.expiry_operation_id, drain_deadline = excluded.drain_deadline, \
-            generation = excluded.generation, installed_at = excluded.installed_at",
+        "INSERT INTO relay_recipient_fences
+         (tenant_id, tenant_slug, formation_profile, expiry_operation_id, drain_deadline,
+          generation, installed_at, lease_deadline, guest_lifecycle)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT (tenant_id) DO UPDATE SET
+           tenant_slug = excluded.tenant_slug,
+           formation_profile = excluded.formation_profile,
+           expiry_operation_id = excluded.expiry_operation_id,
+           drain_deadline = excluded.drain_deadline,
+           generation = excluded.generation,
+           installed_at = excluded.installed_at,
+           lease_deadline = excluded.lease_deadline,
+           guest_lifecycle = excluded.guest_lifecycle",
     )
     .bind(encode_uuid(tenant_id))
     .bind(tenant_slug)
@@ -663,6 +712,8 @@ pub(crate) async fn install_fence_sqlite(
     .bind(encode_timestamp(drain_deadline))
     .bind(generation)
     .bind(encode_timestamp(Utc::now()))
+    .bind(lease_deadline.map(encode_timestamp))
+    .bind(lifecycle.map(GuestMutationLifecycle::as_str))
     .execute(&mut *tx)
     .await
     .map_err(repository_sqlx_error)?;
@@ -673,8 +724,81 @@ pub(crate) async fn install_fence_sqlite(
         formation_profile: formation_profile.to_owned(),
         expiry_operation_id,
         drain_deadline,
+        lease_deadline,
+        guest_lifecycle: lifecycle,
         generation,
     })
+}
+
+pub(crate) async fn guest_mutation_admission_postgres(
+    pool: &PgPool,
+    now: DateTime<Utc>,
+) -> Result<GuestMutationAdmission, RepositoryError> {
+    let projection: Option<(DateTime<Utc>, String)> = sqlx::query_as(
+        "SELECT lease_deadline, guest_lifecycle
+         FROM relay_recipient_fences
+         WHERE expiry_operation_id <> '00000000-0000-0000-0000-000000000000'::uuid
+         ORDER BY installed_at DESC
+         LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await
+    .map_err(repository_sqlx_error)?;
+    mutation_admission(projection, now)
+}
+
+pub(crate) async fn guest_mutation_admission_sqlite(
+    pool: &SqlitePool,
+    now: DateTime<Utc>,
+) -> Result<GuestMutationAdmission, RepositoryError> {
+    let projection: Option<(i64, String)> = sqlx::query_as(
+        "SELECT lease_deadline, guest_lifecycle
+         FROM relay_recipient_fences
+         WHERE expiry_operation_id <> '00000000-0000-0000-0000-000000000000'
+         ORDER BY installed_at DESC
+         LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await
+    .map_err(repository_sqlx_error)?;
+    mutation_admission(
+        projection
+            .map(|(lease_deadline, lifecycle)| {
+                decode_timestamp(lease_deadline).map(|lease_deadline| (lease_deadline, lifecycle))
+            })
+            .transpose()
+            .map_err(|error| corrupt(error.to_string()))?,
+        now,
+    )
+}
+
+pub(crate) fn mutation_admission(
+    projection: Option<(DateTime<Utc>, String)>,
+    now: DateTime<Utc>,
+) -> Result<GuestMutationAdmission, RepositoryError> {
+    let Some((lease_deadline, lifecycle)) = projection else {
+        return Ok(GuestMutationAdmission::Allowed);
+    };
+    if now >= lease_deadline {
+        return Ok(GuestMutationAdmission::LeaseExpired { lease_deadline });
+    }
+    let lifecycle = GuestMutationLifecycle::parse(&lifecycle)?;
+    if lifecycle != GuestMutationLifecycle::Active {
+        return Ok(GuestMutationAdmission::TenantLifecycle { lifecycle });
+    }
+    Ok(GuestMutationAdmission::Allowed)
+}
+
+fn accepted_effect_deadline_settlement(
+    lifecycle: Option<GuestMutationLifecycle>,
+    drain_deadline: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> RelayAcceptedEffectSettlement {
+    if lifecycle.is_some() && now >= drain_deadline {
+        RelayAcceptedEffectSettlement::TenantExpired
+    } else {
+        RelayAcceptedEffectSettlement::Pending
+    }
 }
 
 pub(crate) async fn accept_server_delivery_postgres(
@@ -683,10 +807,21 @@ pub(crate) async fn accept_server_delivery_postgres(
     source_adapter: &str,
     effect_kind: i32,
     payload_fingerprint: Option<&str>,
-) -> Result<Option<RelayRecipientFence>, RepositoryError> {
+    now: DateTime<Utc>,
+) -> Result<Option<ControlPlaneDeliveryAcceptance>, RepositoryError> {
     let mut tx = pool.begin().await.map_err(repository_sqlx_error)?;
-    let fence: Option<(Uuid, String, String, Uuid, DateTime<Utc>, i64)> = sqlx::query_as(
-        "SELECT tenant_id, tenant_slug, formation_profile, expiry_operation_id, drain_deadline, generation \
+    let fence: Option<(
+        Uuid,
+        String,
+        String,
+        Uuid,
+        DateTime<Utc>,
+        Option<DateTime<Utc>>,
+        Option<String>,
+        i64,
+    )> = sqlx::query_as(
+        "SELECT tenant_id, tenant_slug, formation_profile, expiry_operation_id, drain_deadline,
+                lease_deadline, guest_lifecycle, generation
          FROM relay_recipient_fences ORDER BY installed_at DESC LIMIT 1 FOR UPDATE",
     )
     .fetch_optional(&mut *tx)
@@ -698,17 +833,29 @@ pub(crate) async fn accept_server_delivery_postgres(
         formation_profile,
         expiry_operation_id,
         drain_deadline,
+        lease_deadline,
+        guest_lifecycle_raw,
         generation,
     )) = fence
     else {
         tx.commit().await.map_err(repository_sqlx_error)?;
         return Ok(None);
     };
+    let guest_lifecycle = guest_lifecycle_raw
+        .as_deref()
+        .map(GuestMutationLifecycle::parse)
+        .transpose()?;
+    let deadline_settlement = payload_fingerprint
+        .map_or(RelayAcceptedEffectSettlement::Pending, |_| {
+            accepted_effect_deadline_settlement(guest_lifecycle, drain_deadline, now)
+        });
 
     sqlx::query(
-        "INSERT INTO relay_accepted_effects \
-         (effect_id, source_adapter, effect_kind, payload_fingerprint, tenant_id, fence_generation) \
-         VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (effect_id) DO NOTHING",
+        "INSERT INTO relay_accepted_effects
+         (effect_id, source_adapter, effect_kind, payload_fingerprint, tenant_id,
+          fence_generation, settlement)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT (effect_id) DO NOTHING",
     )
     .bind(effect_id)
     .bind(source_adapter)
@@ -716,40 +863,61 @@ pub(crate) async fn accept_server_delivery_postgres(
     .bind(payload_fingerprint)
     .bind(tenant_id)
     .bind(generation)
+    .bind(deadline_settlement.as_stored())
     .execute(&mut *tx)
     .await
     .map_err(repository_sqlx_error)?;
 
-    let stored: (String, i32, Option<String>, Uuid, i64) = sqlx::query_as(
-        "SELECT source_adapter, effect_kind, payload_fingerprint, tenant_id, fence_generation \
-         FROM relay_accepted_effects WHERE effect_id = $1",
+    let stored: (String, i32, Option<String>, Uuid, i64, Option<String>) = sqlx::query_as(
+        "SELECT source_adapter, effect_kind, payload_fingerprint, tenant_id,
+                fence_generation, settlement
+         FROM relay_accepted_effects WHERE effect_id = $1 FOR UPDATE",
     )
     .bind(effect_id)
     .fetch_one(&mut *tx)
     .await
     .map_err(repository_sqlx_error)?;
-    if stored
+    if (stored.0.clone(), stored.1, stored.2.clone(), stored.3)
         != (
             source_adapter.to_owned(),
             effect_kind,
             payload_fingerprint.map(str::to_owned),
             tenant_id,
-            generation,
         )
     {
         return Err(rejected(
             "Accepted receipt conflicts with stored effect identity or payload",
         ));
     }
+    let settlement = if stored.5.is_none()
+        && deadline_settlement == RelayAcceptedEffectSettlement::TenantExpired
+    {
+        sqlx::query(
+            "UPDATE relay_accepted_effects SET settlement = 'tenant_expired'
+             WHERE effect_id = $1 AND settlement IS NULL",
+        )
+        .bind(effect_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(repository_sqlx_error)?;
+        RelayAcceptedEffectSettlement::TenantExpired
+    } else {
+        RelayAcceptedEffectSettlement::from_stored(stored.5.as_deref())?
+    };
 
     tx.commit().await.map_err(repository_sqlx_error)?;
-    Ok(Some(RelayRecipientFence {
-        tenant_id,
-        tenant_slug,
-        formation_profile,
-        expiry_operation_id,
-        drain_deadline,
-        generation,
+    Ok(Some(ControlPlaneDeliveryAcceptance {
+        fence: RelayRecipientFence {
+            tenant_id,
+            tenant_slug,
+            formation_profile,
+            expiry_operation_id,
+            drain_deadline,
+            lease_deadline,
+            guest_lifecycle,
+            generation: stored.4,
+        },
+        settlement,
     }))
 }
 
@@ -759,10 +927,21 @@ pub(crate) async fn accept_server_delivery_sqlite(
     source_adapter: &str,
     effect_kind: i32,
     payload_fingerprint: Option<&str>,
-) -> Result<Option<RelayRecipientFence>, RepositoryError> {
+    now: DateTime<Utc>,
+) -> Result<Option<ControlPlaneDeliveryAcceptance>, RepositoryError> {
     let mut tx = pool.begin().await.map_err(repository_sqlx_error)?;
-    let fence: Option<(String, String, String, String, i64, i64)> = sqlx::query_as(
-        "SELECT tenant_id, tenant_slug, formation_profile, expiry_operation_id, drain_deadline, generation \
+    let fence: Option<(
+        String,
+        String,
+        String,
+        String,
+        i64,
+        Option<i64>,
+        Option<String>,
+        i64,
+    )> = sqlx::query_as(
+        "SELECT tenant_id, tenant_slug, formation_profile, expiry_operation_id, drain_deadline,
+                lease_deadline, guest_lifecycle, generation
          FROM relay_recipient_fences ORDER BY installed_at DESC LIMIT 1",
     )
     .fetch_optional(&mut *tx)
@@ -774,6 +953,8 @@ pub(crate) async fn accept_server_delivery_sqlite(
         formation_profile,
         expiry_operation_id_raw,
         drain_deadline_raw,
+        lease_deadline_raw,
+        guest_lifecycle_raw,
         generation,
     )) = fence
     else {
@@ -785,11 +966,25 @@ pub(crate) async fn accept_server_delivery_sqlite(
         Uuid::parse_str(&expiry_operation_id_raw).map_err(|error| corrupt(error.to_string()))?;
     let drain_deadline =
         decode_timestamp(drain_deadline_raw).map_err(|error| corrupt(error.to_string()))?;
+    let lease_deadline = lease_deadline_raw
+        .map(decode_timestamp)
+        .transpose()
+        .map_err(|error| corrupt(error.to_string()))?;
+    let guest_lifecycle = guest_lifecycle_raw
+        .as_deref()
+        .map(GuestMutationLifecycle::parse)
+        .transpose()?;
+    let deadline_settlement = payload_fingerprint
+        .map_or(RelayAcceptedEffectSettlement::Pending, |_| {
+            accepted_effect_deadline_settlement(guest_lifecycle, drain_deadline, now)
+        });
 
     sqlx::query(
-        "INSERT INTO relay_accepted_effects \
-         (effect_id, source_adapter, effect_kind, payload_fingerprint, tenant_id, fence_generation) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (effect_id) DO NOTHING",
+        "INSERT INTO relay_accepted_effects
+         (effect_id, source_adapter, effect_kind, payload_fingerprint, tenant_id,
+          fence_generation, settlement)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT (effect_id) DO NOTHING",
     )
     .bind(effect_id)
     .bind(source_adapter)
@@ -797,39 +992,128 @@ pub(crate) async fn accept_server_delivery_sqlite(
     .bind(payload_fingerprint)
     .bind(&tenant_id_raw)
     .bind(generation)
+    .bind(deadline_settlement.as_stored())
     .execute(&mut *tx)
     .await
     .map_err(repository_sqlx_error)?;
 
-    let stored: (String, i32, Option<String>, String, i64) = sqlx::query_as(
-        "SELECT source_adapter, effect_kind, payload_fingerprint, tenant_id, fence_generation \
+    let stored: (String, i32, Option<String>, String, i64, Option<String>) = sqlx::query_as(
+        "SELECT source_adapter, effect_kind, payload_fingerprint, tenant_id,
+                fence_generation, settlement
          FROM relay_accepted_effects WHERE effect_id = ?1",
     )
     .bind(effect_id)
     .fetch_one(&mut *tx)
     .await
     .map_err(repository_sqlx_error)?;
-    if stored
-        != (
-            source_adapter.to_owned(),
-            effect_kind,
-            payload_fingerprint.map(str::to_owned),
-            tenant_id_raw,
-            generation,
-        )
-    {
+    if (
+        stored.0.clone(),
+        stored.1,
+        stored.2.clone(),
+        stored.3.clone(),
+    ) != (
+        source_adapter.to_owned(),
+        effect_kind,
+        payload_fingerprint.map(str::to_owned),
+        tenant_id_raw,
+    ) {
         return Err(rejected(
             "Accepted receipt conflicts with stored effect identity or payload",
         ));
     }
+    let settlement = if stored.5.is_none()
+        && deadline_settlement == RelayAcceptedEffectSettlement::TenantExpired
+    {
+        sqlx::query(
+            "UPDATE relay_accepted_effects SET settlement = 'tenant_expired'
+             WHERE effect_id = ?1 AND settlement IS NULL",
+        )
+        .bind(effect_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(repository_sqlx_error)?;
+        RelayAcceptedEffectSettlement::TenantExpired
+    } else {
+        RelayAcceptedEffectSettlement::from_stored(stored.5.as_deref())?
+    };
 
     tx.commit().await.map_err(repository_sqlx_error)?;
-    Ok(Some(RelayRecipientFence {
-        tenant_id,
-        tenant_slug,
-        formation_profile,
-        expiry_operation_id,
-        drain_deadline,
-        generation,
+    Ok(Some(ControlPlaneDeliveryAcceptance {
+        fence: RelayRecipientFence {
+            tenant_id,
+            tenant_slug,
+            formation_profile,
+            expiry_operation_id,
+            drain_deadline,
+            lease_deadline,
+            guest_lifecycle,
+            generation: stored.4,
+        },
+        settlement,
     }))
+}
+
+pub(crate) async fn settle_server_delivery_postgres(
+    pool: &PgPool,
+    effect_id: &str,
+) -> Result<RelayAcceptedEffectSettlement, RepositoryError> {
+    let mut tx = pool.begin().await.map_err(repository_sqlx_error)?;
+    let stored: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT settlement FROM relay_accepted_effects WHERE effect_id = $1 FOR UPDATE",
+    )
+    .bind(effect_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(repository_sqlx_error)?;
+    let Some(stored) = stored else {
+        return Err(rejected("application names an unaccepted relay effect"));
+    };
+    let settlement = match RelayAcceptedEffectSettlement::from_stored(stored.as_deref())? {
+        RelayAcceptedEffectSettlement::Pending => {
+            sqlx::query(
+                "UPDATE relay_accepted_effects SET settlement = 'applied'
+                 WHERE effect_id = $1 AND settlement IS NULL",
+            )
+            .bind(effect_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(repository_sqlx_error)?;
+            RelayAcceptedEffectSettlement::Applied
+        }
+        terminal => terminal,
+    };
+    tx.commit().await.map_err(repository_sqlx_error)?;
+    Ok(settlement)
+}
+
+pub(crate) async fn settle_server_delivery_sqlite(
+    pool: &SqlitePool,
+    effect_id: &str,
+) -> Result<RelayAcceptedEffectSettlement, RepositoryError> {
+    let mut tx = pool.begin().await.map_err(repository_sqlx_error)?;
+    let stored: Option<Option<String>> =
+        sqlx::query_scalar("SELECT settlement FROM relay_accepted_effects WHERE effect_id = ?1")
+            .bind(effect_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(repository_sqlx_error)?;
+    let Some(stored) = stored else {
+        return Err(rejected("application names an unaccepted relay effect"));
+    };
+    let settlement = match RelayAcceptedEffectSettlement::from_stored(stored.as_deref())? {
+        RelayAcceptedEffectSettlement::Pending => {
+            sqlx::query(
+                "UPDATE relay_accepted_effects SET settlement = 'applied'
+                 WHERE effect_id = ?1 AND settlement IS NULL",
+            )
+            .bind(effect_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(repository_sqlx_error)?;
+            RelayAcceptedEffectSettlement::Applied
+        }
+        terminal => terminal,
+    };
+    tx.commit().await.map_err(repository_sqlx_error)?;
+    Ok(settlement)
 }

@@ -1691,6 +1691,14 @@ components:
           - type: 'null'
           - $ref: '#/components/schemas/CancelTargetBody'
       type: object
+    GuestLifecycleResponse:
+      description: Public API contract.
+      enum:
+      - active
+      - draining
+      - fenced
+      - expired
+      type: string
     HealthCoordinationRole:
       description: Public API contract.
       enum:
@@ -2067,6 +2075,11 @@ components:
       - applied_at
       - task_transition_boundaries
       type: object
+    MutationAdmissionResponse:
+      enum:
+      - allowed
+      - closed
+      type: string
     NormalizedEvent:
       properties:
         facts:
@@ -2792,12 +2805,35 @@ components:
       - $ref: '#/components/schemas/TaskLogs'
       - $ref: '#/components/schemas/TaskLogBatchResponse'
     TenantInfo:
-      description: Public API contract.
       properties:
+        drain_deadline:
+          format: date-time
+          type:
+          - string
+          - 'null'
+        guest_frontend_url:
+          type:
+          - string
+          - 'null'
         id:
           type: string
+        lease_deadline:
+          format: date-time
+          type:
+          - string
+          - 'null'
+        lifecycle:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/GuestLifecycleResponse'
+        mutation_admission:
+          $ref: '#/components/schemas/MutationAdmissionResponse'
         slug:
           type: string
+        tier:
+          type:
+          - string
+          - 'null'
         workflow_count:
           format: int64
           type: integer
@@ -2805,6 +2841,7 @@ components:
       - slug
       - id
       - workflow_count
+      - mutation_admission
       type: object
     TerminalRunResponse:
       properties:
