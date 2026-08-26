@@ -7,7 +7,7 @@ ROOT="$(git rev-parse --show-toplevel)"
 cd "$ROOT"
 
 just check
-gitleaks dir . --no-banner --redact --exit-code 1
+gitleaks git --staged --no-banner --redact --exit-code 1
 (
   cd console
   npm run check-openapi

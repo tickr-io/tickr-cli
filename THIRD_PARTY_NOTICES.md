@@ -1286,7 +1286,7 @@ It is platform-independent and includes development and optional dependencies.
 | graphlib | 2.1.8 | MIT | https://registry.npmjs.org/graphlib/-/graphlib-2.1.8.tgz | [6a349742a6cb219d](#6a349742a6cb219d) |
 | graphql | 16.14.2 | MIT | https://registry.npmjs.org/graphql/-/graphql-16.14.2.tgz | [35a11da7e877009d](#35a11da7e877009d) |
 | gzip-size | 6.0.0 | MIT | https://registry.npmjs.org/gzip-size/-/gzip-size-6.0.0.tgz | [5c932d88256b4ab9](#5c932d88256b4ab9) |
-| h2 | 0.4.15 | MIT | https://github.com/hyperium/h2 | [b21623012e6c453d](#b21623012e6c453d) |
+| h2 | 0.4.16 | MIT | https://github.com/hyperium/h2 | [b21623012e6c453d](#b21623012e6c453d) |
 | hachure-fill | 0.5.2 | MIT | https://registry.npmjs.org/hachure-fill/-/hachure-fill-0.5.2.tgz | [5e807b516a9be922](#5e807b516a9be922) |
 | handle-thing | 2.0.1 | MIT | https://registry.npmjs.org/handle-thing/-/handle-thing-2.0.1.tgz | [b05785f9f18e6716](#b05785f9f18e6716), [7437cad835502f21](#7437cad835502f21) |
 | has-flag | 4.0.0 | MIT | https://registry.npmjs.org/has-flag/-/has-flag-4.0.0.tgz | [48da2f39e100d408](#48da2f39e100d408) |

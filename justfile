@@ -37,14 +37,20 @@ security-static:
     python3 scripts/license_gate.py --check
     bash -c 'source .envrc; exec docker compose --file docker-compose-infra.yml config -q'
 
-# Full worktree/dependency audit. Requires cargo-audit, cargo-deny, and gitleaks.
+# Full repository/dependency audit. Git history and the current non-ignored tree
+# are scanned separately; expected ignored local credentials are validated by
+# permissions, required-key, identity-consistency, and secret-shape checks
+# without printing their values.
 # Each RustSec exception is narrow and documented in deny.toml and the
 # production-hardening guide; no advisory class is skipped wholesale.
 security:
     just security-static
     cargo audit --file Cargo.lock --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195 --ignore RUSTSEC-2025-0111 --ignore RUSTSEC-2023-0071
     cargo deny check advisories licenses bans sources
-    gitleaks dir . --no-banner --redact --exit-code 1
+    gitleaks git . --no-banner --redact --exit-code 1
+    python3 scripts/gitleaks_current_tree_gate.py
+    python3 scripts/local_env_security_gate.py --self-test
+    python3 scripts/local_env_security_gate.py
 
 licenses:
     python3 scripts/license_gate.py
