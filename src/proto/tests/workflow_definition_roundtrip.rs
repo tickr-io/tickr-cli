@@ -268,6 +268,7 @@ fn task_graph_round_trips_with_a_loop_back_edge() {
                 sources: vec![start.clone()],
                 targets: vec![a.clone()],
                 kind: wf::EdgeKind::Control as i32,
+                loop_boundary: None,
                 gates: vec![],
             },
             // A `loop` back-edge b → a — the construct that distinguishes a
@@ -277,6 +278,7 @@ fn task_graph_round_trips_with_a_loop_back_edge() {
                 sources: vec![b.clone()],
                 targets: vec![a.clone()],
                 kind: wf::EdgeKind::Loop as i32,
+                loop_boundary: None,
                 gates: vec![],
             },
             // A gated forward `data` edge a → end.
@@ -285,6 +287,7 @@ fn task_graph_round_trips_with_a_loop_back_edge() {
                 sources: vec![a.clone()],
                 targets: vec![end.clone()],
                 kind: wf::EdgeKind::Data as i32,
+                loop_boundary: None,
                 gates: vec![wf::Gate {
                     kind: Some(wf::gate::Kind::TimerElapsed(wf::gate::TimerElapsed {
                         duration: Some(wf::Duration { secs: 5, nanos: 0 }),
@@ -379,6 +382,7 @@ fn full_workflow_definition_round_trips_including_loop_gate_capture_routing() {
                     sources: vec![start.clone()],
                     targets: vec![looped.clone()],
                     kind: wf::EdgeKind::Control as i32,
+                    loop_boundary: None,
                     gates: vec![],
                 },
                 // Self-loop back-edge with a predicate gate: exercises loop +
@@ -388,6 +392,7 @@ fn full_workflow_definition_round_trips_including_loop_gate_capture_routing() {
                     sources: vec![looped.clone()],
                     targets: vec![looped.clone()],
                     kind: wf::EdgeKind::Loop as i32,
+                    loop_boundary: None,
                     gates: vec![wf::Gate {
                         kind: Some(wf::gate::Kind::PredicateHolds(wf::gate::PredicateHolds {
                             routing_var: "status".to_string(),
@@ -410,6 +415,7 @@ fn full_workflow_definition_round_trips_including_loop_gate_capture_routing() {
                     sources: vec![looped.clone()],
                     targets: vec![end.clone()],
                     kind: wf::EdgeKind::Data as i32,
+                    loop_boundary: None,
                     gates: vec![wf::Gate {
                         kind: Some(wf::gate::Kind::SignalReceived(wf::gate::SignalReceived {
                             signal_name: "approval".to_string(),

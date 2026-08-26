@@ -333,6 +333,7 @@ fn snapshot_edge(edge: &rp::RunnableEdge) -> Result<ip::SnapshotEdge> {
         wf::EdgeKind::Control => "control",
         wf::EdgeKind::Data => "data",
         wf::EdgeKind::Loop => "loop",
+        wf::EdgeKind::LoopBoundary => "loop-boundary",
     };
     let id = Uuid::parse_str(&edge.id).context("parse runnable edge id for identity code")?;
     Ok(ip::SnapshotEdge {

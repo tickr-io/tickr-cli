@@ -233,6 +233,24 @@ message Edge {
   // Author-declared preconditions, AND-folded with the source-grounding rule.
   // Empty for non-gated edges.
   repeated Gate gates = 5;
+  // Present only for first-class Loop entry/outcome routes. These HyperEdges
+  // participate in topology and layout but never in ordinary source-grounding
+  // scheduling; persisted Loop activation is their firing authority.
+  LoopBoundary loop_boundary = 6;
+}
+
+message LoopBoundary {
+  string loop_id = 1;
+  LoopBoundaryKind kind = 2;
+  // Required only for ENTRY and equal to the declaration's source ordinal.
+  optional uint32 entry_ordinal = 3;
+}
+
+enum LoopBoundaryKind {
+  LOOP_BOUNDARY_KIND_UNSPECIFIED = 0;
+  LOOP_BOUNDARY_KIND_ENTRY = 1;
+  LOOP_BOUNDARY_KIND_SUCCEEDED = 2;
+  LOOP_BOUNDARY_KIND_EXHAUSTED = 3;
 }
 
 // The author-declared role of an edge. Control is the default plain dependency
@@ -241,6 +259,7 @@ enum EdgeKind {
   EDGE_KIND_CONTROL = 0;
   EDGE_KIND_DATA = 1;
   EDGE_KIND_LOOP = 2;
+  EDGE_KIND_LOOP_BOUNDARY = 3;
 }
 
 // A gate declaration — a per-edge precondition beyond source grounding. This
