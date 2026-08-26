@@ -56,10 +56,12 @@ fn entity_type_numbers_are_stable() {
         (EntityType::PatchOutcome, 15),
         (EntityType::CancelTask, 16),
         (EntityType::CancelTaskAck, 17),
-        (EntityType::RelayDelivery, 18),
-        (EntityType::RelaySettlement, 19),
-        (EntityType::RelayAccepted, 20),
-        (EntityType::RelayHandshake, 21),
+        (EntityType::LoopControlRequest, 18),
+        (EntityType::LoopControlResponse, 19),
+        (EntityType::RelayDelivery, 20),
+        (EntityType::RelaySettlement, 21),
+        (EntityType::RelayAccepted, 22),
+        (EntityType::RelayHandshake, 23),
     ];
     for (value, number) in expected {
         assert_eq!(value as i32, number);
