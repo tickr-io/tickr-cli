@@ -26,6 +26,7 @@ import { useGraphCamera } from '@/hooks/useGraphCamera';
 import { LoopRegionLayer } from '@/components/LoopRegionLayer';
 import {
   authoredTaskNavigation,
+  explicitLoopLaneOwnedEdgeIds,
   workflowLoopRegionDefinitions,
 } from '@/lib/loopRegionLayout';
 
@@ -146,6 +147,10 @@ export function TaskGraphTab({ definition }: { definition: Record<string, unknow
   const ringDim = (ring: RingLayout) => hasSelection && !ringActive(ring);
   const ringMemberIds = new Set(rings.flatMap((ring) => ring.members));
   const projectedLoopEdgeIds = new Set(rings.flatMap((ring) => ring.edgeIds));
+  const explicitLoopOwnedEdgeIds = explicitLoopLaneOwnedEdgeIds(
+    regions,
+    model.flow.hyperEdges,
+  );
   const decisionEdgeIds = new Set(
     predicateDecisions.flatMap((decision) => decision.arms.map((arm) => arm.edgeId)),
   );
@@ -217,17 +222,8 @@ export function TaskGraphTab({ definition }: { definition: Record<string, unknow
                   <path d="M1 1 L7 4.5 L1 8" fill="none" stroke="hsl(var(--primary))" strokeWidth="1.5" />
                 </marker>
               </defs>
-              <LoopRegionLayer
-                regions={regions}
-                boundaryRoutes={boundaryRoutes}
-                routes={routes}
-                interactionModel={interactionModel}
-                interaction={interaction}
-                activeNodeIds={activeNodes}
-                activeEdgeIds={activeEdges}
-                hasSelection={hasSelection}
-              />
               {[...routes.values()].map((route) => {
+                if (explicitLoopOwnedEdgeIds.has(route.hyperEdgeId)) return null;
                 const decision = decisionBySourceRoute.get(route.id);
                 const arm = decisionArmByRoute.get(route.id);
                 const boundary = boundaryByRouteId.get(route.id);
@@ -375,7 +371,8 @@ export function TaskGraphTab({ definition }: { definition: Record<string, unknow
               {/* plain dependency edges and serpentine connectors (ring steps
                   have an empty internal path — the circle draws them) */}
               {model.render.edges.map((e) => {
-                if (decisionEdgeIds.has(e.id)) return null;
+                const hyperEdgeId = routes.get(e.id)?.hyperEdgeId ?? e.id;
+                if (decisionEdgeIds.has(e.id) || explicitLoopOwnedEdgeIds.has(hyperEdgeId)) return null;
                 const fold = internalSeg.get(e.id);
                 const seg = fold ?? edgeRoutes.get(e.id);
                 if (!seg || !seg.path) return null;
@@ -403,15 +400,29 @@ export function TaskGraphTab({ definition }: { definition: Record<string, unknow
                   />
                 );
               })}
+              <LoopRegionLayer
+                regions={regions}
+                boundaryRoutes={boundaryRoutes}
+                routes={routes}
+                arrowMarkerId="hg-ah"
+                activeArrowMarkerId="hg-ah-a"
+                interactionModel={interactionModel}
+                interaction={interaction}
+                activeNodeIds={activeNodes}
+                activeEdgeIds={activeEdges}
+                hasSelection={hasSelection}
+              />
             </svg>
 
             {/* Canonical gate badges stay on 1→1 routes. Predicate decisions
                 consume their one qualifying gate; rejected shapes retain all. */}
             {model.render.edges.map((edge) => {
+              const hyperEdgeId = routes.get(edge.id)?.hyperEdgeId ?? edge.id;
               if (
                 decisionEdgeIds.has(edge.id)
                 || edge.gates.length === 0
                 || projectedLoopEdgeIds.has(edge.id)
+                || explicitLoopOwnedEdgeIds.has(hyperEdgeId)
               ) return null;
               const seg = edgeSeg(edge);
               if (!seg) return null;
@@ -552,6 +563,7 @@ export function TaskGraphTab({ definition }: { definition: Record<string, unknow
             {/* A true HyperEdge has one semantic junction. Gates replace its
                 graphite dot rather than appearing beside a second junction. */}
             {model.render.junctions.map((junction) => {
+              if (explicitLoopOwnedEdgeIds.has(junction.edgeId)) return null;
               const point = pos[junction.id];
               if (!point) return null;
               const doneRing = rings.find((ring) => ring.doneEdgeId === junction.edgeId);

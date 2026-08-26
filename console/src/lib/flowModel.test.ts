@@ -129,6 +129,30 @@ describe('normalizeFlow', () => {
     );
   });
 
+  it('normalizes the protobuf LoopBoundary discriminant without a diagnostic', () => {
+    const flow = normalizeFlow({
+      kind: 'workflow',
+      definition: {
+        tasks: [{ id: 'A', name: 'A' }, { id: 'B', name: 'B' }],
+        task_graph: {
+          edges: {
+            boundary: {
+              id: 'boundary',
+              kind: 3,
+              sources: ['A'],
+              targets: ['B'],
+              gates: [],
+            },
+          },
+        },
+      },
+    });
+    expect(flow.diagnostics).toEqual([]);
+    expect(flow.hyperEdges[0]).toEqual(
+      expect.objectContaining({ id: 'boundary', kind: 'loop-boundary' }),
+    );
+  });
+
   it('keeps unsupported semantics canonical and reports them without guessed identities', () => {
     const flow = normalizeFlow({
       kind: 'workflow',

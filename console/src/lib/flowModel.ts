@@ -55,7 +55,7 @@ export interface FlowGate {
 export interface FlowHyperEdge {
   id: string;
   code?: string;
-  kind: 'ordinary' | 'loop' | 'unsupported';
+  kind: 'ordinary' | 'loop' | 'loop-boundary' | 'unsupported';
   rawKind?: string;
   sources: string[];
   targets: string[];
@@ -272,6 +272,7 @@ function normalizeKind(raw: unknown, edgeId: string, diagnostics: FlowDiagnostic
   const kind = raw == null ? '' : String(raw).toLowerCase();
   if (kind === '' || kind === 'ordinary' || kind === 'control' || kind === 'data') return 'ordinary';
   if (kind === 'loop') return 'loop';
+  if (kind === 'loop-boundary' || kind === 'loopboundary' || kind === '3') return 'loop-boundary';
   diagnostic(diagnostics, 'unsupported-edge-kind', 'hyperedge', `HyperEdge ${edgeId} uses unsupported kind ${String(raw)}`, edgeId);
   return 'unsupported';
 }

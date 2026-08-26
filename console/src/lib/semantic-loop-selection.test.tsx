@@ -125,6 +125,8 @@ function BoundaryFactSurface({
         boundaryRoutes={layout.boundaryRoutes}
         routes={layout.routes}
         boundaryFacts={facts}
+        arrowMarkerId="test-arrow"
+        activeArrowMarkerId="test-arrow-active"
         interactionModel={interactionModel}
         interaction={interaction}
         activeNodeIds={emphasis.nodeIds}
@@ -240,6 +242,16 @@ describe('semantic-loop-selection', () => {
 
     const { container, rerender } = render(<BoundaryFactSurface facts={candidates} />);
     expect(container.querySelectorAll('[data-loop-boundary-fact="candidate"]')).toHaveLength(2);
+    expect(
+      container.querySelector(
+        '[data-loop-boundary-route-id="entry-a-route"] [data-loop-boundary-path]',
+      ),
+    ).toHaveAttribute('marker-end', 'url(#test-arrow)');
+    expect(
+      container.querySelector(
+        '[data-loop-boundary-route-id="entry-a-route"] [data-loop-boundary-label] rect',
+      ),
+    ).toBeNull();
     rerender(<BoundaryFactSurface facts={running} />);
     expect(container.querySelector('[data-loop-boundary-fact="traversed"]')).toHaveAttribute(
       'data-loop-boundary-route-id',

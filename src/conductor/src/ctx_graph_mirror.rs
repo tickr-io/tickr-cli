@@ -99,6 +99,7 @@ fn edge_kind(kind: i32) -> &'static str {
         wf::EdgeKind::Control => "control",
         wf::EdgeKind::Data => "data",
         wf::EdgeKind::Loop => "loop",
+        wf::EdgeKind::LoopBoundary => "loop-boundary",
     }
 }
 
@@ -211,6 +212,7 @@ mod tests {
                 sources: vec![task.to_string()],
                 targets: vec![task.to_string()],
                 kind: wf::EdgeKind::Loop as i32,
+                loop_boundary: None,
                 gates: vec![wf::Gate {
                     kind: Some(wf::gate::Kind::SignalReceived(wf::gate::SignalReceived {
                         signal_name: "continue".to_string(),

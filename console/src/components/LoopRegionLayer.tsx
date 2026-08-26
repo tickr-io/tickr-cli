@@ -18,6 +18,8 @@ export function LoopRegionLayer({
   boundaryRoutes,
   routes,
   boundaryFacts,
+  arrowMarkerId,
+  activeArrowMarkerId,
   activationPaints,
   interactionModel,
   interaction,
@@ -30,6 +32,8 @@ export function LoopRegionLayer({
   routes: ReadonlyMap<string, RouteGeometry>;
   boundaryFacts?: ReadonlyMap<string, GraphBoundaryRouteInteractionFacts>;
   activationPaints?: ReadonlyMap<string, LoopRegionActivationPaint>;
+  arrowMarkerId: string;
+  activeArrowMarkerId: string;
   interactionModel: GraphInteractionModel;
   interaction: GraphInteractionController;
   activeNodeIds: ReadonlySet<string>;
@@ -80,26 +84,10 @@ export function LoopRegionLayer({
                 interaction.select(subject);
               }}
             />
-            <rect
-              data-loop-region-hull={region.id}
-              x={region.hull.x - region.hull.width / 2}
-              y={region.hull.y - region.hull.height / 2}
-              width={region.hull.width}
-              height={region.hull.height}
-              rx={region.depth === 1 ? 22 : 18}
-              fill="hsl(var(--card) / .12)"
-              stroke={
-                emphasized
-                  ? 'hsl(var(--primary))'
-                  : 'hsl(var(--muted-foreground) / .62)'
-              }
-              strokeWidth={emphasized ? 2 : 1.25}
-              pointerEvents="none"
-            />
             <text
               data-loop-region-name={region.id}
-              x={region.hull.x - region.hull.width / 2 + 18}
-              y={region.hull.y - region.hull.height / 2 + 24}
+              x={region.bounds.x - region.bounds.width / 2 + 12}
+              y={region.bounds.y - region.bounds.height / 2 + 16}
               fill="hsl(var(--foreground) / .82)"
               fontSize={12}
               fontWeight={600}
@@ -110,9 +98,9 @@ export function LoopRegionLayer({
             {paint?.label && (
               <text
                 data-loop-region-fact={region.id}
-                x={region.hull.x + region.hull.width / 2 - 18}
-                y={region.hull.y - region.hull.height / 2 + 24}
-                textAnchor="end"
+                x={region.bounds.x - region.bounds.width / 2 + 12}
+                y={region.bounds.y - region.bounds.height / 2 + 34}
+                textAnchor="start"
                 fill="hsl(var(--muted-foreground))"
                 fontSize={10}
                 fontWeight={500}
@@ -129,9 +117,13 @@ export function LoopRegionLayer({
         const neutral =
           paint?.mode === 'neutral' || paint?.mode === 'not-activated';
         const subject: GraphSelectionSubject = { kind: 'loop-lane', id: region.id };
-        const selected = sameGraphSelection(interaction.selected, subject);
+        const regionSubject: GraphSelectionSubject = { kind: 'loop-region', id: region.id };
+        const selected =
+          sameGraphSelection(interaction.selected, subject) ||
+          sameGraphSelection(interaction.selected, regionSubject);
         const emphasized =
           sameGraphSelection(interaction.activeSubject, subject) ||
+          sameGraphSelection(interaction.activeSubject, regionSubject) ||
           region.segments.some((segment) => activeEdgeIds.has(segment.edgeId));
         return (
           <g
@@ -246,10 +238,10 @@ export function LoopRegionLayer({
             <path
               data-loop-boundary-hit={boundary.id}
               data-graph-subject={graphSubjectKey(subject)}
-              d={route.hitPath}
+              d={boundary.hitPath}
               fill="none"
               stroke="transparent"
-              strokeWidth={route.hitWidth}
+              strokeWidth={boundary.hitWidth}
               pointerEvents="stroke"
               role="button"
               tabIndex={-1}
@@ -265,10 +257,11 @@ export function LoopRegionLayer({
             />
             <path
               data-loop-boundary-path={boundary.id}
-              d={route.path}
+              d={boundary.path}
               fill="none"
               stroke={emphasized ? 'hsl(var(--primary))' : stroke}
               strokeWidth={emphasized ? 2.5 : 1.75}
+              markerEnd={`url(#${emphasized ? activeArrowMarkerId : arrowMarkerId})`}
               pointerEvents="none"
             />
             <path
@@ -306,16 +299,6 @@ export function LoopRegionLayer({
               transform={`translate(${boundary.label.x} ${boundary.label.y})`}
               pointerEvents="none"
             >
-              <rect
-                x={-boundary.label.width / 2}
-                y={-boundary.label.height / 2}
-                width={boundary.label.width}
-                height={boundary.label.height}
-                rx={boundary.label.height / 2}
-                fill="hsl(var(--card) / .96)"
-                stroke={emphasized ? 'hsl(var(--primary))' : stroke}
-                strokeWidth={1}
-              />
               <text
                 textAnchor="middle"
                 dominantBaseline="central"

@@ -5,7 +5,7 @@
 //! preserves loop strongly-connected components. The implementation depends
 //! only on the protobuf graph and UUID generation.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use tickr_proto::workflow as wf;
 use uuid::Uuid;
@@ -116,8 +116,276 @@ impl ProtoDefinitionGraph {
             targets: vec![target.to_string()],
             kind: wf::EdgeKind::Control as i32,
             gates: Vec::new(),
+            loop_boundary: None,
         });
     }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct StructuralReachabilityGap {
+    pub unreachable_from_start: Vec<String>,
+    pub cannot_reach_end: Vec<String>,
+}
+
+impl StructuralReachabilityGap {
+    pub fn is_empty(&self) -> bool {
+        self.unreachable_from_start.is_empty() && self.cannot_reach_end.is_empty()
+    }
+}
+
+/// Every Task must lie on at least one structurally possible Start→End route.
+/// HyperEdges retain their AND semantics: all sources are required forward and
+/// all targets are required backward. Gates are runtime conditions and do not
+/// remove an otherwise authored structural route.
+pub fn structural_reachability_gap(
+    definition: &wf::WorkflowDefinition,
+) -> StructuralReachabilityGap {
+    let Some(graph) = definition.task_graph.as_ref() else {
+        return StructuralReachabilityGap {
+            unreachable_from_start: definition
+                .tasks
+                .iter()
+                .map(|task| task.id.clone())
+                .collect(),
+            cannot_reach_end: definition
+                .tasks
+                .iter()
+                .map(|task| task.id.clone())
+                .collect(),
+        };
+    };
+
+    let mut forward = HashSet::from([graph.start.clone()]);
+    loop {
+        let before = forward.len();
+        for edge in &graph.edges {
+            if edge.sources.iter().all(|source| forward.contains(source)) {
+                forward.extend(edge.targets.iter().cloned());
+            }
+        }
+        if forward.len() == before {
+            break;
+        }
+    }
+
+    let mut backward = HashSet::from([graph.end.clone()]);
+    loop {
+        let before = backward.len();
+        for edge in &graph.edges {
+            if edge.targets.iter().all(|target| backward.contains(target)) {
+                backward.extend(edge.sources.iter().cloned());
+            }
+        }
+        if backward.len() == before {
+            break;
+        }
+    }
+
+    let mut gap = StructuralReachabilityGap {
+        unreachable_from_start: definition
+            .tasks
+            .iter()
+            .filter(|task| !forward.contains(&task.id))
+            .map(|task| task.id.clone())
+            .collect(),
+        cannot_reach_end: definition
+            .tasks
+            .iter()
+            .filter(|task| !backward.contains(&task.id))
+            .map(|task| task.id.clone())
+            .collect(),
+    };
+    gap.unreachable_from_start.sort();
+    gap.cannot_reach_end.sort();
+    gap
+}
+
+pub fn loop_boundary_edge_id(
+    loop_id: &str,
+    kind: wf::LoopBoundaryKind,
+    entry_ordinal: Option<u32>,
+) -> Result<String, String> {
+    let namespace =
+        Uuid::parse_str(loop_id).map_err(|_| format!("Loop identity is not a UUID: {loop_id}"))?;
+    let identity = match entry_ordinal {
+        Some(ordinal) => format!("loop-boundary/{}/{ordinal}", kind.as_str_name()),
+        None => format!("loop-boundary/{}", kind.as_str_name()),
+    };
+    Ok(Uuid::new_v5(&namespace, identity.as_bytes()).to_string())
+}
+
+fn member_leaf_tasks(
+    member: &wf::LoopMember,
+    regions: &HashMap<&str, &wf::LoopRegionDefinition>,
+) -> Result<Vec<String>, String> {
+    match member.member.as_ref() {
+        Some(wf::loop_member::Member::TaskId(task_id)) => Ok(vec![task_id.clone()]),
+        Some(wf::loop_member::Member::ChildLoopId(loop_id)) => {
+            let region = regions.get(loop_id.as_str()).ok_or_else(|| {
+                format!("Loop boundary references unknown child Loop `{loop_id}`")
+            })?;
+            region_leaf_tasks(region, regions)
+        }
+        None => Err("Loop boundary member is empty".to_string()),
+    }
+}
+
+fn region_leaf_tasks(
+    region: &wf::LoopRegionDefinition,
+    regions: &HashMap<&str, &wf::LoopRegionDefinition>,
+) -> Result<Vec<String>, String> {
+    let mut tasks = Vec::new();
+    for member in &region.members {
+        tasks.extend(member_leaf_tasks(member, regions)?);
+    }
+    tasks.sort();
+    tasks.dedup();
+    if tasks.is_empty() {
+        return Err(format!(
+            "Loop region `{}` has no Task boundary endpoint",
+            region.name
+        ));
+    }
+    Ok(tasks)
+}
+
+/// Require one exact, typed HyperEdge for every canonical Loop boundary and no
+/// orphan boundary metadata. This is safe to call both immediately after
+/// parser lowering and at registration admission.
+pub fn validate_loop_boundary_authority(definition: &wf::WorkflowDefinition) -> Result<(), String> {
+    let graph = definition
+        .task_graph
+        .as_ref()
+        .ok_or_else(|| "Workflow definition has no Task graph".to_string())?;
+    let regions: HashMap<_, _> = definition
+        .loop_regions
+        .iter()
+        .map(|region| (region.loop_id.as_str(), region))
+        .collect();
+    let mut expected: BTreeMap<String, (Vec<String>, Vec<String>, wf::LoopBoundary)> =
+        BTreeMap::new();
+
+    for region in &definition.loop_regions {
+        for entry in &region.entries {
+            let target = entry.to.as_ref().ok_or_else(|| {
+                format!(
+                    "Loop `{}` entry {} has no target",
+                    region.name, entry.ordinal
+                )
+            })?;
+            let boundary = wf::LoopBoundary {
+                loop_id: region.loop_id.clone(),
+                kind: wf::LoopBoundaryKind::Entry as i32,
+                entry_ordinal: Some(entry.ordinal),
+            };
+            expected.insert(
+                loop_boundary_edge_id(
+                    &region.loop_id,
+                    wf::LoopBoundaryKind::Entry,
+                    Some(entry.ordinal),
+                )?,
+                (
+                    vec![entry.from_task_id.clone()],
+                    member_leaf_tasks(target, &regions)?,
+                    boundary,
+                ),
+            );
+        }
+        let sources = region_leaf_tasks(region, &regions)?;
+        for (destination, kind, label) in [
+            (
+                region.exit_to.as_ref(),
+                wf::LoopBoundaryKind::Succeeded,
+                "Succeeded",
+            ),
+            (
+                region.exhausted_to.as_ref(),
+                wf::LoopBoundaryKind::Exhausted,
+                "Exhausted",
+            ),
+        ] {
+            let Some(destination) = destination else {
+                continue;
+            };
+            let boundary = wf::LoopBoundary {
+                loop_id: region.loop_id.clone(),
+                kind: kind as i32,
+                entry_ordinal: None,
+            };
+            let id = loop_boundary_edge_id(&region.loop_id, kind, None)?;
+            if expected
+                .insert(
+                    id,
+                    (
+                        sources.clone(),
+                        member_leaf_tasks(destination, &regions)?,
+                        boundary,
+                    ),
+                )
+                .is_some()
+            {
+                return Err(format!("Loop `{}` repeats its {label} route", region.name));
+            }
+        }
+    }
+
+    let mut actual = BTreeMap::new();
+    for edge in &graph.edges {
+        let is_boundary = edge.kind == wf::EdgeKind::LoopBoundary as i32;
+        if is_boundary != edge.loop_boundary.is_some() {
+            return Err(format!(
+                "HyperEdge {} boundary metadata does not match its kind",
+                edge.id
+            ));
+        }
+        if !is_boundary {
+            continue;
+        }
+        if !edge.gates.is_empty() {
+            return Err(format!("Loop boundary HyperEdge {} carries gates", edge.id));
+        }
+        let boundary = edge.loop_boundary.clone().expect("presence checked");
+        if !regions.contains_key(boundary.loop_id.as_str()) {
+            return Err(format!(
+                "Loop boundary HyperEdge {} names unknown Loop {}",
+                edge.id, boundary.loop_id
+            ));
+        }
+        if actual.insert(edge.id.clone(), edge).is_some() {
+            return Err(format!(
+                "Loop boundary route identity {} is duplicated",
+                edge.id
+            ));
+        }
+    }
+
+    if actual.len() != expected.len() {
+        return Err(format!(
+            "Loop boundary route count mismatch: expected {}, found {}",
+            expected.len(),
+            actual.len()
+        ));
+    }
+    for (route_id, (mut sources, mut targets, boundary)) in expected {
+        let edge = actual
+            .get(&route_id)
+            .ok_or_else(|| format!("Loop boundary route {route_id} is absent"))?;
+        let mut actual_sources = edge.sources.clone();
+        let mut actual_targets = edge.targets.clone();
+        sources.sort();
+        targets.sort();
+        actual_sources.sort();
+        actual_targets.sort();
+        if actual_sources != sources
+            || actual_targets != targets
+            || edge.loop_boundary.as_ref() != Some(&boundary)
+        {
+            return Err(format!(
+                "Loop boundary route {route_id} has incorrect endpoints or authority"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// True iff `edge` is a `kind = loop` back-edge on the proto contract.
@@ -664,6 +932,7 @@ mod tests {
             sources,
             targets,
             kind,
+            loop_boundary: None,
             gates,
         }
     }
@@ -1475,5 +1744,57 @@ mod tests {
         let (def, ..) = linear_orphans();
         let g = seal(&def);
         assert_eq!(resolve_signal_input_sources(&def.tasks, &g), Ok(Vec::new()));
+    }
+    #[test]
+    fn structural_reachability_respects_hyperedge_and_sources() {
+        let (start, end) = sentinels();
+        let (a, b, c) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let mut def = definition(
+            &start,
+            &end,
+            vec![task_def(a, "a"), task_def(b, "b"), task_def(c, "c")],
+            vec![
+                edge(CONTROL, vec![start.clone()], vec![a.to_string()], vec![]),
+                edge(
+                    CONTROL,
+                    vec![a.to_string(), b.to_string()],
+                    vec![c.to_string()],
+                    vec![],
+                ),
+                edge(CONTROL, vec![c.to_string()], vec![b.to_string()], vec![]),
+                edge(CONTROL, vec![c.to_string()], vec![end.clone()], vec![]),
+            ],
+        );
+        def.task_graph = Some(seal(&def));
+
+        let gap = structural_reachability_gap(&def);
+        let mut expected = vec![b.to_string(), c.to_string()];
+        expected.sort();
+        assert_eq!(gap.unreachable_from_start, expected);
+        assert!(gap.cannot_reach_end.is_empty());
+    }
+
+    #[test]
+    fn structural_reachability_requires_every_task_to_reach_end() {
+        let (start, end) = sentinels();
+        let (a, b, c) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let mut def = definition(
+            &start,
+            &end,
+            vec![task_def(a, "a"), task_def(b, "b"), task_def(c, "c")],
+            vec![
+                edge(CONTROL, vec![start.clone()], vec![a.to_string()], vec![]),
+                edge(CONTROL, vec![a.to_string()], vec![b.to_string()], vec![]),
+                edge(CONTROL, vec![b.to_string()], vec![c.to_string()], vec![]),
+                edge(CONTROL, vec![c.to_string()], vec![b.to_string()], vec![]),
+            ],
+        );
+        def.task_graph = Some(seal(&def));
+
+        let gap = structural_reachability_gap(&def);
+        assert!(gap.unreachable_from_start.is_empty());
+        let mut expected = vec![a.to_string(), b.to_string(), c.to_string()];
+        expected.sort();
+        assert_eq!(gap.cannot_reach_end, expected);
     }
 }

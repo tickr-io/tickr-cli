@@ -149,6 +149,7 @@ fn fixture() -> Fixture {
         sources: vec![source.to_string()],
         targets: vec![target.to_string()],
         kind: wf::EdgeKind::Control as i32,
+        loop_boundary: None,
         gates: Vec::new(),
     };
     let task = |id: Uuid, name: &str| wf::TaskDefinition {

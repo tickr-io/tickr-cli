@@ -18,31 +18,194 @@ fn stable_id(label: &str) -> Uuid {
 }
 
 fn canonical_definition() -> wf::WorkflowDefinition {
-    let mut definition = wf::WorkflowDefinition::default();
-    definition.id = stable_id("formation-workflow").to_string();
-    definition.name = "two-convergence-loops".to_owned();
-    definition.loop_regions = vec![
-        wf::LoopRegionDefinition {
-            loop_id: stable_id("review-loop").to_string(),
-            name: "review".to_owned(),
-            max_iterations: 4,
-            ..Default::default()
-        },
-        wf::LoopRegionDefinition {
-            loop_id: stable_id("issues-loop").to_string(),
-            name: "issues".to_owned(),
-            max_iterations: 4,
-            ..Default::default()
-        },
-        wf::LoopRegionDefinition {
-            loop_id: stable_id("nested-repair-loop").to_string(),
-            name: "repair".to_owned(),
-            parent_loop_id: Some(stable_id("review-loop").to_string()),
-            max_iterations: 2,
-            ..Default::default()
-        },
-    ];
-    definition
+    let workflow_id = stable_id("formation-workflow");
+    let (start, end, prepare, outer_task, child_task, outer_done, other_task, other_done, finish) = (
+        stable_id("formation-start"),
+        stable_id("formation-end"),
+        stable_id("formation-prepare"),
+        stable_id("formation-outer-task"),
+        stable_id("formation-child-task"),
+        stable_id("formation-outer-done"),
+        stable_id("formation-other-task"),
+        stable_id("formation-other-done"),
+        stable_id("formation-finish"),
+    );
+    let (outer_loop, child_loop, other_loop) = (
+        stable_id("review-loop"),
+        stable_id("nested-repair-loop"),
+        stable_id("issues-loop"),
+    );
+    let task = |id: Uuid, name: &str, direct_loop_id: Option<Uuid>| wf::TaskDefinition {
+        id: id.to_string(),
+        workflow_id: workflow_id.to_string(),
+        name: name.to_owned(),
+        task_type: wf::TaskType::Regular as i32,
+        nix_expression_path: "fixture".to_owned(),
+        max_attempts: 1,
+        direct_loop_id: direct_loop_id.map(|id| id.to_string()),
+        ..Default::default()
+    };
+    let control = |sources: Vec<Uuid>, targets: Vec<Uuid>| wf::Edge {
+        id: Uuid::new_v4().to_string(),
+        sources: sources.into_iter().map(|id| id.to_string()).collect(),
+        targets: targets.into_iter().map(|id| id.to_string()).collect(),
+        kind: wf::EdgeKind::Control as i32,
+        gates: Vec::new(),
+        loop_boundary: None,
+    };
+    let boundary = |loop_id: Uuid,
+                    kind: wf::LoopBoundaryKind,
+                    ordinal: Option<u32>,
+                    sources: Vec<Uuid>,
+                    targets: Vec<Uuid>| wf::Edge {
+        id: Uuid::new_v5(
+            &loop_id,
+            match ordinal {
+                Some(ordinal) => {
+                    format!("loop-boundary/{}/{ordinal}", kind.as_str_name())
+                }
+                None => format!("loop-boundary/{}", kind.as_str_name()),
+            }
+            .as_bytes(),
+        )
+        .to_string(),
+        sources: sources.into_iter().map(|id| id.to_string()).collect(),
+        targets: targets.into_iter().map(|id| id.to_string()).collect(),
+        kind: wf::EdgeKind::LoopBoundary as i32,
+        gates: Vec::new(),
+        loop_boundary: Some(wf::LoopBoundary {
+            loop_id: loop_id.to_string(),
+            kind: kind as i32,
+            entry_ordinal: ordinal,
+        }),
+    };
+    wf::WorkflowDefinition {
+        id: workflow_id.to_string(),
+        tenant_id: tickr_proto::TenantId::from_slug("formation").to_string(),
+        namespace: "default".to_owned(),
+        slug: "two-convergence-loops".to_owned(),
+        name: "two-convergence-loops".to_owned(),
+        tasks: vec![
+            task(prepare, "prepare", None),
+            task(outer_task, "review", Some(outer_loop)),
+            task(child_task, "repair", Some(child_loop)),
+            task(outer_done, "review-done", None),
+            task(other_task, "issues", Some(other_loop)),
+            task(other_done, "issues-done", None),
+            task(finish, "finish", None),
+        ],
+        task_graph: Some(wf::TaskGraph {
+            nodes: [
+                (start, wf::NodeType::Start),
+                (end, wf::NodeType::End),
+                (prepare, wf::NodeType::Task),
+                (outer_task, wf::NodeType::Task),
+                (child_task, wf::NodeType::Task),
+                (outer_done, wf::NodeType::Task),
+                (other_task, wf::NodeType::Task),
+                (other_done, wf::NodeType::Task),
+                (finish, wf::NodeType::Task),
+            ]
+            .into_iter()
+            .map(|(id, node_type)| wf::GraphNode {
+                id: id.to_string(),
+                node_type: node_type as i32,
+            })
+            .collect(),
+            edges: vec![
+                control(vec![start], vec![prepare]),
+                control(vec![outer_task], vec![child_task]),
+                boundary(
+                    outer_loop,
+                    wf::LoopBoundaryKind::Entry,
+                    Some(0),
+                    vec![prepare],
+                    vec![outer_task],
+                ),
+                boundary(
+                    outer_loop,
+                    wf::LoopBoundaryKind::Succeeded,
+                    None,
+                    vec![outer_task, child_task],
+                    vec![outer_done],
+                ),
+                boundary(
+                    other_loop,
+                    wf::LoopBoundaryKind::Entry,
+                    Some(0),
+                    vec![prepare],
+                    vec![other_task],
+                ),
+                boundary(
+                    other_loop,
+                    wf::LoopBoundaryKind::Succeeded,
+                    None,
+                    vec![other_task],
+                    vec![other_done],
+                ),
+                control(vec![outer_done, other_done], vec![finish]),
+                control(vec![finish], vec![end]),
+            ],
+            start: start.to_string(),
+            end: end.to_string(),
+        }),
+        loop_regions: vec![
+            wf::LoopRegionDefinition {
+                loop_id: outer_loop.to_string(),
+                name: "review".to_owned(),
+                members: vec![
+                    wf::LoopMember {
+                        member: Some(wf::loop_member::Member::TaskId(outer_task.to_string())),
+                    },
+                    wf::LoopMember {
+                        member: Some(wf::loop_member::Member::ChildLoopId(child_loop.to_string())),
+                    },
+                ],
+                entries: vec![wf::LoopEntryDefinition {
+                    from_task_id: prepare.to_string(),
+                    to: Some(wf::LoopMember {
+                        member: Some(wf::loop_member::Member::TaskId(outer_task.to_string())),
+                    }),
+                    ordinal: 0,
+                }],
+                max_iterations: 4,
+                exit_to: Some(wf::LoopMember {
+                    member: Some(wf::loop_member::Member::TaskId(outer_done.to_string())),
+                }),
+                ..Default::default()
+            },
+            wf::LoopRegionDefinition {
+                loop_id: other_loop.to_string(),
+                name: "issues".to_owned(),
+                members: vec![wf::LoopMember {
+                    member: Some(wf::loop_member::Member::TaskId(other_task.to_string())),
+                }],
+                entries: vec![wf::LoopEntryDefinition {
+                    from_task_id: prepare.to_string(),
+                    to: Some(wf::LoopMember {
+                        member: Some(wf::loop_member::Member::TaskId(other_task.to_string())),
+                    }),
+                    ordinal: 0,
+                }],
+                max_iterations: 4,
+                exit_to: Some(wf::LoopMember {
+                    member: Some(wf::loop_member::Member::TaskId(other_done.to_string())),
+                }),
+                ..Default::default()
+            },
+            wf::LoopRegionDefinition {
+                loop_id: child_loop.to_string(),
+                name: "repair".to_owned(),
+                parent_loop_id: Some(outer_loop.to_string()),
+                members: vec![wf::LoopMember {
+                    member: Some(wf::loop_member::Member::TaskId(child_task.to_string())),
+                }],
+                max_iterations: 2,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    }
 }
 
 fn loop_dispatch_round_trip() -> (bool, bool) {

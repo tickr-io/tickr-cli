@@ -60,7 +60,10 @@ import {
   buildLoopBoundaryRouteFacts,
   type LoopTaskActivationPaint,
 } from '@/lib/loopActivationProjection';
-import { authoredTaskNavigation } from '@/lib/loopRegionLayout';
+import {
+  authoredTaskNavigation,
+  explicitLoopLaneOwnedEdgeIds,
+} from '@/lib/loopRegionLayout';
 
 const cx = (...values: (string | false | null | undefined)[]) =>
   values.filter(Boolean).join(' ');
@@ -640,6 +643,10 @@ export function InstanceGraphTab({
     edgeRoutes.get(edge.id)?.mid;
   const ringMemberIds = new Set(rings.flatMap((ring) => ring.members));
   const projectedLoopEdgeIds = new Set(rings.flatMap((ring) => ring.edgeIds));
+  const explicitLoopOwnedEdgeIds = explicitLoopLaneOwnedEdgeIds(
+    regions,
+    layoutTopology!.flow.hyperEdges,
+  );
 
   const loopFactsById = new Map(
     rings.map((ring) => {
@@ -1030,18 +1037,6 @@ export function InstanceGraphTab({
                       />
                     </marker>
                   </defs>
-                  <LoopRegionLayer
-                    regions={paintedRegions}
-                    boundaryRoutes={boundaryRoutes}
-                    routes={routes}
-                    boundaryFacts={boundaryInteractionFacts}
-                    activationPaints={activationProjection.regions}
-                    interactionModel={interactionModel}
-                    interaction={interaction}
-                    activeNodeIds={activeNodes}
-                    activeEdgeIds={activeEdges}
-                    hasSelection={hasSelection}
-                  />
 
                   {delta?.ghostEdges.map((edge) => {
                     const path = ghostEdgePath(edge.from, edge.to);
@@ -1063,6 +1058,7 @@ export function InstanceGraphTab({
                   })}
 
                   {[...routes.values()].map((route) => {
+                    if (explicitLoopOwnedEdgeIds.has(route.hyperEdgeId)) return null;
                     const decision = decisionBySourceRoute.get(route.id);
                     const arm = decisionArmByRoute.get(route.id);
                     const boundary = boundaryByRouteId.get(route.id);
@@ -1276,7 +1272,11 @@ export function InstanceGraphTab({
                   })}
 
                   {model.edges.map((edge) => {
-                    if (decisionEdgeIds.has(edge.id)) return null;
+                    const hyperEdgeId = routes.get(edge.id)?.hyperEdgeId ?? edge.id;
+                    if (
+                      decisionEdgeIds.has(edge.id) ||
+                      explicitLoopOwnedEdgeIds.has(hyperEdgeId)
+                    ) return null;
 
                     const fold = internalSeg.get(edge.id);
                     const segment = fold ?? edgeRoutes.get(edge.id);
@@ -1330,13 +1330,29 @@ export function InstanceGraphTab({
                       />
                     );
                   })}
+                  <LoopRegionLayer
+                    regions={paintedRegions}
+                    boundaryRoutes={boundaryRoutes}
+                    routes={routes}
+                    boundaryFacts={boundaryInteractionFacts}
+                    arrowMarkerId="ihg-ah"
+                    activeArrowMarkerId="ihg-ah-a"
+                    activationPaints={activationProjection.regions}
+                    interactionModel={interactionModel}
+                    interaction={interaction}
+                    activeNodeIds={activeNodes}
+                    activeEdgeIds={activeEdges}
+                    hasSelection={hasSelection}
+                  />
                 </svg>
 
                 {model.edges.map((edge) => {
+                  const hyperEdgeId = routes.get(edge.id)?.hyperEdgeId ?? edge.id;
                   if (
                     decisionEdgeIds.has(edge.id) ||
                     edge.gates.length === 0 ||
-                    projectedLoopEdgeIds.has(edge.id)
+                    projectedLoopEdgeIds.has(edge.id) ||
+                    explicitLoopOwnedEdgeIds.has(hyperEdgeId)
                   ) {
                     return null;
                   }
@@ -1561,6 +1577,7 @@ export function InstanceGraphTab({
                 })}
 
                 {model.junctions.map((junction) => {
+                  if (explicitLoopOwnedEdgeIds.has(junction.edgeId)) return null;
                   const point = pos[junction.id];
                   if (!point) return null;
 
@@ -1928,6 +1945,7 @@ export function InstanceGraphTab({
 
                 {showCodes &&
                   model.junctions.map((junction) => {
+                    if (explicitLoopOwnedEdgeIds.has(junction.edgeId)) return null;
                     const point = pos[junction.id];
                     if (!point) return null;
 

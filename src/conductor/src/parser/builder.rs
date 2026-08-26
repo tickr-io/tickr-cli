@@ -984,6 +984,110 @@ fn project_loop_regions(
         .collect()
 }
 
+fn loop_member_leaf_tasks(
+    member: &wf::LoopMember,
+    regions: &HashMap<&str, &wf::LoopRegionDefinition>,
+) -> Result<Vec<String>> {
+    match member.member.as_ref() {
+        Some(wf::loop_member::Member::TaskId(task_id)) => Ok(vec![task_id.clone()]),
+        Some(wf::loop_member::Member::ChildLoopId(loop_id)) => {
+            let region = regions.get(loop_id.as_str()).ok_or_else(|| {
+                anyhow!("Loop boundary references unknown child Loop `{loop_id}`")
+            })?;
+            loop_region_leaf_tasks(region, regions)
+        }
+        None => Err(anyhow!("Loop boundary member is empty")),
+    }
+}
+
+fn loop_region_leaf_tasks(
+    region: &wf::LoopRegionDefinition,
+    regions: &HashMap<&str, &wf::LoopRegionDefinition>,
+) -> Result<Vec<String>> {
+    let mut tasks = Vec::new();
+    for member in &region.members {
+        tasks.extend(loop_member_leaf_tasks(member, regions)?);
+    }
+    tasks.sort();
+    tasks.dedup();
+    if tasks.is_empty() {
+        return Err(anyhow!(
+            "Loop region `{}` has no Task endpoint for its boundary routes",
+            region.name
+        ));
+    }
+    Ok(tasks)
+}
+
+fn loop_boundary_edge_id(
+    loop_id: &str,
+    kind: wf::LoopBoundaryKind,
+    entry_ordinal: Option<u32>,
+) -> Result<String> {
+    definition_graph::loop_boundary_edge_id(loop_id, kind, entry_ordinal)
+        .map_err(anyhow::Error::msg)
+}
+
+fn project_loop_boundary_edges(regions: &[wf::LoopRegionDefinition]) -> Result<Vec<wf::Edge>> {
+    let regions_by_id: HashMap<_, _> = regions
+        .iter()
+        .map(|region| (region.loop_id.as_str(), region))
+        .collect();
+    let mut edges = Vec::new();
+    for region in regions {
+        for entry in &region.entries {
+            let target = entry.to.as_ref().ok_or_else(|| {
+                anyhow!(
+                    "Loop `{}` entry {} has no target",
+                    region.name,
+                    entry.ordinal
+                )
+            })?;
+            edges.push(wf::Edge {
+                id: loop_boundary_edge_id(
+                    &region.loop_id,
+                    wf::LoopBoundaryKind::Entry,
+                    Some(entry.ordinal),
+                )?,
+                sources: vec![entry.from_task_id.clone()],
+                targets: loop_member_leaf_tasks(target, &regions_by_id)?,
+                kind: wf::EdgeKind::LoopBoundary as i32,
+                gates: Vec::new(),
+                loop_boundary: Some(wf::LoopBoundary {
+                    loop_id: region.loop_id.clone(),
+                    kind: wf::LoopBoundaryKind::Entry as i32,
+                    entry_ordinal: Some(entry.ordinal),
+                }),
+            });
+        }
+        let sources = loop_region_leaf_tasks(region, &regions_by_id)?;
+        for (destination, kind) in [
+            (region.exit_to.as_ref(), wf::LoopBoundaryKind::Succeeded),
+            (
+                region.exhausted_to.as_ref(),
+                wf::LoopBoundaryKind::Exhausted,
+            ),
+        ] {
+            let Some(destination) = destination else {
+                continue;
+            };
+            edges.push(wf::Edge {
+                id: loop_boundary_edge_id(&region.loop_id, kind, None)?,
+                sources: sources.clone(),
+                targets: loop_member_leaf_tasks(destination, &regions_by_id)?,
+                kind: wf::EdgeKind::LoopBoundary as i32,
+                gates: Vec::new(),
+                loop_boundary: Some(wf::LoopBoundary {
+                    loop_id: region.loop_id.clone(),
+                    kind: kind as i32,
+                    entry_ordinal: None,
+                }),
+            });
+        }
+    }
+    Ok(edges)
+}
+
 /// Validate capture declarations against the published definition model. A
 /// capture may only read the trigger payload and cannot reuse a task output.
 fn validate_captures_with_outputs(
@@ -1353,6 +1457,7 @@ pub async fn parse_workflow_from_json_for_tenant(
                     targets: vec![pair[1].to_string()],
                     kind: wf::EdgeKind::Control as i32,
                     gates: Vec::new(),
+                    loop_boundary: None,
                 });
             }
         } else {
@@ -1379,10 +1484,12 @@ pub async fn parse_workflow_from_json_for_tenant(
                     targets,
                     kind: kind as i32,
                     gates,
+                    loop_boundary: None,
                 });
             }
         }
     }
+    edges.extend(project_loop_boundary_edges(&loop_regions)?);
 
     // Assemble the unsealed definition. Version is system-assigned by the
     // register pipeline from the content hash; it is left at the unassigned `0`
@@ -1413,6 +1520,26 @@ pub async fn parse_workflow_from_json_for_tenant(
     let mut model = ProtoDefinitionGraph::from_definition(&def);
     model.seal();
     def.task_graph = Some(model.into_graph());
+    definition_graph::validate_loop_boundary_authority(&def).map_err(anyhow::Error::msg)?;
+    let reachability = definition_graph::structural_reachability_gap(&def);
+    if !reachability.is_empty() {
+        let names: HashMap<_, _> = def
+            .tasks
+            .iter()
+            .map(|task| (task.id.as_str(), task.name.as_str()))
+            .collect();
+        let render = |ids: &[String]| {
+            ids.iter()
+                .map(|id| names.get(id.as_str()).copied().unwrap_or(id.as_str()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        return Err(anyhow!(
+            "workflow contains Tasks outside a complete Start→End route; unreachable from Start: [{}]; cannot reach End: [{}]",
+            render(&reachability.unreachable_from_start),
+            render(&reachability.cannot_reach_end)
+        ));
+    }
 
     // (4) Resolve `InputSource::Signal { gate_edge_id: nil }` slots: find the
     //     unique gate-bearing edge whose `signal_name` matches AND which

@@ -172,6 +172,7 @@ fn terminal_fixture(name: &str, workflow_version: i64) -> ArchivedFixture {
         sources: vec![source.to_string()],
         targets: vec![target.to_string()],
         kind: wf::EdgeKind::Control as i32,
+        loop_boundary: None,
         gates: Vec::new(),
     };
     let graph = rp::RunnableGraph {

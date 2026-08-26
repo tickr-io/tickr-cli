@@ -372,6 +372,24 @@ async fn two_disjoint_loop_definition_registers_through_internal_seam() {
         .edges
         .iter()
         .all(|edge| edge.kind != wf::EdgeKind::Loop as i32));
+    let boundaries = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.kind == wf::EdgeKind::LoopBoundary as i32)
+        .collect::<Vec<_>>();
+    assert_eq!(boundaries.len(), 4);
+    assert!(boundaries.iter().all(|edge| {
+        edge.gates.is_empty()
+            && edge.loop_boundary.as_ref().is_some_and(|boundary| {
+                matches!(
+                    wf::LoopBoundaryKind::try_from(boundary.kind),
+                    Ok(wf::LoopBoundaryKind::Entry | wf::LoopBoundaryKind::Succeeded)
+                )
+            })
+    }));
+    tickr_conductor::definition_graph::validate_loop_boundary_authority(&definition)
+        .expect("every authored boundary has exact HyperEdge authority");
+    assert!(tickr_conductor::definition_graph::structural_reachability_gap(&definition).is_empty());
     assert!(graph.edges.iter().flat_map(|edge| &edge.gates).all(|gate| {
         !matches!(
             &gate.kind,

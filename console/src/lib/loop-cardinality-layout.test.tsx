@@ -238,6 +238,107 @@ describe('loop-cardinality-layout', () => {
     }
   });
 
+  it('packs root Loop regions in Workflow order and hides their substrate junctions', () => {
+    const tasks = ['A', 'l1-a', 'l1-b', 'B', 'l2-a', 'l2-b', 'C'];
+    const regions: RegionFixture[] = [
+      { loop_id: 'loop-1', name: 'loop-1', members: [taskMember('l1-a'), taskMember('l1-b')] },
+      { loop_id: 'loop-2', name: 'loop-2', members: [taskMember('l2-a'), taskMember('l2-b')] },
+    ];
+    const edges: EdgeFixture[] = [
+      { id: 'entry-1', sources: ['A'], targets: ['l1-a'], kind: 'loop-boundary' },
+      { id: 'inside-1', sources: ['l1-a'], targets: ['l1-b'] },
+      {
+        id: 'success-1',
+        sources: ['l1-a', 'l1-b'],
+        targets: ['B'],
+        kind: 'loop-boundary',
+      },
+      { id: 'entry-2', sources: ['B'], targets: ['l2-a'], kind: 'loop-boundary' },
+      { id: 'inside-2', sources: ['l2-a'], targets: ['l2-b'] },
+      {
+        id: 'success-2',
+        sources: ['l2-a', 'l2-b'],
+        targets: ['C'],
+        kind: 'loop-boundary',
+      },
+    ];
+    const layout = layoutDefinition(tasks, regions, { edges, measuredWidth: 1440 });
+    const [loop1, loop2] = layout.regions;
+    const units = [
+      { id: 'A', x: layout.pos.A.x, y: layout.pos.A.y },
+      { id: 'loop-1', x: loop1.hull.x, y: loop1.hull.y },
+      { id: 'B', x: layout.pos.B.x, y: layout.pos.B.y },
+      { id: 'loop-2', x: loop2.hull.x, y: loop2.hull.y },
+      { id: 'C', x: layout.pos.C.x, y: layout.pos.C.y },
+    ];
+    const rows: typeof units[] = [];
+    for (const unit of [...units].sort((left, right) => left.y - right.y)) {
+      const row = rows.find((candidate) => Math.abs(candidate[0].y - unit.y) < 1);
+      if (row) row.push(unit);
+      else rows.push([unit]);
+    }
+    const readingOrder = rows.flatMap((row, index) =>
+      [...row]
+        .sort((left, right) => index % 2 === 0 ? left.x - right.x : right.x - left.x)
+        .map((unit) => unit.id),
+    );
+    expect(readingOrder).toEqual(['A', 'loop-1', 'B', 'loop-2', 'C']);
+    expect(layout.pos.A.y).toBeLessThan(loop1.hull.y);
+    expect(loop1.hull.y).toBeLessThan(layout.pos.B.y);
+    expect(layout.pos.B.y).toBeLessThan(loop2.hull.y);
+    expect(loop2.hull.y).toBeLessThan(layout.pos.C.y);
+    expect(loop1.hull.x).toBeCloseTo(720);
+    expect(loop2.hull.x).toBeCloseTo(720);
+    expect(
+      ['A', 'B', 'C'].some(
+        (taskId) =>
+          Math.abs(layout.pos[taskId].y - loop1.hull.y) < 1 ||
+          Math.abs(layout.pos[taskId].y - loop2.hull.y) < 1,
+      ),
+    ).toBe(false);
+
+    const surface = render(
+      <TaskGraphTab definition={workflowDefinition(tasks, regions, edges)} />,
+    );
+    expect(surface.container.querySelector('[data-junction="success-1"]')).toBeNull();
+    expect(surface.container.querySelector('[data-junction="success-2"]')).toBeNull();
+  });
+
+  it('stacks parallel root Loops as separate full-width bands', () => {
+    const tasks = ['fork', 'l1-a', 'l1-b', 'l2-a', 'l2-b', 'join'];
+    const regions: RegionFixture[] = [
+      { loop_id: 'loop-1', name: 'loop-1', members: [taskMember('l1-a'), taskMember('l1-b')] },
+      { loop_id: 'loop-2', name: 'loop-2', members: [taskMember('l2-a'), taskMember('l2-b')] },
+    ];
+    const layout = layoutDefinition(tasks, regions, {
+      measuredWidth: 1440,
+      edges: [
+        { id: 'entry-1', sources: ['fork'], targets: ['l1-a'], kind: 'loop-boundary' },
+        { id: 'inside-1', sources: ['l1-a'], targets: ['l1-b'] },
+        {
+          id: 'success-1',
+          sources: ['l1-a', 'l1-b'],
+          targets: ['join'],
+          kind: 'loop-boundary',
+        },
+        { id: 'entry-2', sources: ['fork'], targets: ['l2-a'], kind: 'loop-boundary' },
+        { id: 'inside-2', sources: ['l2-a'], targets: ['l2-b'] },
+        {
+          id: 'success-2',
+          sources: ['l2-a', 'l2-b'],
+          targets: ['join'],
+          kind: 'loop-boundary',
+        },
+      ],
+    });
+    const [loop1, loop2] = layout.regions;
+    expect(layout.pos.fork.y).toBeLessThan(loop1.hull.y);
+    expect(loop1.hull.y).toBeLessThan(loop2.hull.y);
+    expect(loop2.hull.y).toBeLessThan(layout.pos.join.y);
+    expect(loop1.hull.x).toBeCloseTo(720);
+    expect(loop2.hull.x).toBeCloseTo(720);
+  });
+
   it('fails closed without provisional hulls for inconsistent metadata and excessive depth', () => {
     const duplicateOwner = layoutDefinition(
       ['task'],
@@ -266,7 +367,7 @@ describe('loop-cardinality-layout', () => {
     expect(invalidDepth.diagnostics.some((item) => item.message.includes('depth four'))).toBe(true);
   });
 
-  it('paints one quiet hull per valid region on the single shared canvas', () => {
+  it('paints one closed lane boundary per valid region on the single shared canvas', () => {
     const definition = workflowDefinition(
       ['outer-task', 'inner-a', 'inner-b'],
       [
@@ -285,8 +386,9 @@ describe('loop-cardinality-layout', () => {
     );
     const { container } = render(<TaskGraphTab definition={definition} />);
 
-    expect(container.querySelectorAll('[data-loop-region-hull]')).toHaveLength(2);
+    expect(container.querySelectorAll('[data-loop-region-hull]')).toHaveLength(0);
     expect(container.querySelectorAll('[data-loop-region-lane]')).toHaveLength(2);
+    expect(container.querySelectorAll('[data-loop-region-hit]')).toHaveLength(2);
     expect(container.querySelectorAll('.hg-viewport')).toHaveLength(1);
     expect(container.querySelector('.hg-viewport .hg-viewport')).toBeNull();
   });
@@ -304,12 +406,6 @@ describe('loop-cardinality-layout', () => {
     const staticSurface = render(<TaskGraphTab definition={definition} />);
     const staticPaths = [...staticSurface.container.querySelectorAll('[data-loop-region-segment]')]
       .map((element) => element.getAttribute('d'));
-    const staticHull = staticSurface.container
-      .querySelector('[data-loop-region-hull]')
-      ?.getAttributeNames()
-      .filter((name) => ['x', 'y', 'width', 'height'].includes(name))
-      .map((name) => [name, staticSurface.container.querySelector('[data-loop-region-hull]')?.getAttribute(name)]);
-    staticSurface.unmount();
 
     const history = {
       definitions: regions,
@@ -380,14 +476,9 @@ describe('loop-cardinality-layout', () => {
     );
     const livePaths = [...liveSurface.container.querySelectorAll('[data-loop-region-segment]')]
       .map((element) => element.getAttribute('d'));
-    const liveHull = liveSurface.container
-      .querySelector('[data-loop-region-hull]')
-      ?.getAttributeNames()
-      .filter((name) => ['x', 'y', 'width', 'height'].includes(name))
-      .map((name) => [name, liveSurface.container.querySelector('[data-loop-region-hull]')?.getAttribute(name)]);
 
     expect(livePaths).toEqual(staticPaths);
-    expect(liveHull).toEqual(staticHull);
+    expect(liveSurface.container.querySelector('[data-loop-region-hull]')).toBeNull();
     expect(liveSurface.container.querySelector('[data-current-segment="true"]')).toHaveAttribute(
       'data-loop-region-to',
       'task-1',

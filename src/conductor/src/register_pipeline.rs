@@ -24,6 +24,7 @@ use tickr_proto::{task as tc, TenantId};
 use tokio::time::timeout;
 use uuid::Uuid;
 
+use crate::definition_graph;
 use crate::parser::Parser;
 
 pub fn validate_loop_region_registration_capability(
@@ -33,10 +34,20 @@ pub fn validate_loop_region_registration_capability(
     if workflow.loop_regions.is_empty() {
         return Ok(());
     }
-
     tc::validate_loop_capability(capability).map_err(|error| {
         RegisterError::Parse(format!("canonical Loop registration rejected: {error}"))
-    })
+    })?;
+    definition_graph::validate_loop_boundary_authority(workflow).map_err(|error| {
+        RegisterError::Parse(format!("canonical Loop registration rejected: {error}"))
+    })?;
+    let reachability = definition_graph::structural_reachability_gap(workflow);
+    if !reachability.is_empty() {
+        return Err(RegisterError::Parse(format!(
+            "canonical Loop registration rejected: Tasks are outside a complete Start→End route (unreachable from Start: {:?}; cannot reach End: {:?})",
+            reachability.unreachable_from_start, reachability.cannot_reach_end
+        )));
+    }
+    Ok(())
 }
 
 /// Nickel evaluation budget. A submitted source that doesn't evaluate within
@@ -256,12 +267,54 @@ mod tests {
     use super::*;
 
     fn loop_workflow() -> tickr_proto::workflow::WorkflowDefinition {
-        let mut workflow = tickr_proto::workflow::WorkflowDefinition::default();
-        workflow.loop_regions.extend([
-            tickr_proto::workflow::LoopRegionDefinition::default(),
-            tickr_proto::workflow::LoopRegionDefinition::default(),
-        ]);
-        workflow
+        use tickr_proto::workflow as wf;
+        let (loop_id, task_id, start, end) = (
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        );
+        let edge = |source: Uuid, target: Uuid| wf::Edge {
+            id: Uuid::new_v4().to_string(),
+            sources: vec![source.to_string()],
+            targets: vec![target.to_string()],
+            kind: wf::EdgeKind::Control as i32,
+            gates: Vec::new(),
+            loop_boundary: None,
+        };
+        wf::WorkflowDefinition {
+            tasks: vec![wf::TaskDefinition {
+                id: task_id.to_string(),
+                direct_loop_id: Some(loop_id.to_string()),
+                ..Default::default()
+            }],
+            task_graph: Some(wf::TaskGraph {
+                nodes: [
+                    (start, wf::NodeType::Start),
+                    (task_id, wf::NodeType::Task),
+                    (end, wf::NodeType::End),
+                ]
+                .into_iter()
+                .map(|(id, node_type)| wf::GraphNode {
+                    id: id.to_string(),
+                    node_type: node_type as i32,
+                })
+                .collect(),
+                edges: vec![edge(start, task_id), edge(task_id, end)],
+                start: start.to_string(),
+                end: end.to_string(),
+            }),
+            loop_regions: vec![wf::LoopRegionDefinition {
+                loop_id: loop_id.to_string(),
+                name: "review".to_owned(),
+                members: vec![wf::LoopMember {
+                    member: Some(wf::loop_member::Member::TaskId(task_id.to_string())),
+                }],
+                max_iterations: 2,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
     }
 
     #[test]

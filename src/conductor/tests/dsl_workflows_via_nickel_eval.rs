@@ -626,6 +626,53 @@ async fn mkloop_multi_task_evaluates_and_parses_canonical_region() {
     ));
 }
 
+#[tokio::test]
+async fn two_disjoint_loops_lower_into_one_connected_boundary_graph() {
+    if !nickel_available() {
+        eprintln!("skipping: `nickel` not on PATH");
+        return;
+    }
+    let json = eval("mkloop_two_disjoint_connected.ncl").await;
+    let definition = Parser::parse_workflow_from_json(&json, "default")
+        .await
+        .expect("connected disjoint Loops parse");
+    let graph = task_graph(&definition);
+    let boundaries = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.kind == wf::EdgeKind::LoopBoundary as i32)
+        .collect::<Vec<_>>();
+    assert_eq!(boundaries.len(), 4);
+    assert_eq!(
+        boundaries
+            .iter()
+            .filter(|edge| {
+                edge.loop_boundary
+                    .as_ref()
+                    .is_some_and(|boundary| boundary.kind == wf::LoopBoundaryKind::Entry as i32)
+            })
+            .count(),
+        2
+    );
+    assert_eq!(
+        boundaries
+            .iter()
+            .filter(|edge| {
+                edge.loop_boundary
+                    .as_ref()
+                    .is_some_and(|boundary| boundary.kind == wf::LoopBoundaryKind::Succeeded as i32)
+            })
+            .count(),
+        2
+    );
+    tickr_conductor::definition_graph::validate_loop_boundary_authority(&definition)
+        .expect("boundary declarations map one-to-one to real HyperEdges");
+    assert!(
+        tickr_conductor::definition_graph::structural_reachability_gap(&definition).is_empty(),
+        "every Task lies on a complete Start→End route"
+    );
+}
+
 /// The deprecated `producer` field remains accepted and retained as a legacy
 /// identity diagnostic, but it declares no routing variable and grants no
 /// canonical control or teardown authority.

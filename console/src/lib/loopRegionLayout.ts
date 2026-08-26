@@ -5,7 +5,7 @@ import {
   type Point,
   type RingLane,
 } from './loopLane';
-import type { FlowTopology } from './flowModel';
+import type { FlowHyperEdge, FlowTopology } from './flowModel';
 
 const HULL_PADDING = 36;
 const ROOT_GAP = 76;
@@ -50,6 +50,39 @@ export interface LoopRegionLayout extends LoopLaneGeometry {
   exhaustedTo: LoopRegionMember | null;
   hull: Box;
   highlightedSegmentId?: string;
+}
+
+export function explicitLoopLaneOwnedEdgeIds(
+  regions: readonly LoopRegionLayout[],
+  edges: readonly FlowHyperEdge[],
+): ReadonlySet<string> {
+  const regionById = new Map(regions.map((region) => [region.id, region]));
+  const tasksByRegion = new Map<string, Set<string>>();
+  const regionTasks = (regionId: string): Set<string> => {
+    const cached = tasksByRegion.get(regionId);
+    if (cached) return cached;
+    const tasks = new Set<string>();
+    tasksByRegion.set(regionId, tasks);
+    for (const member of regionById.get(regionId)?.directMembers ?? []) {
+      if (member.kind === 'task') tasks.add(member.id);
+      else regionTasks(member.id).forEach((taskId) => tasks.add(taskId));
+    }
+    return tasks;
+  };
+  const taskSets = regions.map((region) => regionTasks(region.id));
+
+  return new Set(
+    edges
+      .filter((edge) => {
+        if (edge.kind === 'loop-boundary') return true;
+        const endpoints = [...edge.sources, ...edge.targets];
+        return (
+          endpoints.length > 0 &&
+          taskSets.some((tasks) => endpoints.every((endpoint) => tasks.has(endpoint)))
+        );
+      })
+      .map((edge) => edge.id),
+  );
 }
 
 export interface LoopRegionDiagnostic {
@@ -463,6 +496,7 @@ export function layoutExplicitLoopRegions(input: {
   definitions: unknown;
   taskBoxes: Readonly<Record<string, Box>>;
   measuredWidth: number;
+  taskOrder?: readonly string[];
   activeMemberByLoop?: ReadonlyMap<string, string>;
 }): LoopRegionLayoutResult {
   const parsed = parseRegions(input.definitions, new Set(Object.keys(input.taskBoxes)));
@@ -517,17 +551,6 @@ export function layoutExplicitLoopRegions(input: {
   const roots = parsed.regions.filter((region) => region.parentId === null);
   roots.forEach(measure);
 
-  const directlyOwnedTasks = new Set(
-    parsed.regions.flatMap((region) =>
-      region.members.filter((member) => member.kind === 'task').map((member) => member.id),
-    ),
-  );
-  const ordinaryBoxes = Object.entries(input.taskBoxes)
-    .filter(([id]) => !directlyOwnedTasks.has(id))
-    .map(([, box]) => box);
-  let nextTop = ordinaryBoxes.length > 0
-    ? Math.max(...ordinaryBoxes.map((box) => box.y + box.height / 2)) + ROOT_GAP
-    : CANVAS_MARGIN;
 
   const layouts: LoopRegionLayout[] = [];
   const taskPositions = new Map<string, Point>();
@@ -585,15 +608,101 @@ export function layoutExplicitLoopRegions(input: {
     }
   };
 
-  for (const root of roots) {
-    const rootMeasure = measure(root);
-    const center = {
-      x: Math.max(CANVAS_MARGIN + rootMeasure.hull.width / 2, input.measuredWidth / 2),
-      y: nextTop + rootMeasure.hull.height / 2,
-    };
-    place(root, center);
-    nextTop += rootMeasure.hull.height + ROOT_GAP;
+  const rootByTask = new Map<string, string>();
+  const collectRootTasks = (region: LoopRegionDefinition, rootId: string): void => {
+    for (const member of region.members) {
+      if (member.kind === 'task') rootByTask.set(member.id, rootId);
+      else collectRootTasks(byId.get(member.id)!, rootId);
+    }
+  };
+  roots.forEach((root) => collectRootTasks(root, root.id));
+
+  const orderedIds = [
+    ...(input.taskOrder ?? []),
+    ...Object.keys(input.taskBoxes),
+  ];
+  const seenUnits = new Set<string>();
+  const units: Array<{
+    kind: 'task' | 'region';
+    id: string;
+    width: number;
+    height: number;
+  }> = [];
+  for (const taskId of orderedIds) {
+    const rootId = rootByTask.get(taskId);
+    const key = rootId ? `region:${rootId}` : `task:${taskId}`;
+    if (seenUnits.has(key)) continue;
+    const footprint = rootId
+      ? measure(byId.get(rootId)!).hull
+      : input.taskBoxes[taskId];
+    if (!footprint) continue;
+    seenUnits.add(key);
+    units.push({
+      kind: rootId ? 'region' : 'task',
+      id: rootId ?? taskId,
+      width: footprint.width,
+      height: footprint.height,
+    });
   }
+
+  const availableWidth = Math.max(1, input.measuredWidth - CANVAS_MARGIN * 2);
+  let rowTop = CANVAS_MARGIN;
+  let pendingOrdinary: typeof units = [];
+
+  const placeOrdinaryZone = (): void => {
+    if (pendingOrdinary.length === 0) return;
+    const rows: typeof units[] = [];
+    let row: typeof units = [];
+    let rowWidth = 0;
+    for (const unit of pendingOrdinary) {
+      const nextWidth = row.length === 0
+        ? unit.width
+        : rowWidth + ROOT_GAP + unit.width;
+      if (row.length > 0 && nextWidth > availableWidth) {
+        rows.push(row);
+        row = [];
+        rowWidth = 0;
+      }
+      row.push(unit);
+      rowWidth = row.length === 1 ? unit.width : rowWidth + ROOT_GAP + unit.width;
+    }
+    if (row.length > 0) rows.push(row);
+
+    rows.forEach((authoredRow, rowIndex) => {
+      const rowHeight = Math.max(...authoredRow.map((unit) => unit.height));
+      const totalWidth = authoredRow.reduce(
+        (sum, unit) => sum + unit.width,
+        ROOT_GAP * Math.max(0, authoredRow.length - 1),
+      );
+      const visualRow = rowIndex % 2 === 0
+        ? authoredRow
+        : [...authoredRow].reverse();
+      let left = Math.max(CANVAS_MARGIN, (input.measuredWidth - totalWidth) / 2);
+      for (const unit of visualRow) {
+        taskPositions.set(unit.id, {
+          x: left + unit.width / 2,
+          y: rowTop + rowHeight / 2,
+        });
+        left += unit.width + ROOT_GAP;
+      }
+      rowTop += rowHeight + ROOT_GAP;
+    });
+    pendingOrdinary = [];
+  };
+
+  for (const unit of units) {
+    if (unit.kind === 'task') {
+      pendingOrdinary.push(unit);
+      continue;
+    }
+    placeOrdinaryZone();
+    place(byId.get(unit.id)!, {
+      x: Math.max(CANVAS_MARGIN + unit.width / 2, input.measuredWidth / 2),
+      y: rowTop + unit.height / 2,
+    });
+    rowTop += unit.height + ROOT_GAP;
+  }
+  placeOrdinaryZone();
 
   return {
     regions: layouts,

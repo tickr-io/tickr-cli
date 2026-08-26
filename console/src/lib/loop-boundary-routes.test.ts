@@ -6,8 +6,9 @@ import {
   type GraphLayout,
   type Point,
 } from './graphLayout';
-import type { FlowRoute } from './flowModel';
+import type { FlowHyperEdge, FlowRoute } from './flowModel';
 import { buildHyperGraphModel } from './hyperGraph';
+import { explicitLoopLaneOwnedEdgeIds } from './loopRegionLayout';
 
 const taskMember = (id: string) => ({ member: { TaskId: id } });
 
@@ -27,13 +28,21 @@ const regions = [
   },
 ];
 const edges = [
-  { id: 'entry-a-route', sources: ['entry-a'], targets: ['loop-a'] },
-  { id: 'entry-b-route', sources: ['entry-b'], targets: ['loop-b'] },
-  { id: 'success-route', sources: ['loop-a'], targets: ['success'] },
-  { id: 'exhausted-route', sources: ['loop-b'], targets: ['exhausted'] },
+  { id: 'entry-a-route', sources: ['entry-a'], targets: ['loop-a'], kind: 'loop-boundary' },
+  { id: 'entry-b-route', sources: ['entry-b'], targets: ['loop-b'], kind: 'loop-boundary' },
+  { id: 'success-route', sources: ['loop-a'], targets: ['success'], kind: 'loop-boundary' },
+  { id: 'exhausted-route', sources: ['loop-b'], targets: ['exhausted'], kind: 'loop-boundary' },
 ];
 
-function definition(taskIds = tasks, graphEdges = edges) {
+function definition(
+  taskIds = tasks,
+  graphEdges: Array<{
+    id: string;
+    sources: string[];
+    targets: string[];
+    kind?: string;
+  }> = edges,
+) {
   return {
     tasks: taskIds.map((id) => ({
       id,
@@ -109,11 +118,6 @@ describe('loop-boundary-routes', () => {
     expect(stableBoundaryGeometry(alternate)).toEqual(stableBoundaryGeometry(first));
     expect(stableBoundaryGeometry(repeated)).toEqual(stableBoundaryGeometry(first));
 
-    const hull = first.regions[0].hull;
-    const left = hull.x - hull.width / 2;
-    const right = hull.x + hull.width / 2;
-    const top = hull.y - hull.height / 2;
-    const bottom = hull.y + hull.height / 2;
     const entryTouchdowns = new Set<string>();
 
     for (const boundary of first.boundaryRoutes) {
@@ -127,11 +131,26 @@ describe('loop-boundary-routes', () => {
             ? 'Succeeded'
             : 'Exhausted',
       );
+      if (boundary.kind === 'entry') {
+        expect(boundary.path.endsWith(`L ${boundary.port.x} ${boundary.port.y}`)).toBe(true);
+      } else {
+        expect(boundary.path.startsWith(`M ${boundary.port.x} ${boundary.port.y}`)).toBe(true);
+      }
       expect(
-        boundary.port.x === left ||
-          boundary.port.x === right ||
-          boundary.port.y === top ||
-          boundary.port.y === bottom,
+        [...first.cards.values()].some((card) => {
+          const left = card.x - card.width / 2;
+          const right = card.x + card.width / 2;
+          const top = card.y - card.height / 2;
+          const bottom = card.y + card.height / 2;
+          return (
+            ((boundary.port.x === left || boundary.port.x === right) &&
+              boundary.port.y >= top &&
+              boundary.port.y <= bottom) ||
+            ((boundary.port.y === top || boundary.port.y === bottom) &&
+              boundary.port.x >= left &&
+              boundary.port.x <= right)
+          );
+        }),
       ).toBe(true);
 
       const [straightFrom, straightTo] = boundary.labelStraight;
@@ -153,12 +172,46 @@ describe('loop-boundary-routes', () => {
       }
 
       if (boundary.kind === 'entry') {
+
         entryTouchdowns.add(`${boundary.port.x}:${boundary.port.y}`);
       }
     }
 
     expect(new Set(first.boundaryRoutes.map((boundary) => boundary.routeId)).size).toBe(4);
     expect(entryTouchdowns.size).toBe(2);
+  });
+  it('gives explicit Loop lanes sole visual authority over internal and boundary edges', () => {
+    const model = buildHyperGraphModel(definition());
+    const internal: FlowHyperEdge = {
+      id: 'internal-loop-order',
+      kind: 'ordinary',
+      sources: ['loop-a'],
+      targets: ['loop-b'],
+      gates: [],
+      authoredIndex: 99,
+    };
+    const outside: FlowHyperEdge = {
+      id: 'outside',
+      kind: 'ordinary',
+      sources: ['entry-a'],
+      targets: ['success'],
+      gates: [],
+      authoredIndex: 100,
+    };
+    const hidden = explicitLoopLaneOwnedEdgeIds(
+      layout().regions,
+      [...model.flow.hyperEdges, internal, outside],
+    );
+    expect(hidden).toEqual(
+      new Set([
+        'entry-a-route',
+        'entry-b-route',
+        'success-route',
+        'exhausted-route',
+        'internal-loop-order',
+      ]),
+    );
+    expect(hidden.has('outside')).toBe(false);
   });
 
   it('keeps unrelated routes outside inflated Loop region obstacles', () => {

@@ -398,6 +398,7 @@ mod tests {
             sources: sources.iter().map(Uuid::to_string).collect(),
             targets: targets.iter().map(Uuid::to_string).collect(),
             kind: wf::EdgeKind::Control as i32,
+            loop_boundary: None,
             gates: gates
                 .into_iter()
                 .map(|declaration| rp::RunnableGate {

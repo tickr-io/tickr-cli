@@ -178,6 +178,7 @@ fn build_loop_workflow(name: &str, version: i64) -> (wf::WorkflowDefinition, Uui
             sources: vec![start.clone()],
             targets: vec![looper_id.to_string()],
             kind: wf::EdgeKind::Control as i32,
+            loop_boundary: None,
             gates: Vec::new(),
         },
         // Loop self-edge, gated on the continue verdict.
@@ -186,6 +187,7 @@ fn build_loop_workflow(name: &str, version: i64) -> (wf::WorkflowDefinition, Uui
             sources: vec![looper_id.to_string()],
             targets: vec![looper_id.to_string()],
             kind: wf::EdgeKind::Loop as i32,
+            loop_boundary: None,
             gates: vec![predicate_gate("loop_control", "continue")],
         },
         // Exit edge to the post-loop node, gated on the terminal verdict.
@@ -194,6 +196,7 @@ fn build_loop_workflow(name: &str, version: i64) -> (wf::WorkflowDefinition, Uui
             sources: vec![looper_id.to_string()],
             targets: vec![exit_id.to_string()],
             kind: wf::EdgeKind::Data as i32,
+            loop_boundary: None,
             gates: vec![predicate_gate("loop_control", "done")],
         },
         wf::Edge {
@@ -201,6 +204,7 @@ fn build_loop_workflow(name: &str, version: i64) -> (wf::WorkflowDefinition, Uui
             sources: vec![exit_id.to_string()],
             targets: vec![end.clone()],
             kind: wf::EdgeKind::Control as i32,
+            loop_boundary: None,
             gates: Vec::new(),
         },
     ];
@@ -864,6 +868,7 @@ async fn patched_in_task_resolves_from_unified_store_and_gate_evaluates() {
                     sources: vec![start.to_string()],
                     targets: vec![r.to_string()],
                     kind: wf::EdgeKind::Control as i32,
+                    loop_boundary: None,
                     gates: Vec::new(),
                 },
                 wf::Edge {
@@ -871,6 +876,7 @@ async fn patched_in_task_resolves_from_unified_store_and_gate_evaluates() {
                     sources: vec![r.to_string()],
                     targets: vec![end.to_string()],
                     kind: wf::EdgeKind::Control as i32,
+                    loop_boundary: None,
                     gates: Vec::new(),
                 },
             ],
@@ -1111,6 +1117,7 @@ async fn self_patch_output_is_detected_stamped_and_forked_on_the_drain() {
                     sources: vec![start.to_string()],
                     targets: vec![emitter_id.to_string()],
                     kind: wf::EdgeKind::Control as i32,
+                    loop_boundary: None,
                     gates: Vec::new(),
                 },
                 wf::Edge {
@@ -1118,6 +1125,7 @@ async fn self_patch_output_is_detected_stamped_and_forked_on_the_drain() {
                     sources: vec![emitter_id.to_string()],
                     targets: vec![end.to_string()],
                     kind: wf::EdgeKind::Control as i32,
+                    loop_boundary: None,
                     gates: Vec::new(),
                 },
             ],
