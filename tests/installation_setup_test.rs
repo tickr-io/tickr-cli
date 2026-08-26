@@ -10,6 +10,7 @@ use tickr_proto::installation::{
     TenantTier, TickrLiteCompatibility, INSTALLATION_BOOTSTRAP_SCHEMA_VERSION,
 };
 use tickr_proto::TenantId;
+use uuid::Uuid;
 
 const RAW_CREDENTIAL: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const SECOND_RAW_CREDENTIAL: &str = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
@@ -75,6 +76,13 @@ fn guest_bootstrap(tenant_slug: &str) -> InstallationBootstrap {
 }
 
 fn disabled_bootstrap(tenant_slug: &str) -> InstallationBootstrap {
+    disabled_bootstrap_with_profile(tenant_slug, FormationProfile::LiteLocal)
+}
+
+fn disabled_bootstrap_with_profile(
+    tenant_slug: &str,
+    formation_profile: FormationProfile,
+) -> InstallationBootstrap {
     InstallationBootstrap {
         schema_version: INSTALLATION_BOOTSTRAP_SCHEMA_VERSION,
         tenant_slug: tenant_slug.to_owned(),
@@ -84,7 +92,7 @@ fn disabled_bootstrap(tenant_slug: &str) -> InstallationBootstrap {
             http: "https://control.example.test".to_owned(),
             relay: "https://relay.example.test".to_owned(),
         }),
-        formation_profile: FormationProfile::LiteLocal as i32,
+        formation_profile: formation_profile as i32,
         compatibility: Some(TickrLiteCompatibility {
             version_requirement: format!(">={},<0.2.0", env!("CARGO_PKG_VERSION")),
         }),
@@ -160,6 +168,39 @@ impl CommandRoots {
             .env("TICKR_HOME", self.unrelated_release.join("missing-release"))
             .env_remove("TICKR_CONTROL_PLANE_BEARER_TOKEN")
             .env("NO_COLOR", "1");
+        command.output().unwrap()
+    }
+
+    fn run_distributed(
+        &self,
+        args: &[&str],
+        inherited_formation: Option<&str>,
+        inherited_bearer: Option<&str>,
+    ) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tickr-cli"));
+        command
+            .args(args)
+            .current_dir(&self.unrelated_release)
+            .env("HOME", &self.home)
+            .env("XDG_CONFIG_HOME", &self.config_home)
+            .env("XDG_DATA_HOME", &self.data_home)
+            .env("TICKR_HOME", self.unrelated_release.join("missing-release"))
+            .env_remove("TICKR_FORMATION_PROFILE")
+            .env_remove("TICKR_CONTROL_PLANE_BEARER_TOKEN")
+            .env("TICKR_SQL_BACKEND", "postgres")
+            .env("TICKR_SQL_TOPOLOGY", "shared")
+            .env(
+                "TICKR_CONDUCTOR_POSTGRES_URL",
+                "postgres://tickr:tickr@127.0.0.1:1/tickr",
+            )
+            .env("TICKR_NATS_URL", "nats://127.0.0.1:1")
+            .env("NO_COLOR", "1");
+        if let Some(formation) = inherited_formation {
+            command.env("TICKR_FORMATION_PROFILE", formation);
+        }
+        if let Some(bearer) = inherited_bearer {
+            command.env("TICKR_CONTROL_PLANE_BEARER_TOKEN", bearer);
+        }
         command.output().unwrap()
     }
 
@@ -583,6 +624,119 @@ fn invocation_selection_precedes_default_and_rejects_every_unresolved_case() {
     assert!(!absent_result.status.success());
     assert!(rendered(&absent_result).contains("no Installation is selected"));
     absent.assert_no_installation_side_effect();
+}
+
+#[test]
+fn distributed_roots_resolve_installations_before_runtime_side_effects() {
+    let roots = CommandRoots::new();
+    for (slug, profile) in [
+        ("development-all-nats", FormationProfile::AllNats),
+        ("development-all-redis", FormationProfile::AllRedis),
+        ("development-lite", FormationProfile::LiteLocal),
+    ] {
+        assert!(
+            roots
+                .run(&disabled_bootstrap_with_profile(slug, profile), false)
+                .status
+                .success(),
+            "{slug}"
+        );
+    }
+    let mut required_nats = authenticated_bootstrap("required-all-nats");
+    required_nats.formation_profile = FormationProfile::AllNats as i32;
+    assert!(roots.run(&required_nats, false).status.success());
+
+    for (slug, expected_downstream) in [
+        ("development-all-nats", "all-NATS"),
+        ("development-all-redis", "Redis"),
+    ] {
+        for component in ["api", "conductor", "executor"] {
+            let output = roots.run_distributed(
+                &["--installation", slug, component],
+                None,
+                Some("inherited-bearer-must-not-survive"),
+            );
+            assert!(!output.status.success());
+            let error = rendered(&output);
+            assert!(error.contains(expected_downstream), "{component}: {error}");
+            assert!(!error.contains("conflicts with Installation"), "{error}");
+            assert!(!error.contains("reject `lite-local`"), "{error}");
+            assert!(!error.contains("no Installation is selected"), "{error}");
+            assert!(!error.contains("inherited-bearer-must-not-survive"));
+        }
+    }
+
+    let required = roots.run_distributed(
+        &["--installation", "required-all-nats", "api"],
+        None,
+        Some("wrong-inherited-bearer"),
+    );
+    assert!(!required.status.success());
+    assert!(rendered(&required).contains("all-NATS"));
+    assert!(!rendered(&required).contains(RAW_CREDENTIAL));
+    assert!(!rendered(&required).contains("wrong-inherited-bearer"));
+
+    let command_conflict = roots.run_distributed(
+        &[
+            "--formation",
+            "all-redis",
+            "--installation",
+            "development-all-nats",
+            "api",
+        ],
+        None,
+        None,
+    );
+    assert!(!command_conflict.status.success());
+    assert!(rendered(&command_conflict).contains("conflicts with Installation"));
+
+    let environment_conflict = roots.run_distributed(
+        &["--installation", "development-all-nats", "api"],
+        Some("all-redis"),
+        None,
+    );
+    assert!(!environment_conflict.status.success());
+    assert!(rendered(&environment_conflict).contains("conflicts with Installation"));
+
+    let lite = roots.run_distributed(
+        &["--installation", "development-lite", "executor"],
+        None,
+        None,
+    );
+    assert!(!lite.status.success());
+    assert!(rendered(&lite).contains("reject `lite-local`"));
+
+    let selected = roots.run_cli(&["installation", "use", "development-all-nats"]);
+    assert!(selected.status.success(), "{}", rendered(&selected));
+    let default = roots.run_distributed(&["api"], None, None);
+    assert!(!default.status.success());
+    assert!(rendered(&default).contains("all-NATS"));
+
+    let malformed_path = roots.config_path("development-all-redis");
+    let mut malformed: serde_json::Value =
+        serde_json::from_slice(&fs::read(&malformed_path).unwrap()).unwrap();
+    malformed["tenant_id"] = serde_json::Value::String(Uuid::nil().to_string());
+    fs::write(
+        &malformed_path,
+        serde_json::to_vec_pretty(&malformed).unwrap(),
+    )
+    .unwrap();
+    let malformed = roots.run_distributed(
+        &["--installation", "development-all-redis", "conductor"],
+        None,
+        None,
+    );
+    assert!(!malformed.status.success());
+    assert!(rendered(&malformed).contains("inconsistent"));
+
+    for slug in [
+        "development-all-nats",
+        "development-all-redis",
+        "development-lite",
+        "required-all-nats",
+    ] {
+        assert_eq!(fs::read_dir(roots.data_dir(slug)).unwrap().count(), 0);
+    }
 }
 
 #[test]

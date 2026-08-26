@@ -16,8 +16,11 @@ use tickr_executor::app::{run_executor, run_executor_with_formation_roles};
 use tokio_util::sync::CancellationToken;
 
 use tickr::all_redis_formation::AllRedisProcessAdmission;
-use tickr::formation::{CoordinationRole, ResolvedFormationDescriptor, RoleImplementation};
-use tickr::installation_store::InstallationStore;
+use tickr::formation::{
+    CoordinationRole, FormationProfile as RuntimeFormationProfile, FormationSelection,
+    ResolvedFormationDescriptor, RoleImplementation,
+};
+use tickr::installation_store::{InstallationStore, ResolvedInstallation};
 use tickr::migrate_cmd::{self, MigrationFormation};
 use tickr::redis_acl_admission::{
     compose_and_reconstruct_all_redis, DistributedCoordinationBundle,
@@ -29,6 +32,66 @@ enum DistributedFormation {
     #[default]
     AllNats,
     AllRedis,
+}
+
+impl DistributedFormation {
+    fn selection(self) -> FormationSelection {
+        match self {
+            Self::AllNats => FormationSelection::all_nats(),
+            Self::AllRedis => FormationSelection::all_redis(),
+        }
+    }
+}
+
+fn parse_runtime_formation(value: &str) -> Result<RuntimeFormationProfile> {
+    match value {
+        "lite-local" => Ok(RuntimeFormationProfile::LiteLocal),
+        "all-nats" => Ok(RuntimeFormationProfile::AllNats),
+        "all-redis" => Ok(RuntimeFormationProfile::AllRedis),
+        _ => bail!(
+            "{} must be `lite-local`, `all-nats`, or `all-redis`",
+            tickr_proto::installation::FORMATION_PROFILE_ENV
+        ),
+    }
+}
+
+fn select_distributed_formation(
+    command_selection: Option<DistributedFormation>,
+    inherited_selection: Option<&str>,
+    installation: Option<&ResolvedInstallation>,
+) -> Result<(DistributedFormation, FormationSelection)> {
+    let mut selection = command_selection
+        .map(DistributedFormation::selection)
+        .unwrap_or_default();
+    if let Some(value) = inherited_selection {
+        let inherited = parse_runtime_formation(value)?;
+        if selection
+            .profile
+            .is_some_and(|selected| selected != inherited)
+        {
+            bail!(
+                "Formation profile `{}` conflicts with command selection `{}`",
+                inherited.name(),
+                selection.profile.expect("checked command profile").name()
+            );
+        }
+        selection.profile = Some(inherited);
+    }
+    if let Some(installation) = installation {
+        selection = installation.constrain_formation(&selection)?;
+    }
+    let selected = selection
+        .profile
+        .unwrap_or(RuntimeFormationProfile::AllNats);
+    selection.profile = Some(selected);
+    let distributed = match selected {
+        RuntimeFormationProfile::AllNats => DistributedFormation::AllNats,
+        RuntimeFormationProfile::AllRedis => DistributedFormation::AllRedis,
+        RuntimeFormationProfile::LiteLocal => {
+            bail!("distributed API, Conductor, and Executor reject `lite-local` Installations")
+        }
+    };
+    Ok((distributed, selection))
 }
 
 #[derive(Parser)]
@@ -445,24 +508,28 @@ async fn main() -> Result<()> {
     }
     let auth_requires_installation =
         matches!(&cli.command, Commands::Auth(args) if args.requires_installation());
-    let uses_installation = matches!(
+    let lite_installation_root = matches!(
         &cli.command,
         Commands::Examples(_)
             | Commands::Migrate {
                 formation: MigrationFormation::TickrLite
             }
     );
-    let resolved_installation = if uses_installation {
+    let resolved_installation = if lite_installation_root {
         Some(setup_cmd::load_installation(cli.installation.as_deref())?)
+    } else if distributed_root {
+        setup_cmd::load_optional_installation(cli.installation.as_deref())?
     } else {
         if cli.installation.is_some() && !auth_requires_installation {
-            bail!("--installation applies only to Tenant-scoped Tickr Lite commands");
+            bail!("--installation does not apply to this command");
         }
         None
     };
-    if let Some(installation) = resolved_installation.as_ref() {
-        let constrained =
-            installation.constrain_formation(&tickr::formation::FormationSelection::lite_local())?;
+    if lite_installation_root {
+        let installation = resolved_installation
+            .as_ref()
+            .expect("Tickr Lite command resolved an Installation");
+        let constrained = installation.constrain_formation(&FormationSelection::lite_local())?;
         tickr::formation::resolve_formation(&constrained)
             .context("applying the selected Installation Formation profile")?;
         setup_cmd::apply_installation(installation)?;
@@ -470,13 +537,21 @@ async fn main() -> Result<()> {
     if matches!(&cli.command, Commands::Examples(_)) {
         setup_cmd::change_to_release_home()?;
     }
-    let distributed_formation = cli.distributed_formation.unwrap_or_default();
-    let selection = match distributed_formation {
-        DistributedFormation::AllNats => tickr::formation::FormationSelection::all_nats(),
-        DistributedFormation::AllRedis => tickr::formation::FormationSelection::all_redis(),
-    };
+
+    let mut distributed_formation = cli.distributed_formation.unwrap_or_default();
     let resolved_formation = if distributed_root {
-        let formation = tickr::formation::resolve_formation(&selection)?;
+        let inherited_formation = env::var(tickr_proto::installation::FORMATION_PROFILE_ENV).ok();
+        let (selected, selection) = select_distributed_formation(
+            cli.distributed_formation,
+            inherited_formation.as_deref(),
+            resolved_installation.as_ref(),
+        )?;
+        distributed_formation = selected;
+        let formation = tickr::formation::resolve_formation(&selection)
+            .context("resolving the distributed Formation before component startup")?;
+        if let Some(installation) = resolved_installation.as_ref() {
+            installation.apply_to_distributed_environment()?;
+        }
         env::set_var(
             tickr_proto::installation::FORMATION_PROFILE_ENV,
             match distributed_formation {
@@ -563,7 +638,10 @@ async fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{project_liveness_deadlines, Cli, Commands, DistributedFormation};
+    use super::{
+        project_liveness_deadlines, select_distributed_formation, Cli, Commands,
+        DistributedFormation,
+    };
     use clap::Parser as _;
     use tickr::formation::{resolve_formation, FormationSelection};
     use tickr_conductor::relay::LivenessDeadlineSelection;
@@ -592,6 +670,33 @@ mod tests {
             cli.distributed_formation.unwrap_or_default(),
             DistributedFormation::AllNats
         );
+    }
+
+    #[test]
+    fn distributed_selection_resolves_environment_without_weakening_conflicts() {
+        let (default, default_selection) = select_distributed_formation(None, None, None).unwrap();
+        assert_eq!(default, DistributedFormation::AllNats);
+        assert_eq!(
+            default_selection.profile,
+            Some(tickr::formation::FormationProfile::AllNats)
+        );
+
+        let (inherited, inherited_selection) =
+            select_distributed_formation(None, Some("all-redis"), None).unwrap();
+        assert_eq!(inherited, DistributedFormation::AllRedis);
+        assert_eq!(
+            inherited_selection.profile,
+            Some(tickr::formation::FormationProfile::AllRedis)
+        );
+
+        assert!(select_distributed_formation(
+            Some(DistributedFormation::AllNats),
+            Some("all-redis"),
+            None,
+        )
+        .is_err());
+        assert!(select_distributed_formation(None, Some("lite-local"), None).is_err());
+        assert!(select_distributed_formation(None, Some("mixed"), None).is_err());
     }
 
     #[test]

@@ -295,26 +295,52 @@ impl Installation {
         Ok(())
     }
 
+    fn apply_identity_environment(&self) -> Result<()> {
+        self.validate()?;
+        for (name, value) in [
+            ("TICKR_TENANT_SLUG", self.tenant_slug.clone()),
+            ("TICKR_TENANT_ID", self.tenant_id.clone()),
+            ("TICKR_TENANT_TIER", self.tenant_tier.clone()),
+            (FORMATION_PROFILE_ENV, self.formation_profile.clone()),
+            ("TICKR_CTRL_HTTP_URL", self.control_plane_http_url.clone()),
+            ("TICKR_CTRL_RELAY_URL", self.control_plane_relay_url.clone()),
+        ] {
+            env::set_var(name, value);
+        }
+
+        // Only protected HTTP and Conductor-relay clients consume this
+        // secret-bearing variable. Disabled Installations remove inherited
+        // caller state rather than projecting an empty bearer.
+        env::remove_var(TOKEN_ENV);
+        if let Some(credential) = self.credential.as_ref() {
+            env::set_var(TOKEN_ENV, &credential.credential);
+        }
+        Ok(())
+    }
+
+    pub fn apply_to_distributed_environment(&self) -> Result<()> {
+        self.apply_identity_environment()?;
+        for name in [
+            GUEST_LEASE_ID_ENV,
+            GUEST_LEASE_DEADLINE_ENV,
+            GUEST_DRAIN_DEADLINE_ENV,
+            GUEST_EXPIRY_OPERATION_ID_ENV,
+        ] {
+            env::remove_var(name);
+        }
+        Ok(())
+    }
+
     pub fn apply_to_environment(&self, data_dir: &Path, release_home: Option<&Path>) -> Result<()> {
         self.validate()?;
         if !data_dir.is_absolute() {
             bail!("Installation data directory must be absolute");
         }
+        self.apply_identity_environment()?;
+
         let sqlite_path = data_dir.join("tickr.db");
-        let values = [
+        for (name, value) in [
             ("TICKR_STATE_DIR", data_dir.as_os_str().to_owned()),
-            ("TICKR_TENANT_SLUG", self.tenant_slug.clone().into()),
-            ("TICKR_TENANT_ID", self.tenant_id.clone().into()),
-            ("TICKR_TENANT_TIER", self.tenant_tier.clone().into()),
-            (FORMATION_PROFILE_ENV, self.formation_profile.clone().into()),
-            (
-                "TICKR_CTRL_HTTP_URL",
-                self.control_plane_http_url.clone().into(),
-            ),
-            (
-                "TICKR_CTRL_RELAY_URL",
-                self.control_plane_relay_url.clone().into(),
-            ),
             ("TICKR_SQL_BACKEND", "sqlite".into()),
             ("TICKR_SQL_TOPOLOGY", "single-node".into()),
             (
@@ -329,8 +355,7 @@ impl Installation {
                 "TICKR_API_URL",
                 env::var_os("TICKR_API_URL").unwrap_or_else(|| "http://127.0.0.1:3000".into()),
             ),
-        ];
-        for (name, value) in values {
+        ] {
             env::set_var(name, value);
         }
 
@@ -347,12 +372,6 @@ impl Installation {
             env::set_var(GUEST_LEASE_DEADLINE_ENV, &lease.expires_at);
             env::set_var(GUEST_DRAIN_DEADLINE_ENV, &lease.drain_deadline);
             env::set_var(GUEST_EXPIRY_OPERATION_ID_ENV, &lease.expiry_operation_id);
-        }
-
-        // Only the HTTP and relay client constructors consume this secret-bearing variable.
-        env::remove_var(TOKEN_ENV);
-        if let Some(credential) = self.credential.as_ref() {
-            env::set_var(TOKEN_ENV, &credential.credential);
         }
 
         if let Some(release_home) = release_home {
@@ -452,6 +471,10 @@ impl ResolvedInstallation {
     pub fn apply_to_environment(&self, release_home: Option<&Path>) -> Result<()> {
         self.installation
             .apply_to_environment(&self.data_dir, release_home)
+    }
+
+    pub fn apply_to_distributed_environment(&self) -> Result<()> {
+        self.installation.apply_to_distributed_environment()
     }
 }
 

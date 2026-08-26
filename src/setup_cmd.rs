@@ -141,6 +141,16 @@ pub fn load_installation(invocation_override: Option<&str>) -> Result<ResolvedIn
     InstallationStore::from_environment()?.resolve(invocation_override)
 }
 
+pub fn load_optional_installation(
+    invocation_override: Option<&str>,
+) -> Result<Option<ResolvedInstallation>> {
+    let store = InstallationStore::from_environment()?;
+    match invocation_override {
+        Some(tenant_slug) => store.resolve(Some(tenant_slug)).map(Some),
+        None => store.resolve_default_if_present(),
+    }
+}
+
 pub fn apply_installation(installation: &ResolvedInstallation) -> Result<()> {
     let release_home = resolve_release_home()?;
     installation.apply_to_environment(release_home.as_deref())
