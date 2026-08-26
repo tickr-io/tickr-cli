@@ -5981,6 +5981,7 @@ mod tests {
         I64Nullable,
         U32,
         String,
+        StringNullable,
         StringArray,
         Uuid,
         UuidNullable,
@@ -6004,6 +6005,9 @@ mod tests {
                 serde_json::json!({"format": "int32", "minimum": 0, "type": "integer"})
             }
             SchemaShape::String => serde_json::json!({"type": "string"}),
+            SchemaShape::StringNullable => {
+                serde_json::json!({"type": ["string", "null"]})
+            }
             SchemaShape::StringArray => {
                 serde_json::json!({"items": {"type": "string"}, "type": "array"})
             }
@@ -6099,7 +6103,7 @@ mod tests {
     fn event_openapi_exposes_the_exact_normalized_union_shapes() {
         use SchemaShape::{
             Bool, CancelReason, DateTimeNullable, FailureReason, I64Nullable, String, StringArray,
-            TriggerProvenance, Uuid, UuidArray, UuidNullable, I64, U32,
+            StringNullable, TriggerProvenance, Uuid, UuidArray, UuidNullable, I64, U32,
         };
 
         let document = serde_json::to_value(super::openapi_document()).unwrap();
@@ -6142,6 +6146,20 @@ mod tests {
         });
         assert_eq!(schemas["EventSubject"], entity_schema);
         assert_eq!(schemas["EventReference"], entity_schema);
+
+        let loop_fact_schema = |kind| {
+            tagged_schema(
+                kind,
+                &[
+                    ("workflow_instance_id", Uuid, true),
+                    ("activation_id", Uuid, true),
+                    ("iteration", U32, true),
+                    ("parent_activation_id", UuidNullable, false),
+                    ("command", StringNullable, false),
+                    ("cause", StringNullable, false),
+                ],
+            )
+        };
 
         let expected_facts = vec![
             tagged_schema(
@@ -6293,6 +6311,14 @@ mod tests {
                     ("edge_id", Uuid, true),
                 ],
             ),
+            loop_fact_schema("loop_activated"),
+            loop_fact_schema("loop_iteration_advanced"),
+            loop_fact_schema("loop_entry_coalesced"),
+            loop_fact_schema("loop_succeeded"),
+            loop_fact_schema("loop_failed"),
+            loop_fact_schema("loop_exhausted"),
+            loop_fact_schema("loop_cancelled"),
+            loop_fact_schema("loop_control_ignored"),
             tagged_schema("unknown", &[("raw_event_type", String, true)]),
         ];
         assert_eq!(
@@ -6334,7 +6360,8 @@ mod tests {
                 "Signal",
                 "Executor",
                 "Patch",
-                "ExternalEvent"
+                "ExternalEvent",
+                "Loop"
             ])
         );
         assert_eq!(

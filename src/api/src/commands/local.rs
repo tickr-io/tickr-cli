@@ -275,7 +275,7 @@ mod tests {
                 expected_tag
             );
         }
-        assert_eq!(observed.load(Ordering::SeqCst), 9);
+        assert_eq!(observed.load(Ordering::SeqCst), 10);
         assert_eq!(peak.load(Ordering::SeqCst), 1);
         cancel.cancel();
         task.await.unwrap();

@@ -888,7 +888,10 @@ mod tests {
         assert_eq!(projection.topology, "distributed");
         assert_eq!(projection.roles.len(), ALL_COORDINATION_ROLES.len());
         assert!(projection.roles.iter().all(|role| {
-            let expected_version = if role.role == "ingress-idempotency-store" {
+            let expected_version = if matches!(
+                role.role.as_str(),
+                "ingress-idempotency-store" | "log-staging"
+            ) {
                 2
             } else {
                 1
