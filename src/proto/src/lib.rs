@@ -81,6 +81,7 @@ pub mod archive {
 // glob re-exported) and owns the `tickr.task` field-number space.
 pub mod task {
     tonic::include_proto!("tickr.task");
+    include!("loop_capability.rs");
 }
 
 // Published Signal-family contract (package `tickr.signal`, from

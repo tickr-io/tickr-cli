@@ -33,6 +33,7 @@ fn loop_execution_context_round_trips_dispatch_event_control_and_cancellation() 
         name: "judge".to_owned(),
         active_loop_targets: vec![target],
         loop_execution_context: Some(context.clone()),
+        loop_capability: Some(tc::canonical_loop_capability()),
         ..Default::default()
     };
     let decoded_dispatch =

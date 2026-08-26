@@ -31,6 +31,20 @@ message ActiveLoopTarget {
   string loop_id = 2;
   string activation_id = 3;
 }
+// End-to-end proof for canonical Loop dispatch. Every component protocol
+// must equal `loop-regions-v1`; both transport proofs must be true. Presence
+// is mandatory on Loop-owned dispatch and absence fails closed.
+message LoopCapabilityDescriptor {
+  string protocol = 1;
+  string server_protocol = 2;
+  string conductor_protocol = 3;
+  string executor_protocol = 4;
+  string api_protocol = 5;
+  string generated_models_protocol = 6;
+  bool relay_preserves_execution_context = 7;
+  bool coordination_preserves_execution_context = 8;
+}
+
 
 enum LoopControlOutcome {
   LOOP_CONTROL_OUTCOME_UNSPECIFIED = 0;
@@ -128,6 +142,9 @@ message TaskDispatch {
   repeated string gate_signal_ids_ambient = 15;
   repeated ActiveLoopTarget active_loop_targets = 16;
   optional LoopExecutionContext loop_execution_context = 17;
+  // Required on canonical Loop-owned dispatches. Omitted on ordinary and
+  // legacy Loop work; mixed or context-losing evidence fails before launch.
+  optional LoopCapabilityDescriptor loop_capability = 18;
 }
 
 // Server -> conductor: a hyperedge gate's preconditions, dispatched when the
