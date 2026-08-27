@@ -372,8 +372,21 @@ async fn protected_tenant_channel(
     }
 }
 
-async fn run_registration(slug: &str, display_name: &str, expires_at: &str) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_tickr-cli"))
+const TEST_TENANT_ADMINISTRATION_URL_ENV: &str = "TICKR_TEST_TENANT_ADMINISTRATION_URL";
+
+fn tenant_command(administration_url: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tickr-cli"));
+    command.env(TEST_TENANT_ADMINISTRATION_URL_ENV, administration_url);
+    command
+}
+
+async fn run_registration(
+    administration_url: &str,
+    slug: &str,
+    display_name: &str,
+    expires_at: &str,
+) -> Output {
+    tenant_command(administration_url)
         .args([
             "tenant",
             "register",
@@ -389,24 +402,24 @@ async fn run_registration(slug: &str, display_name: &str, expires_at: &str) -> O
         .expect("invoke `tickr tenant register`")
 }
 
-async fn run_listing() -> Output {
-    Command::new(env!("CARGO_BIN_EXE_tickr-cli"))
+async fn run_listing(administration_url: &str) -> Output {
+    tenant_command(administration_url)
         .args(["tenant", "list"])
         .output()
         .await
         .expect("invoke `tickr tenant list`")
 }
 
-async fn run_show(slug: &str) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_tickr-cli"))
+async fn run_show(administration_url: &str, slug: &str) -> Output {
+    tenant_command(administration_url)
         .args(["tenant", "show", slug])
         .output()
         .await
         .expect("invoke `tickr tenant show`")
 }
 
-async fn run_issuance(slug: &str, expires_at: &str) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_tickr-cli"))
+async fn run_issuance(administration_url: &str, slug: &str, expires_at: &str) -> Output {
+    tenant_command(administration_url)
         .args([
             "tenant",
             "credential",
@@ -420,8 +433,8 @@ async fn run_issuance(slug: &str, expires_at: &str) -> Output {
         .expect("invoke `tickr tenant credential issue`")
 }
 
-async fn run_revocation(slug: &str, credential_id: &str) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_tickr-cli"))
+async fn run_revocation(administration_url: &str, slug: &str, credential_id: &str) -> Output {
+    tenant_command(administration_url)
         .args(["tenant", "credential", "revoke", slug, credential_id])
         .output()
         .await
@@ -451,24 +464,16 @@ fn token_digest_hex(token: &str) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tenant_registration_process_maps_and_admits_without_retry() {
-    let listener = match TcpListener::bind("127.0.0.1:7000").await {
-        Ok(listener) => listener,
-        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
-            let existing = reqwest::Client::new()
-                .get("http://127.0.0.1:7000/v1/tenants")
-                .timeout(std::time::Duration::from_secs(1))
-                .send()
-                .await;
-            if matches!(existing, Ok(response) if response.status() == StatusCode::OK) {
-                eprintln!(
-                    "skipping fixed-port process scenario: live Private Tenant administration API owns 127.0.0.1:7000"
-                );
-                return;
-            }
-            panic!("port 7000 is occupied by a non-Tickr service: {error}");
-        }
-        Err(error) => panic!("bind local Private Tenant administration API: {error}"),
-    };
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind isolated Private Tenant administration API");
+    let administration_origin = format!(
+        "http://{}",
+        listener
+            .local_addr()
+            .expect("read isolated Tenant administration address")
+    );
+    let administration_url = format!("{administration_origin}/v1/tenants");
     let postgres = Postgres::default()
         .start()
         .await
@@ -548,7 +553,13 @@ async fn tenant_registration_process_maps_and_admits_without_retry() {
             .expect("serve local Frontend");
     });
 
-    let success = run_registration("  Acme-Private  ", "Acme Private", EXPIRES_AT).await;
+    let success = run_registration(
+        &administration_url,
+        "  Acme-Private  ",
+        "Acme Private",
+        EXPIRES_AT,
+    )
+    .await;
     assert!(
         success.status.success(),
         "registration failed: {}",
@@ -586,7 +597,7 @@ async fn tenant_registration_process_maps_and_admits_without_retry() {
     let tenant_id = output["tenant"]["tenant_id"].as_str().unwrap();
     let client = reqwest::Client::new();
     let admitted = client
-        .get(format!("http://127.0.0.1:7000/protected/{tenant_id}"))
+        .get(format!("{administration_origin}/protected/{tenant_id}"))
         .bearer_auth(INITIAL_TOKEN)
         .send()
         .await
@@ -595,7 +606,7 @@ async fn tenant_registration_process_maps_and_admits_without_retry() {
     let mismatched_tenant = TenantId::from_slug("mismatched-tenant");
     let rejected = client
         .get(format!(
-            "http://127.0.0.1:7000/protected/{mismatched_tenant}"
+            "{administration_origin}/protected/{mismatched_tenant}"
         ))
         .bearer_auth(INITIAL_TOKEN)
         .send()
@@ -606,7 +617,7 @@ async fn tenant_registration_process_maps_and_admits_without_retry() {
     let digest_hex = token_digest_hex(INITIAL_TOKEN);
     let replacement_digest_hex = token_digest_hex(REPLACEMENT_TOKEN);
 
-    let listed = run_listing().await;
+    let listed = run_listing(&administration_url).await;
     assert!(
         listed.status.success(),
         "Tenant listing failed: {}",
@@ -638,13 +649,13 @@ async fn tenant_registration_process_maps_and_admits_without_retry() {
     assert_eq!(listing_requests.load(Ordering::SeqCst), 1);
 
     listing_unavailable.store(true, Ordering::SeqCst);
-    let listing_failure = run_listing().await;
+    let listing_failure = run_listing(&administration_url).await;
     assert_secret_safe_failure(&listing_failure, &[&digest_hex, &replacement_digest_hex]);
     assert!(String::from_utf8_lossy(&listing_failure.stderr)
         .contains("credential_authority_unavailable"));
     assert_eq!(listing_requests.load(Ordering::SeqCst), 2);
 
-    let shown = run_show("  Acme-Private  ").await;
+    let shown = run_show(&administration_url, "  Acme-Private  ").await;
     assert!(
         shown.status.success(),
         "Tenant detail failed: {}",
@@ -682,18 +693,18 @@ async fn tenant_registration_process_maps_and_admits_without_retry() {
     assert_eq!(shown_output.as_object().unwrap().len(), 8);
     assert_eq!(show_requests.load(Ordering::SeqCst), 1);
 
-    let unknown_detail = run_show("unknown-Tenant").await;
+    let unknown_detail = run_show(&administration_url, "unknown-Tenant").await;
     assert_secret_safe_failure(&unknown_detail, &[&digest_hex, &replacement_digest_hex]);
     assert!(String::from_utf8_lossy(&unknown_detail.stderr).contains("tenant_not_found"));
     assert_eq!(show_requests.load(Ordering::SeqCst), 2);
 
-    let unavailable_detail = run_show("retry-probe").await;
+    let unavailable_detail = run_show(&administration_url, "retry-probe").await;
     assert_secret_safe_failure(&unavailable_detail, &[&digest_hex, &replacement_digest_hex]);
     assert!(String::from_utf8_lossy(&unavailable_detail.stderr)
         .contains("credential_authority_unavailable"));
     assert_eq!(show_requests.load(Ordering::SeqCst), 3);
 
-    let blank_detail = run_show("   ").await;
+    let blank_detail = run_show(&administration_url, "   ").await;
     assert_secret_safe_failure(&blank_detail, &[&digest_hex, &replacement_digest_hex]);
     assert!(String::from_utf8_lossy(&blank_detail.stderr).contains("must not be blank"));
     assert_eq!(show_requests.load(Ordering::SeqCst), 3);
@@ -707,7 +718,12 @@ async fn tenant_registration_process_maps_and_admits_without_retry() {
     .await
     .expect("read initial credential before replacement issuance");
 
-    let issued = run_issuance("  Acme-Private  ", REPLACEMENT_EXPIRES_AT).await;
+    let issued = run_issuance(
+        &administration_url,
+        "  Acme-Private  ",
+        REPLACEMENT_EXPIRES_AT,
+    )
+    .await;
     assert!(
         issued.status.success(),
         "credential issuance failed: {}",
@@ -757,12 +773,18 @@ async fn tenant_registration_process_maps_and_admits_without_retry() {
     assert_eq!(old_credential_after, old_credential_before);
 
     let issued_credential_id = issued_output["credential_id"].as_str().unwrap();
-    let wrong_scope = run_revocation("other-Tenant", issued_credential_id).await;
+    let wrong_scope =
+        run_revocation(&administration_url, "other-Tenant", issued_credential_id).await;
     assert_secret_safe_failure(&wrong_scope, &[&digest_hex, &replacement_digest_hex]);
     assert!(String::from_utf8_lossy(&wrong_scope.stderr).contains("credential_not_found"));
     assert_eq!(revocation_requests.load(Ordering::SeqCst), 1);
 
-    let revoked = run_revocation("  Acme-Private  ", issued_credential_id).await;
+    let revoked = run_revocation(
+        &administration_url,
+        "  Acme-Private  ",
+        issued_credential_id,
+    )
+    .await;
     assert!(
         revoked.status.success(),
         "credential revocation failed: {}",
@@ -797,20 +819,25 @@ async fn tenant_registration_process_maps_and_admits_without_retry() {
         serde_json::to_value(persisted_revoked_at).unwrap()
     );
 
-    let repeated = run_revocation("Acme-Private", issued_credential_id).await;
+    let repeated = run_revocation(&administration_url, "Acme-Private", issued_credential_id).await;
     assert!(repeated.status.success());
     assert_eq!(repeated.stderr, b"");
     let repeated_output: Value = serde_json::from_slice(&repeated.stdout).unwrap();
     assert_eq!(repeated_output, revoked_output);
     assert_eq!(revocation_requests.load(Ordering::SeqCst), 3);
 
-    let unknown_credential =
-        run_revocation("Acme-Private", "00000000-0000-4000-8000-000000000001").await;
+    let unknown_credential = run_revocation(
+        &administration_url,
+        "Acme-Private",
+        "00000000-0000-4000-8000-000000000001",
+    )
+    .await;
     assert_secret_safe_failure(&unknown_credential, &[&digest_hex, &replacement_digest_hex]);
     assert!(String::from_utf8_lossy(&unknown_credential.stderr).contains("credential_not_found"));
     assert_eq!(revocation_requests.load(Ordering::SeqCst), 4);
 
-    let revocation_unavailable = run_revocation("retry-probe", issued_credential_id).await;
+    let revocation_unavailable =
+        run_revocation(&administration_url, "retry-probe", issued_credential_id).await;
     assert_secret_safe_failure(
         &revocation_unavailable,
         &[&digest_hex, &replacement_digest_hex],
@@ -819,12 +846,18 @@ async fn tenant_registration_process_maps_and_admits_without_retry() {
         .contains("credential_authority_unavailable"));
     assert_eq!(revocation_requests.load(Ordering::SeqCst), 5);
 
-    let unknown = run_issuance("unknown-Tenant", REPLACEMENT_EXPIRES_AT).await;
+    let unknown = run_issuance(
+        &administration_url,
+        "unknown-Tenant",
+        REPLACEMENT_EXPIRES_AT,
+    )
+    .await;
     assert_secret_safe_failure(&unknown, &[&digest_hex, &replacement_digest_hex]);
     assert!(String::from_utf8_lossy(&unknown.stderr).contains("tenant_not_found"));
     assert_eq!(issuance_requests.load(Ordering::SeqCst), 2);
 
-    let issuance_unavailable = run_issuance("retry-probe", REPLACEMENT_EXPIRES_AT).await;
+    let issuance_unavailable =
+        run_issuance(&administration_url, "retry-probe", REPLACEMENT_EXPIRES_AT).await;
     assert_secret_safe_failure(
         &issuance_unavailable,
         &[&digest_hex, &replacement_digest_hex],
@@ -837,22 +870,35 @@ async fn tenant_registration_process_maps_and_admits_without_retry() {
         "non-idempotent issuance must not be retried"
     );
 
-    let invalid_issuance = run_issuance("never-sent", "not-rfc3339").await;
+    let invalid_issuance = run_issuance(&administration_url, "never-sent", "not-rfc3339").await;
     assert_secret_safe_failure(&invalid_issuance, &[&digest_hex, &replacement_digest_hex]);
     assert!(String::from_utf8_lossy(&invalid_issuance.stderr).contains("RFC 3339"));
     assert_eq!(issuance_requests.load(Ordering::SeqCst), 3);
 
-    let non_future = run_issuance("Acme-Private", "2000-01-01T00:00:00Z").await;
+    let non_future =
+        run_issuance(&administration_url, "Acme-Private", "2000-01-01T00:00:00Z").await;
     assert_secret_safe_failure(&non_future, &[&digest_hex, &replacement_digest_hex]);
     assert!(String::from_utf8_lossy(&non_future.stderr).contains("invalid_credential_issuance"));
     assert_eq!(issuance_requests.load(Ordering::SeqCst), 4);
 
-    let duplicate = run_registration("Acme-Private", "Acme Private", EXPIRES_AT).await;
+    let duplicate = run_registration(
+        &administration_url,
+        "Acme-Private",
+        "Acme Private",
+        EXPIRES_AT,
+    )
+    .await;
     assert_secret_safe_failure(&duplicate, &[&digest_hex]);
     assert!(String::from_utf8_lossy(&duplicate.stderr).contains("tenant_already_registered"));
     assert_eq!(registration_requests.load(Ordering::SeqCst), 2);
 
-    let unavailable = run_registration("retry-probe", "Retry Probe", EXPIRES_AT).await;
+    let unavailable = run_registration(
+        &administration_url,
+        "retry-probe",
+        "Retry Probe",
+        EXPIRES_AT,
+    )
+    .await;
     assert_secret_safe_failure(&unavailable, &[&digest_hex]);
     assert!(
         String::from_utf8_lossy(&unavailable.stderr).contains("credential_authority_unavailable")
@@ -863,7 +909,13 @@ async fn tenant_registration_process_maps_and_admits_without_retry() {
         "non-idempotent registration must not be retried"
     );
 
-    let invalid = run_registration("never-sent", "Invalid Input", "not-rfc3339").await;
+    let invalid = run_registration(
+        &administration_url,
+        "never-sent",
+        "Invalid Input",
+        "not-rfc3339",
+    )
+    .await;
     assert_secret_safe_failure(&invalid, &[&digest_hex]);
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("RFC 3339"));
     assert_eq!(registration_requests.load(Ordering::SeqCst), 3);

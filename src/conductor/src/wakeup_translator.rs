@@ -131,6 +131,26 @@ pub async fn process_wakeup(
     .await
 }
 
+/// Run an API Command wakeup through the admitted ScopeStore role.
+pub async fn process_wakeup_with_scope_store(
+    repositories: &WriterRepositoryBundle,
+    scope_store: &dyn ScopeStore,
+    sender: &dyn WakeupRelaySender,
+    gate_index: &GateIndex,
+    req: WakeupRequest,
+) -> Result<WakeupOutcome> {
+    process_wakeup_with_working_set(
+        repositories,
+        None,
+        Some(scope_store),
+        sender,
+        gate_index,
+        req,
+        None,
+    )
+    .await
+}
+
 /// Tickr Lite wakeups preserve relay and SQL effects while the profile-disabled
 /// ingress cache and NATS working-set mirror are absent.
 pub async fn process_wakeup_local(

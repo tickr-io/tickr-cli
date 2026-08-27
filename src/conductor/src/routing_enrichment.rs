@@ -21,12 +21,14 @@
 use crate::routing_split::{split, SplitError};
 use anyhow::{Context, Result};
 use async_nats::{jetstream, Client as NatsClient};
+use chrono::Utc;
 use futures::StreamExt;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use tickr_ctx::envelope::{Envelope, Producer};
 use tickr_ctx::scope::sanitize_segment;
 use tickr_migrations::backend::WriterRepositoryBundle;
+use tickr_migrations::scope_repository::{ScopeReadOutcome, ScopeStore, StoredScopeValue};
 use tickr_proto::coord::loop_control_output_name;
 use tickr_proto::task as tc;
 use tickr_proto::workflow::{RoutingValue, RoutingVarDecl};
@@ -35,6 +37,11 @@ use uuid::Uuid;
 /// Default namespace for the tickr-ctx KV bucket. Mirrors `tickr_ctx::Scope`'s
 /// fallback when `TICKR_NS` is unset.
 const DEFAULT_CTX_NAMESPACE: &str = "default";
+
+pub enum TaskOutputSource<'a> {
+    Nats(&'a NatsClient),
+    ScopeStore(&'a dyn ScopeStore),
+}
 
 /// Enrichment failure, split by what the relay must do with the completion.
 #[derive(Debug, thiserror::Error)]
@@ -148,7 +155,7 @@ pub fn stamp_routing_variables(
 /// stays unevaluable rather than the task completion being dropped.
 pub async fn enrich_completed_task_event(
     repositories: &WriterRepositoryBundle,
-    nats: &NatsClient,
+    outputs: TaskOutputSource<'_>,
     event: &mut tc::TaskEvent,
 ) -> Result<(), EnrichmentError> {
     use tc::task_event::Kind;
@@ -182,7 +189,7 @@ pub async fn enrich_completed_task_event(
     };
     let needs_emitted_bag = !declared.is_empty() || legacy_loop_id.is_some();
     let mut emitted = if needs_emitted_bag {
-        read_emitted_outputs(nats, workflow_instance_id, task_instance_id).await?
+        read_emitted_outputs(&outputs, workflow_instance_id, task_instance_id).await?
     } else {
         BTreeMap::new()
     };
@@ -228,7 +235,7 @@ pub async fn enrich_completed_task_event(
         }
     }
 
-    let typed_control = read_loop_control_output(nats, workflow_instance_id, task_instance_id)
+    let typed_control = read_loop_control_output(&outputs, workflow_instance_id, task_instance_id)
         .await
         .map_err(|error| EnrichmentError::LoopControl {
             task_id,
@@ -383,51 +390,106 @@ fn decode_loop_control_output(
     Ok(command)
 }
 
+async fn read_output_entries(
+    outputs: &TaskOutputSource<'_>,
+    run_id: Uuid,
+) -> Result<Vec<(String, Vec<u8>)>> {
+    match outputs {
+        TaskOutputSource::Nats(nats) => {
+            let js = jetstream::new((*nats).clone());
+            let bucket = tickr_ctx::scope::bucket_for_namespace(DEFAULT_CTX_NAMESPACE);
+            let kv = match js.get_key_value(&bucket).await {
+                Ok(kv) => kv,
+                Err(_) => return Ok(Vec::new()),
+            };
+            let prefix = format!("{}/", sanitize_segment(&run_id.to_string()));
+            let mut entries = Vec::new();
+            let mut keys = kv.keys().await.context("list ctx-scope KV keys")?;
+            while let Some(item) = keys.next().await {
+                let key = match item {
+                    Ok(key) => key,
+                    Err(error) => {
+                        tracing::warn!(
+                            "routing enrichment: ctx KV keys() yielded an error: {error}; \
+                             key dropped from emitted bag"
+                        );
+                        continue;
+                    }
+                };
+                if !key.starts_with(&prefix) {
+                    continue;
+                }
+                let name = key[prefix.len()..].to_owned();
+                match kv.get(&key).await {
+                    Ok(Some(bytes)) => entries.push((name, bytes.to_vec())),
+                    Ok(None) => {}
+                    Err(error) => tracing::warn!(
+                        "routing enrichment: failed to fetch ctx value for key {key}: {error}; \
+                         key dropped from emitted bag"
+                    ),
+                }
+            }
+            Ok(entries)
+        }
+        TaskOutputSource::ScopeStore(store) => {
+            match store
+                .read_tickr_ctx_scope_for_run(
+                    DEFAULT_CTX_NAMESPACE,
+                    &run_id.to_string(),
+                    Utc::now(),
+                )
+                .await
+                .map_err(|error| {
+                    anyhow::anyhow!("read selected tickr-ctx scope for routing enrichment: {error}")
+                })? {
+                ScopeReadOutcome::Present(values) => Ok(values
+                    .into_iter()
+                    .map(|StoredScopeValue { key, envelope, .. }| (key, envelope))
+                    .collect()),
+                ScopeReadOutcome::Missing | ScopeReadOutcome::Archived(_) => Ok(Vec::new()),
+                ScopeReadOutcome::Bound(bound) => Err(anyhow::anyhow!(
+                    "selected tickr-ctx scope exceeded bounds: {bound:?}"
+                )),
+                ScopeReadOutcome::Quarantined { diagnostic, .. } => Err(anyhow::anyhow!(
+                    "selected tickr-ctx scope is quarantined: {diagnostic}"
+                )),
+            }
+        }
+    }
+}
+
 async fn read_loop_control_output(
-    nats: &NatsClient,
+    outputs: &TaskOutputSource<'_>,
     run_id: Uuid,
     task_instance_id: Uuid,
 ) -> Result<Option<tc::LoopControlCommand>> {
-    let js = jetstream::new(nats.clone());
-    let bucket = tickr_ctx::scope::bucket_for_namespace(DEFAULT_CTX_NAMESPACE);
-    let kv = match js.get_key_value(&bucket).await {
-        Ok(kv) => kv,
-        // A task that never used tickr-ctx has no bucket and no command.
-        Err(_) => return Ok(None),
-    };
     let output_name = loop_control_output_name(&task_instance_id.to_string());
-    let key = format!("{}/{}", sanitize_segment(&run_id.to_string()), output_name);
-    let Some(bytes) = kv.get(&key).await.context("read Loop control output")? else {
+    let Some((_, bytes)) = read_output_entries(outputs, run_id)
+        .await?
+        .into_iter()
+        .find(|(name, _)| name == &output_name)
+    else {
         return Ok(None);
     };
     decode_loop_control_output(&bytes, task_instance_id).map(Some)
 }
 
-/// Read the completing task's reserved self-patch output
-/// (`tickr_patch`) out of the `ctx-<ns>` KV bucket, if it published one.
-/// A point-read on `<run_id>/tickr_patch`, producer-checked against this
-/// task instance so another task's document in the same run scope is never
-/// mis-attributed. `None` on absence or on any read fault — detection is
-/// best-effort; a genuinely-lost document is lost-but-logged, and the server
-/// never stalls for a document the conductor didn't see.
 pub async fn read_self_patch_output(
-    nats: &NatsClient,
+    outputs: &TaskOutputSource<'_>,
     run_id: Uuid,
     task_instance_id: Uuid,
 ) -> Option<Value> {
-    let js = jetstream::new(nats.clone());
-    let bucket = tickr_ctx::scope::bucket_for_namespace(DEFAULT_CTX_NAMESPACE);
-    let kv = js.get_key_value(&bucket).await.ok()?;
-    let key = format!(
-        "{}/{}",
-        sanitize_segment(&run_id.to_string()),
-        "tickr_patch"
-    );
-    let bytes = kv.get(&key).await.ok()??;
+    let (_, bytes) = read_output_entries(outputs, run_id)
+        .await
+        .ok()?
+        .into_iter()
+        .find(|(name, _)| name == "tickr_patch")?;
     let env: Envelope = match serde_json::from_slice(&bytes) {
         Ok(env) => env,
-        Err(e) => {
-            tracing::warn!("self-patch detection: ctx envelope for {key} failed to parse: {e}");
+        Err(error) => {
+            tracing::warn!(
+                "self-patch detection: ctx envelope for tickr_patch failed to parse: {error}"
+            );
             return None;
         }
     };
@@ -436,7 +498,7 @@ pub async fn read_self_patch_output(
         Producer::Task { task_id, .. } if task_id == &producer_id => Some(env.value),
         other => {
             tracing::warn!(
-                "self-patch detection: ctx key {key} skipped — producer {other:?} \
+                "self-patch detection: ctx key tickr_patch skipped — producer {other:?} \
                  is not completing task instance {producer_id}"
             );
             None
@@ -444,77 +506,30 @@ pub async fn read_self_patch_output(
     }
 }
 
-/// Read this task's emitted output bag out of the `ctx-<ns>` JetStream KV
-/// bucket. Keys are `<run_id>/<name>`; the run scope is shared by every task
-/// in the run, so we filter to envelopes whose `Producer::Task` carries this
-/// task instance's id. Signal-derived captures live under `<signal_id>/<name>`
-/// and are excluded by the run-id prefix. A missing bucket means no outputs.
 async fn read_emitted_outputs(
-    nats: &NatsClient,
+    outputs: &TaskOutputSource<'_>,
     run_id: Uuid,
     task_instance_id: Uuid,
 ) -> Result<BTreeMap<String, Value>> {
-    let js = jetstream::new(nats.clone());
-    let bucket = tickr_ctx::scope::bucket_for_namespace(DEFAULT_CTX_NAMESPACE);
-    let kv = match js.get_key_value(&bucket).await {
-        Ok(kv) => kv,
-        // No bucket → the run published nothing. Not an error.
-        Err(_) => return Ok(BTreeMap::new()),
-    };
-
-    let prefix = format!("{}/", sanitize_segment(&run_id.to_string()));
     let producer_id = task_instance_id.to_string();
-    let mut bag: BTreeMap<String, Value> = BTreeMap::new();
-
-    // NATS KV `keys()` streams every key in the bucket; we client-side filter
-    // to this run's prefix. The bucket is per-namespace, not per-run, so cost
-    // scales with bucket size — same pattern as the compaction scope read.
-    let mut keys = kv.keys().await.context("list ctx-scope KV keys")?;
-    while let Some(item) = keys.next().await {
-        let key = match item {
-            Ok(k) => k,
-            Err(e) => {
-                tracing::warn!(
-                    "routing enrichment: ctx KV keys() yielded an error: {e}; \
-                     key dropped from emitted bag"
-                );
-                continue;
-            }
-        };
-        if !key.starts_with(&prefix) {
-            continue;
-        }
-        let name = &key[prefix.len()..];
-        match kv.get(&key).await {
-            Ok(Some(bytes)) => match serde_json::from_slice::<Envelope>(&bytes) {
-                Ok(env) => match &env.producer {
-                    Producer::Task { task_id, .. } if task_id == &producer_id => {
-                        bag.insert(name.to_string(), env.value);
-                    }
-                    other => {
-                        // Same-run key from another producer: legitimately not
-                        // this task's output, but logged so a read-stage gap
-                        // (an unexpectedly empty bag) is diagnosable rather
-                        // than swallowed.
-                        tracing::warn!(
-                            "routing enrichment: ctx key {key} skipped — producer {other:?} \
-                             is not completing task instance {producer_id}"
-                        );
-                    }
-                },
-                Err(e) => tracing::warn!(
-                    "routing enrichment: failed to parse ctx envelope JSON for key {key}: {e}; \
-                     key dropped from emitted bag"
+    let mut bag = BTreeMap::new();
+    for (name, bytes) in read_output_entries(outputs, run_id).await? {
+        match serde_json::from_slice::<Envelope>(&bytes) {
+            Ok(env) => match &env.producer {
+                Producer::Task { task_id, .. } if task_id == &producer_id => {
+                    bag.insert(name, env.value);
+                }
+                other => tracing::warn!(
+                    "routing enrichment: ctx key {name} skipped — producer {other:?} \
+                     is not completing task instance {producer_id}"
                 ),
             },
-            Ok(None) => {} // tombstoned mid-scan; skip
-            Err(e) => tracing::warn!(
-                "routing enrichment: failed to fetch ctx value for key {key}: {e}; \
+            Err(error) => tracing::warn!(
+                "routing enrichment: failed to parse ctx envelope JSON for key {name}: {error}; \
                  key dropped from emitted bag"
             ),
         }
     }
-
     Ok(bag)
 }
 

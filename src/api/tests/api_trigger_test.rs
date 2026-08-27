@@ -120,6 +120,18 @@ impl tickr_migrations::scope_repository::ScopeStore for RecordingScopeStore {
         Box::pin(async { Ok(tickr_migrations::scope_repository::ScopeReadOutcome::Missing) })
     }
 
+    fn read_tickr_ctx_scope_for_run<'a>(
+        &'a self,
+        _namespace: &'a str,
+        _run_id: &'a str,
+        _now: chrono::DateTime<chrono::Utc>,
+    ) -> tickr_migrations::scope_repository::ScopeStoreFuture<
+        'a,
+        tickr_migrations::scope_repository::ScopeReadOutcome,
+    > {
+        Box::pin(async { Ok(tickr_migrations::scope_repository::ScopeReadOutcome::Missing) })
+    }
+
     fn snapshot_tickr_ctx_scope_for_run<'a>(
         &'a self,
         _namespace: &'a str,

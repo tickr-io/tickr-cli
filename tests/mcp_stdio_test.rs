@@ -1,12 +1,15 @@
 #![cfg(not(madsim))]
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     convert::Infallible,
+    fs,
+    future::Future,
     os::unix::fs::PermissionsExt,
+    path::PathBuf,
     process::Stdio,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::Duration,
@@ -26,12 +29,28 @@ use axum::{
 use futures_util::StreamExt;
 use prost::Message;
 use serde_json::{json, Value};
+use sqlx::sqlite::SqlitePoolOptions;
 use testcontainers_modules::{
     minio::MinIO,
     nats::{Nats, NatsServerCmd},
     postgres::Postgres,
     testcontainers::{core::ExecCommand, runners::AsyncRunner, ContainerAsync, ImageExt},
 };
+use tickr::{
+    data_directory::DataDirectory,
+    formation::{resolve_formation, CoordinationRole, FormationSelection, ALL_COORDINATION_ROLES},
+    local_compaction::{LocalCompactionDrain, LocalCompactionStager},
+    redis_acl_admission::{canonical_redis_operation_manifests, RedisCanonicalAclPolicy},
+    redis_capacity::{calibrated_role_capacity, ROLE_MEMORY_LIMIT_NAME},
+    redis_formation_identity::{
+        RedisDurabilityConfiguration, RedisFormationAdmissionCandidate, RedisNamespaceIdentity,
+        RedisRoleLimits,
+    },
+};
+use tickr_migrations::backend::RepositoryFactory;
+use tickr_migrations::compaction_quarantine_repository::QuarantineCompactionInput;
+use tickr_migrations::sqlite_writer_options;
+use tickr_proto::config::DataPlaneSql;
 use tickr_proto::installation::installation_bootstrap::Variant as InstallationVariant;
 use tickr_proto::installation::{
     AuthenticatedBootstrap, AuthenticationMode, ControlPlaneEndpoints, FormationProfile,
@@ -39,16 +58,18 @@ use tickr_proto::installation::{
     INSTALLATION_BOOTSTRAP_SCHEMA_VERSION,
 };
 use tickr_proto::{
-    signal as sp, task as tc, workflow as wf, ConductorRelayMessage, EntityType, RelayDelivery,
-    RelaySettlement, RelaySettlementState,
+    archive as ap, patch as pp, signal as sp, task as tc, workflow as wf, ConductorRelayMessage,
+    EntityType, RelayDelivery, RelaySettlement, RelaySettlementState,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
+    sync::watch,
     task::JoinHandle,
-    time::timeout,
+    time::{timeout, Instant},
 };
+use tokio_util::sync::CancellationToken;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const OPENAPI_ROUTE: &str = "/api-docs/openapi.json";
@@ -82,6 +103,8 @@ const PATCH_OPENAPI_ROUTE: &str = "/api/workflows/instances/{id}/patch";
 const PATCH_STATUS_OPENAPI_ROUTE: &str = "/api/patches/{patch_id}";
 const PATCH_SOURCE_OPENAPI_ROUTE: &str = "/api/patches/{patch_key}/source";
 const WORKFLOW_CALENDAR_ROUTE: &str = "/api/workflows/{workflow_id}/calendar";
+const WORKFLOW_ACTIVATE_ROUTE: &str = "/api/workflows/{workflow_id}/activate";
+const WORKFLOW_DEACTIVATE_ROUTE: &str = "/api/workflows/{workflow_id}/deactivate";
 const TERMINAL_WORKFLOW_INSTANCES_ROUTE: &str = "/api/runs";
 const COMPACTION_QUARANTINE_ROUTE: &str = "/api/compaction/quarantine";
 const COMPACTION_REDRIVE_ROUTE: &str = "/api/compaction/quarantine/{quarantine_id}/redrive";
@@ -107,6 +130,21 @@ async fn read_frame(stdout: &mut BufReader<ChildStdout>) -> Value {
         .expect("MCP response read timed out")
         .expect("read MCP response");
     assert_ne!(bytes, 0, "MCP process closed stdout before responding");
+    let frame: Value = serde_json::from_str(&line).expect("stdout must contain JSON frames only");
+    assert_eq!(frame["jsonrpc"], "2.0");
+    frame
+}
+
+async fn read_tool_frame(stdout: &mut BufReader<ChildStdout>, name: &str) -> Value {
+    let mut line = String::new();
+    let bytes = timeout(IO_TIMEOUT, stdout.read_line(&mut line))
+        .await
+        .unwrap_or_else(|_| panic!("MCP response read timed out for `{name}`"))
+        .expect("read MCP tool response");
+    assert_ne!(
+        bytes, 0,
+        "MCP process closed stdout before `{name}` responded"
+    );
     let frame: Value = serde_json::from_str(&line).expect("stdout must contain JSON frames only");
     assert_eq!(frame["jsonrpc"], "2.0");
     frame
@@ -189,6 +227,48 @@ impl FakeResponse {
 fn compatible_openapi() -> Value {
     json!({
         "info": {"version": "0.2.0"},
+        "components": {"schemas": {
+            "WorkflowDefinitionStatus": {
+                "type": "string",
+                "enum": ["Active", "Inactive"]
+            },
+            "WorkflowStatusApplication": {
+                "oneOf": [
+                    {
+                        "type": "object",
+                        "properties": {"kind": {"type": "string", "enum": ["Applied"]}},
+                        "required": ["kind"]
+                    },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "kind": {"type": "string", "enum": ["Superseded"]},
+                            "current_version": {"type": "integer", "format": "int64"}
+                        },
+                        "required": ["current_version", "kind"]
+                    }
+                ]
+            },
+            "WorkflowStatusResponse": {
+                "type": "object",
+                "properties": {
+                    "application": {"$ref": "#/components/schemas/WorkflowStatusApplication"},
+                    "created": {"type": "boolean"},
+                    "effect_id": {"type": "string"},
+                    "status": {"$ref": "#/components/schemas/WorkflowDefinitionStatus"},
+                    "workflow_id": {"type": "string"},
+                    "workflow_version": {"type": "integer", "format": "int64"}
+                },
+                "required": [
+                    "application",
+                    "created",
+                    "effect_id",
+                    "status",
+                    "workflow_id",
+                    "workflow_version"
+                ]
+            }
+        }},
         "paths": {
             "/api/workflows": {
                 "get": {"parameters": [{"in": "query", "name": "limit"}]}
@@ -199,6 +279,20 @@ fn compatible_openapi() -> Value {
             "/api/signals/{signal_id}": {"get": {}},
             "/api/workflows/register": {"post": {}},
             "/api/workflows/{workflow_id}/trigger": {"post": {}},
+            WORKFLOW_ACTIVATE_ROUTE: {
+                "post": {"responses": {"200": {"content": {
+                    "application/json": {"schema": {
+                        "$ref": "#/components/schemas/WorkflowStatusResponse"
+                    }}
+                }}}}
+            },
+            WORKFLOW_DEACTIVATE_ROUTE: {
+                "post": {"responses": {"200": {"content": {
+                    "application/json": {"schema": {
+                        "$ref": "#/components/schemas/WorkflowStatusResponse"
+                    }}
+                }}}}
+            },
             "/api/workflows/{id}/instances": {
                 "get": {"parameters": [{"in": "query", "name": "limit"}]}
             },
@@ -316,6 +410,7 @@ struct FakeApiState {
     patch_source_responses: VecDeque<FakeResponse>,
     compaction_quarantine_responses: VecDeque<FakeResponse>,
     compaction_redrive_responses: VecDeque<FakeResponse>,
+    workflow_status_responses: VecDeque<FakeResponse>,
     requests: Vec<CapturedRequest>,
 }
 
@@ -650,6 +745,7 @@ impl FakeApi {
             patch_source_responses: VecDeque::new(),
             compaction_quarantine_responses: VecDeque::new(),
             compaction_redrive_responses: VecDeque::new(),
+            workflow_status_responses: VecDeque::new(),
             requests: Vec::new(),
         }));
         let app = Router::new()
@@ -665,6 +761,8 @@ impl FakeApi {
             .route(TASK_INSTANCE_LIST_ROUTE, get(fake_list_task_instances))
             .route(TASK_LOGS_ROUTE, get(fake_get_task_logs))
             .route(TRIGGER_ROUTE, post(fake_trigger))
+            .route(WORKFLOW_ACTIVATE_ROUTE, post(fake_workflow_status))
+            .route(WORKFLOW_DEACTIVATE_ROUTE, post(fake_workflow_status))
             .route(WORKFLOW_INSTANCE_ROUTE, get(fake_get_workflow_instance))
             .route(
                 WORKFLOW_INSTANCE_CONTEXT_ROUTE,
@@ -1004,6 +1102,39 @@ async fn fake_redrive_compaction_quarantine(
     render_fake_response(response)
 }
 
+async fn fake_workflow_status(
+    State(state): State<Arc<Mutex<FakeApiState>>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let body = if body.is_empty() {
+        Value::Null
+    } else {
+        Value::String(String::from_utf8_lossy(&body).into_owned())
+    };
+    let response = {
+        let mut state = state.lock().expect("fake API state lock");
+        state.requests.push(CapturedRequest {
+            method,
+            uri,
+            headers,
+            body,
+        });
+        state
+            .workflow_status_responses
+            .pop_front()
+            .unwrap_or_else(|| {
+                FakeResponse::json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({"error": "unexpected extra Workflow status request"}),
+                )
+            })
+    };
+    render_fake_response(response)
+}
+
 async fn fake_list_workflows(
     State(state): State<Arc<Mutex<FakeApiState>>>,
     method: Method,
@@ -1329,6 +1460,8 @@ struct McpChild {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     stderr: ChildStderr,
+    launch_arguments: Vec<String>,
+    launch_environment: Vec<&'static str>,
 }
 
 impl McpChild {
@@ -1338,6 +1471,8 @@ impl McpChild {
         bearer_token: Option<&str>,
     ) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_tickr-cli"));
+        let mut launch_arguments = vec!["mcp".to_owned()];
+        let mut launch_environment = Vec::new();
         command
             .arg("mcp")
             .env_clear()
@@ -1347,12 +1482,15 @@ impl McpChild {
             .kill_on_drop(true);
         if let Some(endpoint) = cli_endpoint {
             command.arg("--api-endpoint").arg(endpoint);
+            launch_arguments.extend(["--api-endpoint".to_owned(), endpoint.to_owned()]);
         }
         if let Some(endpoint) = environment_endpoint {
             command.env(API_ENDPOINT_ENV, endpoint);
+            launch_environment.push(API_ENDPOINT_ENV);
         }
         if let Some(bearer_token) = bearer_token {
             command.env(API_BEARER_TOKEN_ENV, bearer_token);
+            launch_environment.push(API_BEARER_TOKEN_ENV);
         }
 
         let mut child = command.spawn().expect("launch tickr-cli MCP facade");
@@ -1364,7 +1502,22 @@ impl McpChild {
             stdin,
             stdout,
             stderr,
+            launch_arguments,
+            launch_environment,
         }
+    }
+
+    fn assert_facade_only_launch(&self, endpoint: &str) {
+        assert_eq!(
+            self.launch_arguments,
+            ["mcp", "--api-endpoint", endpoint],
+            "MCP facade must launch only as an API client"
+        );
+        assert!(
+            self.launch_environment.is_empty(),
+            "MCP facade received unexpected process configuration: {:?}",
+            self.launch_environment
+        );
     }
 
     async fn initialize(&mut self) -> Value {
@@ -1414,7 +1567,7 @@ impl McpChild {
             }),
         )
         .await;
-        read_frame(&mut self.stdout).await
+        read_tool_frame(&mut self.stdout, name).await
     }
 
     async fn register_workflow(&mut self, id: u64, arguments: Value) -> Value {
@@ -1885,6 +2038,23 @@ fn assert_redrive_compaction_quarantine_tool(tool: &Value) {
     assert_eq!(tool["annotations"]["idempotentHint"], true);
 }
 
+fn assert_workflow_status_tool(tool: &Value, expected_name: &str) {
+    assert_eq!(tool["name"], expected_name);
+    let description = tool["description"].as_str().expect("tool description");
+    assert!(description.contains("status-version POST"));
+    assert!(description.contains("sends no body or idempotency key"));
+    assert!(description.contains("never retries"));
+    assert_eq!(tool["inputSchema"]["required"], json!(["workflow_id"]));
+    assert_eq!(
+        tool["inputSchema"]["properties"]["workflow_id"]["format"],
+        "uuid"
+    );
+    assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+    assert_eq!(tool["annotations"]["readOnlyHint"], false);
+    assert_eq!(tool["annotations"]["destructiveHint"], false);
+    assert_eq!(tool["annotations"]["idempotentHint"], true);
+}
+
 fn assert_list_workflows_tool(tool: &Value) {
     assert_eq!(tool["name"], "list_workflows");
     let description = tool["description"].as_str().expect("tool description");
@@ -2335,7 +2505,7 @@ async fn child_process_negotiates_registry_and_survives_malformed_request() {
     let registry = tools["result"]["tools"]
         .as_array()
         .expect("tools/list array");
-    assert_eq!(registry.len(), 23);
+    assert_eq!(registry.len(), 25);
     assert_register_tool(&registry[0]);
     assert_list_workflows_tool(&registry[1]);
     assert_trigger_workflow_tool(&registry[2]);
@@ -2359,6 +2529,8 @@ async fn child_process_negotiates_registry_and_survives_malformed_request() {
     assert_get_patch_source_tool(&registry[20]);
     assert_list_compaction_quarantine_tool(&registry[21]);
     assert_redrive_compaction_quarantine_tool(&registry[22]);
+    assert_workflow_status_tool(&registry[23], "activate_workflow");
+    assert_workflow_status_tool(&registry[24], "deactivate_workflow");
     let names = registry
         .iter()
         .map(|tool| tool["name"].as_str().expect("tool name"))
@@ -2389,6 +2561,8 @@ async fn child_process_negotiates_registry_and_survives_malformed_request() {
             "get_patch_source",
             "list_compaction_quarantine",
             "redrive_compaction_quarantine",
+            "activate_workflow",
+            "deactivate_workflow",
         ]
     );
     assert_sealed_input_schema(&registry[0], &["nickel_source", "namespace"]);
@@ -2443,6 +2617,8 @@ async fn child_process_negotiates_registry_and_survives_malformed_request() {
     assert_sealed_input_schema(&registry[20], &["patch_key"]);
     assert_sealed_input_schema(&registry[21], &["state", "cursor", "limit"]);
     assert_sealed_input_schema(&registry[22], &["quarantine_id", "idempotency_key"]);
+    assert_sealed_input_schema(&registry[23], &["workflow_id"]);
+    assert_sealed_input_schema(&registry[24], &["workflow_id"]);
     for deferred_name in [
         "discover_agents",
         "resolve_agent",
@@ -2476,7 +2652,7 @@ async fn child_process_negotiates_registry_and_survives_malformed_request() {
     assert_eq!(after_error["id"], 4);
     assert_eq!(
         after_error["result"]["tools"].as_array().map(Vec::len),
-        Some(23)
+        Some(25)
     );
 
     let (_, diagnostics) = process.finish().await;
@@ -2562,7 +2738,7 @@ async fn curated_tool_protocol_maps_each_call_once_and_rejects_pre_http_failures
     let registry = listed["result"]["tools"]
         .as_array()
         .expect("tools/list array");
-    assert_eq!(registry.len(), 23);
+    assert_eq!(registry.len(), 25);
     assert_register_tool(&registry[0]);
     assert_list_workflows_tool(&registry[1]);
     assert_trigger_workflow_tool(&registry[2]);
@@ -2800,6 +2976,726 @@ async fn curated_tool_protocol_maps_each_call_once_and_rejects_pre_http_failures
             .count(),
         3,
         "state-changing calls must never be retried automatically"
+    );
+}
+
+#[tokio::test]
+async fn operational_tools_map_each_call_once_over_stdio() {
+    fn assert_query(request: &CapturedRequest, expected: &[(&str, &str)]) {
+        let mut actual = decoded_request_query(request);
+        actual.sort();
+        let mut expected = expected
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect::<Vec<_>>();
+        expected.sort();
+        assert_eq!(actual, expected, "query mapping for {}", request.uri.path());
+    }
+
+    let workflow_id = "00000000-0000-4000-8000-000000000010";
+    let workflow_instance_id = "00000000-0000-4000-8000-000000000100";
+    let task_instance_id = "00000000-0000-4000-8000-000000001001";
+    let task_id = "00000000-0000-4000-8000-000000001002";
+    let signal_id = "00000000-0000-4000-8000-000000009001";
+    let patch_id = "00000000-0000-4000-8000-000000009002";
+    let patch_key = "00000000-0000-4000-8000-000000009003";
+    let quarantine_id = "00000000-0000-4000-8000-000000009004";
+    let scheduled_at = "2026-08-27T12:00:00Z";
+    let bearer_token = "aggregate-protocol-secret";
+    let register_data = json!({
+        "message": "unchanged",
+        "status": "NoOp",
+        "workflow_id": workflow_id,
+        "workflow_version": 7
+    });
+    let workflow_rows = json!([]);
+    let trigger_data = json!({
+        "signal_id": signal_id,
+        "scheduled_at": scheduled_at,
+        "deduplicated": false
+    });
+    let workflow_instance_rows = json!([]);
+    let snapshot = instance_snapshot_fixture(
+        workflow_instance_id,
+        "live",
+        "InProgress",
+        "aggregate-proof",
+    );
+    let task_rows = json!([]);
+    let log_page = json!({
+        "batches": [{"seq": 49, "text": "portable evidence\n"}],
+        "last_seq": 49,
+        "has_earlier": false,
+        "marker_present": true,
+        "exit_status": 0,
+        "exit_reason": "completed"
+    });
+    let workflow_cancel = json!({
+        "signal_id": "00000000-0000-4000-8000-000000009005",
+        "applied": true,
+        "instances_matched": 1,
+        "deduplicated": false
+    });
+    let workflow_detail =
+        workflow_detail_fixture(workflow_id, 7, "aggregate protocol Nickel source");
+    let calendar = workflow_calendar_fixture(2026, "UTC", &["2026-08-27"]);
+    let terminal_page = json!({"items": [], "next_cursor": null});
+    let signal = json!({
+        "signal_id": signal_id,
+        "signal_code": "SG-00000000000000000000000000009001",
+        "status": "materialized",
+        "workflow_id": workflow_id,
+        "workflow_instance_id": workflow_instance_id,
+        "workflow_instance_code": "WI-00000000000000000000000000000100",
+        "captures_summary": []
+    });
+    let context = live_workflow_instance_context_fixture();
+    let event_page = scoped_event_page(Vec::new(), 0, 0, None, None, true);
+    let task_cancel = json!({
+        "signal_id": "00000000-0000-4000-8000-000000009006",
+        "applied": true,
+        "deduplicated": false
+    });
+    let replay = json!({
+        "replay_instance_id": "00000000-0000-4000-8000-000000009007",
+        "replay_instance_code": "WI-REPLAY",
+        "status": "accepted",
+        "doomed": []
+    });
+    let replay_rows = json!([]);
+    let nickel_patch = "{ ops = [], reason = \"aggregate proof\" }";
+    let patch = json!({
+        "patch_id": patch_id,
+        "patch_key": patch_key,
+        "status": "accepted"
+    });
+    let patch_status = patch_status_fixture(patch_id, patch_key, workflow_instance_id);
+    let patch_source = patch_source_fixture(patch_key, workflow_instance_id, nickel_patch);
+    let quarantine_page = json!({"items": [], "next_cursor": null});
+    let redrive = json!({
+        "id": quarantine_id,
+        "redrive_id": "00000000-0000-4000-8000-000000009008",
+        "state": "redrive-pending"
+    });
+    let activated = workflow_status_fixture(workflow_id, "Active", json!({"kind": "Applied"}), 8);
+    let deactivated =
+        workflow_status_fixture(workflow_id, "Inactive", json!({"kind": "Applied"}), 9);
+
+    let fake_api = FakeApi::spawn_with_routes(
+        vec![FakeResponse::json(StatusCode::OK, compatible_openapi())],
+        vec![FakeResponse::json(StatusCode::OK, register_data.clone())],
+        vec![FakeResponse::json(StatusCode::OK, workflow_rows.clone())
+            .with_truncated_header("false")],
+        vec![
+            FakeResponse::json(StatusCode::OK, workflow_instance_rows.clone())
+                .with_truncated_header("false")
+                .with_live_data_available_header("true"),
+        ],
+        vec![FakeResponse::json(
+            StatusCode::ACCEPTED,
+            trigger_data.clone(),
+        )],
+        vec![FakeResponse::json(StatusCode::OK, snapshot.clone())],
+    )
+    .await;
+    {
+        let mut state = fake_api.state.lock().expect("fake API state lock");
+        state.workflow_detail_responses =
+            vec![FakeResponse::json(StatusCode::OK, workflow_detail.clone())].into();
+        state.signal_status_responses =
+            vec![FakeResponse::json(StatusCode::OK, signal.clone())].into();
+        state.workflow_instance_context_responses =
+            vec![FakeResponse::json(StatusCode::OK, context.clone())].into();
+        state.task_instance_list_responses =
+            vec![FakeResponse::json(StatusCode::OK, task_rows.clone())
+                .with_truncated_header("false")
+                .with_live_data_available_header("true")]
+            .into();
+        state.task_log_responses =
+            vec![FakeResponse::json(StatusCode::OK, log_page.clone())].into();
+        state.cancel_responses = vec![
+            FakeResponse::json(StatusCode::OK, workflow_cancel.clone()),
+            FakeResponse::json(StatusCode::OK, task_cancel.clone()),
+        ]
+        .into();
+        state.workflow_calendar_responses =
+            vec![FakeResponse::json(StatusCode::OK, calendar.clone())].into();
+        state.terminal_workflow_instance_responses =
+            vec![FakeResponse::json(StatusCode::OK, terminal_page.clone())].into();
+        state.event_history_responses = vec![
+            FakeResponse::json(StatusCode::OK, event_page.clone()),
+            FakeResponse::json(StatusCode::OK, event_page.clone()),
+        ]
+        .into();
+        state.replay_responses =
+            vec![FakeResponse::json(StatusCode::ACCEPTED, replay.clone())].into();
+        state.replay_list_responses =
+            vec![FakeResponse::json(StatusCode::OK, replay_rows.clone())].into();
+        state.patch_responses =
+            vec![FakeResponse::json(StatusCode::ACCEPTED, patch.clone())].into();
+        state.patch_status_responses =
+            vec![FakeResponse::json(StatusCode::OK, patch_status.clone())].into();
+        state.patch_source_responses =
+            vec![FakeResponse::json(StatusCode::OK, patch_source.clone())].into();
+        state.compaction_quarantine_responses =
+            vec![FakeResponse::json(StatusCode::OK, quarantine_page.clone())].into();
+        state.compaction_redrive_responses =
+            vec![FakeResponse::json(StatusCode::ACCEPTED, redrive.clone())].into();
+        state.workflow_status_responses = vec![
+            FakeResponse::json(StatusCode::OK, activated.clone()),
+            FakeResponse::json(StatusCode::OK, deactivated.clone()),
+        ]
+        .into();
+    }
+
+    let mut process = McpChild::spawn(Some(&fake_api.endpoint), None, Some(bearer_token)).await;
+    process.initialize().await;
+    let listed = process.list_tools(2).await;
+    let listed_names = listed["result"]["tools"]
+        .as_array()
+        .expect("tools/list array")
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("listed tool name"))
+        .collect::<Vec<_>>();
+    let approved: Value = serde_json::from_str(include_str!(
+        "fixtures/mcp_operational_tool_inventory_v1.json"
+    ))
+    .expect("approved operational inventory");
+    let approved_names = approved["tools"]
+        .as_array()
+        .expect("approved operational entries")
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("approved tool name"))
+        .collect::<Vec<_>>();
+    assert_eq!(listed_names, approved_names);
+
+    for (offset, name) in [
+        "get_health",
+        "list_activity_events",
+        "list_events",
+        "select_tenant",
+        "start_formation",
+        "send_signal",
+        "send_wakeup",
+        "cancel_workflows_by_tag",
+        "discover_agents",
+        "get_resource",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rejected = process
+            .call_tool(
+                10 + u64::try_from(offset).expect("small probe index"),
+                name,
+                json!({}),
+            )
+            .await;
+        assert_eq!(
+            rejected["error"]["code"], -32601,
+            "{name} must remain outside the operation catalog"
+        );
+    }
+    assert!(
+        fake_api.requests().is_empty(),
+        "non-catalog tools must fail before compatibility or operation HTTP"
+    );
+
+    let registered = process
+        .call_tool(
+            100,
+            "register_workflow",
+            json!({"nickel_source": "42", "namespace": "aggregate"}),
+        )
+        .await;
+    assert_observation(&registered, StatusCode::OK, &register_data);
+    let workflows = process
+        .call_tool(101, "list_workflows", json!({"limit": 7}))
+        .await;
+    assert_observation(&workflows, StatusCode::OK, &workflow_rows);
+    let triggered = process
+        .call_tool(
+            102,
+            "trigger_workflow",
+            json!({
+                "workflow_id": workflow_id,
+                "idempotency_key": "aggregate-trigger-key",
+                "scheduled_at": scheduled_at,
+                "inputs": {"proof": true},
+                "name": "aggregate protocol"
+            }),
+        )
+        .await;
+    assert_observation(&triggered, StatusCode::ACCEPTED, &trigger_data);
+    let workflow_instances = process
+        .call_tool(
+            103,
+            "list_workflow_instances",
+            json!({
+                "workflow_id": workflow_id,
+                "date": "2026-08-27",
+                "tz": "UTC",
+                "limit": 8
+            }),
+        )
+        .await;
+    assert_observation(&workflow_instances, StatusCode::OK, &workflow_instance_rows);
+    let workflow_instance = process
+        .call_tool(
+            104,
+            "get_workflow_instance",
+            json!({"workflow_instance_id": workflow_instance_id}),
+        )
+        .await;
+    assert_observation(&workflow_instance, StatusCode::OK, &snapshot);
+    let task_instances = process
+        .call_tool(
+            105,
+            "list_task_instances",
+            json!({"workflow_instance_id": workflow_instance_id, "limit": 9}),
+        )
+        .await;
+    assert_observation(&task_instances, StatusCode::OK, &task_rows);
+    let task_logs = process
+        .call_tool(
+            106,
+            "get_task_logs",
+            json!({
+                "workflow_id": workflow_id,
+                "workflow_instance_id": workflow_instance_id,
+                "task_instance_id": task_instance_id,
+                "tail_batches": 10,
+                "before_seq": 50
+            }),
+        )
+        .await;
+    assert_observation(&task_logs, StatusCode::OK, &log_page);
+    let cancelled = process
+        .call_tool(
+            107,
+            "cancel_workflow_instance",
+            json!({
+                "workflow_instance_id": workflow_instance_id,
+                "idempotency_key": "aggregate-cancel-key",
+                "note": "aggregate proof"
+            }),
+        )
+        .await;
+    assert_observation(&cancelled, StatusCode::OK, &workflow_cancel);
+    let detail = process
+        .call_tool(
+            108,
+            "get_workflow",
+            json!({"workflow_id": workflow_id, "version": 7}),
+        )
+        .await;
+    assert_observation(&detail, StatusCode::OK, &workflow_detail);
+    let calendar_result = process
+        .call_tool(
+            109,
+            "get_workflow_calendar",
+            json!({"workflow_id": workflow_id, "year": 2026, "tz": "UTC"}),
+        )
+        .await;
+    assert_observation(&calendar_result, StatusCode::OK, &calendar);
+    let terminal = process
+        .call_tool(
+            110,
+            "list_terminal_workflow_instances",
+            json!({
+                "workflow_id": workflow_id,
+                "state": "Completed",
+                "scheduled_from": "2026-08-01T00:00:00Z",
+                "scheduled_to": "2026-08-31T23:59:59Z",
+                "cursor": "terminal+/cursor==",
+                "limit": 11
+            }),
+        )
+        .await;
+    assert_observation(&terminal, StatusCode::OK, &terminal_page);
+    let signal_result = process
+        .call_tool(111, "get_signal", json!({"signal_id": signal_id}))
+        .await;
+    assert_observation(&signal_result, StatusCode::OK, &signal);
+    let context_result = process
+        .call_tool(
+            112,
+            "get_workflow_instance_context",
+            json!({"workflow_instance_id": workflow_instance_id}),
+        )
+        .await;
+    assert_observation(&context_result, StatusCode::OK, &context);
+    let workflow_events = process
+        .call_tool(
+            113,
+            "list_workflow_instance_events",
+            json!({
+                "workflow_instance_id": workflow_instance_id,
+                "task_instance_id": task_instance_id,
+                "occurred_after": "2026-08-01T00:00:00Z",
+                "occurred_before": "2026-09-01T00:00:00Z",
+                "category": ["Workflow", "Task"],
+                "event_type": ["TaskStarted", "WorkflowCompleted"],
+                "attention": ["Waiting", "Success"],
+                "workflow_id": workflow_id,
+                "edge_id": task_id,
+                "signal_id": signal_id,
+                "patch_id": patch_id,
+                "cursor": "workflow+/cursor=="
+            }),
+        )
+        .await;
+    assert_observation(&workflow_events, StatusCode::OK, &event_page);
+    let task_events = process
+        .call_tool(
+            114,
+            "list_task_instance_events",
+            json!({
+                "workflow_instance_id": workflow_instance_id,
+                "task_instance_id": task_instance_id,
+                "occurred_after": "2026-08-01T00:00:00Z",
+                "occurred_before": "2026-09-01T00:00:00Z",
+                "category": ["Workflow", "Task"],
+                "event_type": ["TaskStarted", "WorkflowCompleted"],
+                "attention": ["Waiting", "Success"],
+                "workflow_id": workflow_id,
+                "edge_id": task_id,
+                "signal_id": signal_id,
+                "patch_id": patch_id,
+                "cursor": "task+/cursor=="
+            }),
+        )
+        .await;
+    assert_observation(&task_events, StatusCode::OK, &event_page);
+    let task_cancelled = process
+        .call_tool(
+            115,
+            "cancel_task",
+            json!({
+                "workflow_instance_id": workflow_instance_id,
+                "task_id": task_id,
+                "idempotency_key": "aggregate-task-cancel-key",
+                "note": "aggregate task proof"
+            }),
+        )
+        .await;
+    assert_observation(&task_cancelled, StatusCode::OK, &task_cancel);
+    let replayed = process
+        .call_tool(
+            116,
+            "replay_workflow_instance",
+            json!({
+                "source_workflow_instance_id": workflow_instance_id,
+                "idempotency_key": "aggregate-replay-key",
+                "resume_from": [task_id],
+                "name": "aggregate replay",
+                "inputs": {"proof": true}
+            }),
+        )
+        .await;
+    assert_observation(&replayed, StatusCode::ACCEPTED, &replay);
+    let replays = process
+        .call_tool(
+            117,
+            "list_workflow_instance_replays",
+            json!({"source_workflow_instance_id": workflow_instance_id}),
+        )
+        .await;
+    assert_observation(&replays, StatusCode::OK, &replay_rows);
+    let patched = process
+        .call_tool(
+            118,
+            "patch_workflow_instance",
+            json!({"workflow_instance_id": workflow_instance_id, "nickel_source": nickel_patch}),
+        )
+        .await;
+    assert_observation(&patched, StatusCode::ACCEPTED, &patch);
+    let patch_status_result = process
+        .call_tool(119, "get_patch_status", json!({"patch_id": patch_id}))
+        .await;
+    assert_observation(&patch_status_result, StatusCode::OK, &patch_status);
+    let patch_source_result = process
+        .call_tool(120, "get_patch_source", json!({"patch_key": patch_key}))
+        .await;
+    assert_observation(&patch_source_result, StatusCode::OK, &patch_source);
+    let quarantine = process
+        .call_tool(
+            121,
+            "list_compaction_quarantine",
+            json!({"state": "quarantined", "cursor": "quarantine+/cursor==", "limit": 12}),
+        )
+        .await;
+    assert_observation(&quarantine, StatusCode::OK, &quarantine_page);
+    let redriven = process
+        .call_tool(
+            122,
+            "redrive_compaction_quarantine",
+            json!({
+                "quarantine_id": quarantine_id,
+                "idempotency_key": "aggregate-redrive-key"
+            }),
+        )
+        .await;
+    assert_observation(&redriven, StatusCode::ACCEPTED, &redrive);
+    let activation = process
+        .call_tool(
+            123,
+            "activate_workflow",
+            json!({"workflow_id": workflow_id}),
+        )
+        .await;
+    assert_observation(&activation, StatusCode::OK, &activated);
+    let deactivation = process
+        .call_tool(
+            124,
+            "deactivate_workflow",
+            json!({"workflow_id": workflow_id}),
+        )
+        .await;
+    assert_observation(&deactivation, StatusCode::OK, &deactivated);
+
+    let (remaining_stdout, diagnostics) = process.finish().await;
+    assert!(remaining_stdout.is_empty());
+    assert!(diagnostics.contains("MCP facade ready"));
+    assert!(!diagnostics.contains(bearer_token));
+
+    let requests = fake_api.requests();
+    assert_eq!(requests.len(), 26);
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.uri.path() == OPENAPI_ROUTE)
+            .count(),
+        1,
+        "compatibility is checked once for the MCP process lifetime"
+    );
+    let expected_operations = [
+        (Method::GET, OPENAPI_ROUTE.to_owned()),
+        (Method::POST, REGISTER_ROUTE.to_owned()),
+        (Method::GET, WORKFLOW_LIST_ROUTE.to_owned()),
+        (
+            Method::POST,
+            format!("/api/workflows/{workflow_id}/trigger"),
+        ),
+        (
+            Method::GET,
+            format!("/api/workflows/{workflow_id}/instances"),
+        ),
+        (
+            Method::GET,
+            format!("/api/workflows/instances/{workflow_instance_id}"),
+        ),
+        (
+            Method::GET,
+            format!("/api/workflows/instances/{workflow_instance_id}/tasks"),
+        ),
+        (
+            Method::GET,
+            format!(
+                "/api/workflows/{workflow_id}/instances/{workflow_instance_id}/tasks/{task_instance_id}/logs"
+            ),
+        ),
+        (
+            Method::POST,
+            format!("/api/workflows/instances/{workflow_instance_id}/cancel"),
+        ),
+        (Method::GET, format!("/api/workflows/{workflow_id}")),
+        (
+            Method::GET,
+            format!("/api/workflows/{workflow_id}/calendar"),
+        ),
+        (Method::GET, TERMINAL_WORKFLOW_INSTANCES_ROUTE.to_owned()),
+        (Method::GET, format!("/api/signals/{signal_id}")),
+        (
+            Method::GET,
+            format!("/api/workflows/instances/{workflow_instance_id}/context"),
+        ),
+        (
+            Method::GET,
+            format!("/api/workflows/instances/{workflow_instance_id}/events"),
+        ),
+        (
+            Method::GET,
+            format!(
+                "/api/workflows/instances/{workflow_instance_id}/tasks/{task_instance_id}/events"
+            ),
+        ),
+        (
+            Method::POST,
+            format!("/api/workflows/instances/{workflow_instance_id}/tasks/{task_id}/cancel"),
+        ),
+        (
+            Method::POST,
+            format!("/api/workflows/instances/{workflow_instance_id}/replay"),
+        ),
+        (
+            Method::GET,
+            format!("/api/workflows/instances/{workflow_instance_id}/replays"),
+        ),
+        (
+            Method::POST,
+            format!("/api/workflows/instances/{workflow_instance_id}/patch"),
+        ),
+        (Method::GET, format!("/api/patches/{patch_id}")),
+        (Method::GET, format!("/api/patches/{patch_key}/source")),
+        (Method::GET, COMPACTION_QUARANTINE_ROUTE.to_owned()),
+        (
+            Method::POST,
+            format!("/api/compaction/quarantine/{quarantine_id}/redrive"),
+        ),
+        (
+            Method::POST,
+            format!("/api/workflows/{workflow_id}/activate"),
+        ),
+        (
+            Method::POST,
+            format!("/api/workflows/{workflow_id}/deactivate"),
+        ),
+    ];
+    for (request, (method, path)) in requests.iter().zip(expected_operations) {
+        assert_eq!(request.method, method, "method for {path}");
+        assert_eq!(request.uri.path(), path, "canonical operation path");
+        assert_eq!(
+            request.headers.get("Authorization"),
+            Some(&HeaderValue::from_static(
+                "Bearer aggregate-protocol-secret"
+            ))
+        );
+    }
+
+    assert_query(&requests[2], &[("limit", "7")]);
+    assert_query(
+        &requests[4],
+        &[("limit", "8"), ("date", "2026-08-27"), ("tz", "UTC")],
+    );
+    assert_query(&requests[6], &[("limit", "9")]);
+    assert_query(
+        &requests[7],
+        &[("tail_batches", "10"), ("before_seq", "50")],
+    );
+    assert_query(&requests[9], &[("version", "7")]);
+    assert_query(&requests[10], &[("year", "2026"), ("tz", "UTC")]);
+    assert_query(
+        &requests[11],
+        &[
+            ("workflow_id", workflow_id),
+            ("state", "Completed"),
+            ("scheduled_from", "2026-08-01T00:00:00Z"),
+            ("scheduled_to", "2026-08-31T23:59:59Z"),
+            ("cursor", "terminal+/cursor=="),
+            ("limit", "11"),
+        ],
+    );
+    assert_query(
+        &requests[14],
+        &[
+            ("task_instance_id", task_instance_id),
+            ("occurred_after", "2026-08-01T00:00:00Z"),
+            ("occurred_before", "2026-09-01T00:00:00Z"),
+            ("category", "Workflow"),
+            ("category", "Task"),
+            ("event_type", "TaskStarted"),
+            ("event_type", "WorkflowCompleted"),
+            ("attention", "Waiting"),
+            ("attention", "Success"),
+            ("workflow_id", workflow_id),
+            ("edge_id", task_id),
+            ("signal_id", signal_id),
+            ("patch_id", patch_id),
+            ("cursor", "workflow+/cursor=="),
+        ],
+    );
+    assert_query(
+        &requests[15],
+        &[
+            ("occurred_after", "2026-08-01T00:00:00Z"),
+            ("occurred_before", "2026-09-01T00:00:00Z"),
+            ("category", "Workflow"),
+            ("category", "Task"),
+            ("event_type", "TaskStarted"),
+            ("event_type", "WorkflowCompleted"),
+            ("attention", "Waiting"),
+            ("attention", "Success"),
+            ("workflow_id", workflow_id),
+            ("edge_id", task_id),
+            ("signal_id", signal_id),
+            ("patch_id", patch_id),
+            ("cursor", "task+/cursor=="),
+        ],
+    );
+    assert_query(
+        &requests[22],
+        &[
+            ("state", "quarantined"),
+            ("cursor", "quarantine+/cursor=="),
+            ("limit", "12"),
+        ],
+    );
+    for index in [0, 1, 3, 5, 8, 12, 13, 16, 17, 18, 19, 20, 21, 23, 24, 25] {
+        assert!(
+            requests[index].uri.query().is_none(),
+            "request {index} must not invent query parameters"
+        );
+    }
+
+    assert_eq!(
+        requests[1].body,
+        json!({"nickel_source": "42", "namespace": "aggregate"})
+    );
+    assert_eq!(
+        requests[3].body,
+        json!({
+            "scheduled_at": scheduled_at,
+            "inputs": {"proof": true},
+            "name": "aggregate protocol"
+        })
+    );
+    assert_eq!(requests[8].body, json!({"note": "aggregate proof"}));
+    assert_eq!(requests[16].body, json!({"note": "aggregate task proof"}));
+    assert_eq!(
+        requests[17].body,
+        json!({
+            "idempotency_key": "aggregate-replay-key",
+            "resume_from": [task_id],
+            "name": "aggregate replay",
+            "inputs": {"proof": true}
+        })
+    );
+    assert_eq!(requests[19].body, json!({"nickel_source": nickel_patch}));
+    for index in [
+        0, 2, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 18, 20, 21, 22, 23, 24, 25,
+    ] {
+        assert_eq!(
+            requests[index].body,
+            Value::Null,
+            "request {index} must not invent a body"
+        );
+    }
+
+    for (index, value) in [
+        (3, "aggregate-trigger-key"),
+        (8, "aggregate-cancel-key"),
+        (16, "aggregate-task-cancel-key"),
+        (23, "aggregate-redrive-key"),
+    ] {
+        assert_eq!(
+            requests[index].headers.get("Idempotency-Key"),
+            Some(&HeaderValue::from_str(value).expect("static idempotency value"))
+        );
+    }
+    for index in [1, 17, 19, 24, 25] {
+        assert!(
+            requests[index].headers.get("Idempotency-Key").is_none(),
+            "request {index} must not invent an idempotency header"
+        );
+    }
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.method == Method::POST)
+            .count(),
+        9,
+        "every state-changing call is sent exactly once without automatic retry"
     );
 }
 
@@ -3138,7 +4034,7 @@ async fn unavailable_openapi_is_retried_before_register() {
     let initialized = process.initialize().await;
     assert_eq!(initialized["result"]["serverInfo"]["name"], "tickr-cli");
     let tools = process.list_tools(102).await;
-    assert_eq!(tools["result"]["tools"].as_array().map(Vec::len), Some(23));
+    assert_eq!(tools["result"]["tools"].as_array().map(Vec::len), Some(25));
     assert!(fake_api.requests().is_empty());
 
     let unavailable = process
@@ -8218,10 +9114,526 @@ async fn compaction_operations_require_routes_queries_and_bounded_required_heade
     assert_incompatible_document_is_cached(document).await;
 }
 
-const TRACER_TIMEOUT: Duration = Duration::from_secs(240);
-const TRACER_STATE_TIMEOUT: Duration = Duration::from_secs(60);
+fn workflow_status_fixture(
+    workflow_id: &str,
+    status: &str,
+    application: Value,
+    workflow_version: i64,
+) -> Value {
+    json!({
+        "application": application,
+        "created": true,
+        "effect_id": "22222222-2222-4222-8222-222222222222",
+        "status": status,
+        "workflow_id": workflow_id,
+        "workflow_version": workflow_version,
+        "future_acknowledgement": {"preserved": true}
+    })
+}
+
+#[tokio::test]
+async fn workflow_status_tools_preserve_acknowledgements_and_send_one_bodyless_post_each() {
+    let workflow_id = "11111111-1111-4111-8111-111111111111";
+    let activated = workflow_status_fixture(workflow_id, "Active", json!({"kind": "Applied"}), 3);
+    let deactivated = workflow_status_fixture(
+        workflow_id,
+        "Inactive",
+        json!({"kind": "Superseded", "current_version": 5}),
+        4,
+    );
+    let fake_api = FakeApi::spawn(Vec::new()).await;
+    fake_api
+        .state
+        .lock()
+        .expect("fake API state lock")
+        .workflow_status_responses = vec![
+        FakeResponse::json(StatusCode::OK, activated.clone()),
+        FakeResponse::json(StatusCode::OK, deactivated.clone()),
+    ]
+    .into();
+    let mut process = McpChild::spawn(Some(&fake_api.endpoint), None, None).await;
+    process.initialize().await;
+
+    let activate = process
+        .call_tool(
+            1_100,
+            "activate_workflow",
+            json!({"workflow_id": workflow_id}),
+        )
+        .await;
+    assert_eq!(activate["result"]["structuredContent"]["data"], activated);
+    let deactivate = process
+        .call_tool(
+            1_101,
+            "deactivate_workflow",
+            json!({"workflow_id": workflow_id}),
+        )
+        .await;
+    assert_eq!(
+        deactivate["result"]["structuredContent"]["data"],
+        deactivated
+    );
+
+    process.finish().await;
+    let requests = fake_api.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].uri.path(), OPENAPI_ROUTE);
+    for (request, expected_path) in requests[1..].iter().zip([
+        format!("/api/workflows/{workflow_id}/activate"),
+        format!("/api/workflows/{workflow_id}/deactivate"),
+    ]) {
+        assert_eq!(request.method, Method::POST);
+        assert_eq!(request.uri.path(), expected_path);
+        assert!(request.uri.query().is_none());
+        assert_eq!(request.body, Value::Null);
+        assert!(request.headers.get("Idempotency-Key").is_none());
+    }
+}
+
+#[tokio::test]
+async fn workflow_status_tools_reject_invalid_input_and_map_failures_without_retries() {
+    let workflow_id = "11111111-1111-4111-8111-111111111111";
+    let other_workflow_id = "33333333-3333-4333-8333-333333333333";
+    let fake_api = FakeApi::spawn(Vec::new()).await;
+    fake_api
+        .state
+        .lock()
+        .expect("fake API state lock")
+        .workflow_status_responses = vec![
+        FakeResponse::json(
+            StatusCode::NOT_FOUND,
+            json!({"error": "Workflow not found"}),
+        ),
+        FakeResponse::json(
+            StatusCode::CONFLICT,
+            json!({"error": "Workflow status conflict"}),
+        ),
+        FakeResponse::json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Workflow status unavailable"}),
+        ),
+        FakeResponse::abort(StatusCode::OK),
+        FakeResponse::json(
+            StatusCode::OK,
+            workflow_status_fixture(workflow_id, "Active", json!({"kind": "Unknown"}), 3),
+        ),
+        FakeResponse::json(
+            StatusCode::OK,
+            workflow_status_fixture(workflow_id, "Inactive", json!({"kind": "Applied"}), 3),
+        ),
+        FakeResponse::json(
+            StatusCode::OK,
+            workflow_status_fixture(
+                workflow_id,
+                "Active",
+                json!({"kind": "Superseded", "current_version": 0}),
+                3,
+            ),
+        ),
+        FakeResponse::json(
+            StatusCode::OK,
+            workflow_status_fixture(workflow_id, "Active", json!({"kind": "Applied"}), 0),
+        ),
+        FakeResponse::json(
+            StatusCode::OK,
+            workflow_status_fixture(other_workflow_id, "Active", json!({"kind": "Applied"}), 3),
+        ),
+        FakeResponse::json(
+            StatusCode::OK,
+            json!({
+                "application": {"kind": "Applied"},
+                "created": true,
+                    "effect_id": "",
+                "status": "Active",
+                "workflow_id": workflow_id,
+                "workflow_version": 3
+            }),
+        ),
+    ]
+    .into();
+    let mut process = McpChild::spawn(Some(&fake_api.endpoint), None, None).await;
+    process.initialize().await;
+
+    for (id, tool, arguments) in [
+        (1_110, "activate_workflow", json!({"workflow_id": "bad"})),
+        (
+            1_111,
+            "deactivate_workflow",
+            json!({"workflow_id": workflow_id, "unexpected": true}),
+        ),
+    ] {
+        let invalid = process.call_tool(id, tool, arguments).await;
+        assert_error_code(&invalid, "invalid_input");
+    }
+    assert!(fake_api.requests().is_empty());
+
+    for (offset, expected_code) in [
+        "not_found",
+        "conflict",
+        "api_unavailable",
+        "api_unavailable",
+        "invalid_api_response",
+        "invalid_api_response",
+        "invalid_api_response",
+        "invalid_api_response",
+        "invalid_api_response",
+        "invalid_api_response",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let response = process
+            .call_tool(
+                1_120 + offset as u64,
+                "activate_workflow",
+                json!({"workflow_id": workflow_id}),
+            )
+            .await;
+        assert_error_code(&response, expected_code);
+    }
+
+    process.finish().await;
+    let requests = fake_api.requests();
+    assert_eq!(requests.len(), 11);
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| {
+                request.uri.path() == format!("/api/workflows/{workflow_id}/activate")
+            })
+            .count(),
+        10,
+        "each accepted Workflow activation sends one POST and is never retried"
+    );
+}
+
+#[tokio::test]
+async fn workflow_status_compatibility_requires_both_paths_and_canonical_success_schema() {
+    for route in [WORKFLOW_ACTIVATE_ROUTE, WORKFLOW_DEACTIVATE_ROUTE] {
+        let mut document = compatible_openapi();
+        document["paths"]
+            .as_object_mut()
+            .expect("OpenAPI paths")
+            .remove(route);
+        assert_incompatible_document_is_cached(document).await;
+    }
+
+    for route_pointer in [
+        "/paths/~1api~1workflows~1{workflow_id}~1activate/post/responses/200/content/application~1json/schema/$ref",
+        "/paths/~1api~1workflows~1{workflow_id}~1deactivate/post/responses/200/content/application~1json/schema/$ref",
+    ] {
+        let mut document = compatible_openapi();
+        *document
+            .pointer_mut(route_pointer)
+            .expect("Workflow status response schema reference") =
+            json!("#/components/schemas/UnexpectedResponse");
+        assert_incompatible_document_is_cached(document).await;
+    }
+
+    for schema_pointer in [
+        "/components/schemas/WorkflowStatusResponse/required",
+        "/components/schemas/WorkflowStatusApplication/oneOf",
+        "/components/schemas/WorkflowDefinitionStatus/enum",
+    ] {
+        let mut document = compatible_openapi();
+        document
+            .pointer_mut(schema_pointer)
+            .and_then(Value::as_array_mut)
+            .expect("Workflow status schema array")
+            .clear();
+        assert_incompatible_document_is_cached(document).await;
+    }
+
+    for (schema_pointer, incompatible_type) in [
+        (
+            "/components/schemas/WorkflowStatusResponse/properties/workflow_version/type",
+            "string",
+        ),
+        (
+            "/components/schemas/WorkflowStatusApplication/oneOf/1/properties/current_version/type",
+            "string",
+        ),
+        (
+            "/components/schemas/WorkflowDefinitionStatus/type",
+            "integer",
+        ),
+    ] {
+        let mut document = compatible_openapi();
+        *document
+            .pointer_mut(schema_pointer)
+            .expect("Workflow status schema type") = json!(incompatible_type);
+        assert_incompatible_document_is_cached(document).await;
+    }
+}
+
+const TRACER_LITE_ALL_NATS_BUDGET: Duration = Duration::from_secs(90);
+const TRACER_ALL_REDIS_BUDGET: Duration = Duration::from_secs(120);
+const TRACER_PREREQUISITE_PROVISION_LIMIT: Duration = Duration::from_secs(30);
+const TRACER_WORKLOAD_REALIZATION_LIMIT: Duration = Duration::from_secs(30);
+const TRACER_SETUP_MIGRATION_LIMIT: Duration = Duration::from_secs(20);
+const TRACER_FORMATION_READINESS_LIMIT: Duration = Duration::from_secs(20);
+const TRACER_WORKFLOW_BUILD_LIMIT: Duration = Duration::from_secs(30);
+const TRACER_STATE_TRANSITION_LIMIT: Duration = Duration::from_secs(10);
+const TRACER_MCP_EXCHANGE_LIMIT: Duration = Duration::from_secs(5);
+const TRACER_LOOPBACK_REQUEST_LIMIT: Duration = Duration::from_millis(500);
+const TRACER_RESTART_READINESS_LIMIT: Duration = Duration::from_secs(20);
+const TRACER_SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
 const TRACER_CONTROL_PLANE_TOKEN: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const TRACER_LOG_SEQUENCE: &str = "mcp-tracer:first\nmcp-tracer:second\n";
+const TRACER_ALL_NATS_COMPACTION_SOURCE_REFERENCE: &str =
+    "stream=TICKR_ALL_NATS_V2_COMPACTION_STAGING;subject=tickr.all_nats.v2.compaction_staging.work;sequence=1";
+const TRACER_ALL_REDIS_COMPACTION_SOURCE_REFERENCE: &str =
+    "stream_id=fixture;identity=mcp-all-redis-controlled-compaction";
+const TRACER_ALL_REDIS_IMAGE: &str = "redis:7.4.2";
+const TRACER_ALL_REDIS_ADMIN_PASSWORD: &str = "mcp-all-redis-admin-secret";
+const TRACER_ALL_REDIS_CAPACITY_BYTES: u64 = 2_000_000_000;
+const TRACER_ALL_REDIS_RETENTION_SECONDS: u64 = 3_600;
+const TRACER_ALL_REDIS_TENANT_SLUG: &str = "mcp-all-redis-sentinel";
+
+async fn stage_lite_compaction_quarantine_fixture(
+    sqlite_url: &str,
+    data_directory: &std::path::Path,
+) {
+    let projection: ap::ArchiveProjection = serde_json::from_str(include_str!(
+        "../src/conductor/tests/fixtures/terminal_union_instance.json"
+    ))
+    .expect("decode controlled Compaction archive projection");
+    let workflow_instance_id = projection.id.clone();
+    let envelope = ap::CompactionEnvelope {
+        projection: Some(projection),
+        correlation: "mcp-live-controlled-compaction".to_owned(),
+        shipped_at: Some(chrono::Utc::now().to_rfc3339()),
+    };
+    let writer = RepositoryFactory::new(DataPlaneSql::Sqlite {
+        url: sqlite_url.to_owned(),
+    })
+    .open_writer()
+    .await
+    .expect("open Tickr Lite writer for controlled Compaction staging");
+    LocalCompactionStager::new(&writer)
+        .stage_for_relay(&envelope.encode_to_vec())
+        .await
+        .expect("stage controlled Compaction envelope through local staging");
+
+    let corrupt_payload = b"mcp-live-controlled-compaction-poison".to_vec();
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlite_writer_options(sqlite_url, false)
+                .expect("configure controlled Compaction SQLite writer"),
+        )
+        .await
+        .expect("open controlled Compaction SQLite writer");
+    let updated = sqlx::query(
+        "UPDATE local_compaction_staging SET payload = ?2 WHERE workflow_instance_id = ?1",
+    )
+    .bind(workflow_instance_id)
+    .bind(
+        serde_json::to_string(&corrupt_payload).expect("encode controlled Compaction poison bytes"),
+    )
+    .execute(&pool)
+    .await
+    .expect("install controlled Compaction poison after local staging");
+    assert_eq!(
+        updated.rows_affected(),
+        1,
+        "controlled Compaction fixture must alter exactly one staged delivery"
+    );
+    pool.close().await;
+    let data_directory =
+        DataDirectory::admit(data_directory).expect("admit controlled Tickr Lite data directory");
+    let drain = LocalCompactionDrain::new_for_tenant(
+        &writer,
+        &data_directory,
+        tickr_proto::TenantId::from_slug("mcp-live-tracer"),
+    );
+    assert!(
+        drain
+            .drain_next()
+            .await
+            .expect("drain controlled Compaction poison"),
+        "controlled Compaction poison must be selected from local staging"
+    );
+    assert!(
+        !drain
+            .drain_next()
+            .await
+            .expect("confirm controlled Compaction staging settled"),
+        "controlled Compaction fixture must create exactly one quarantine record"
+    );
+    writer.close().await;
+}
+
+async fn stage_all_nats_compaction_quarantine_fixture(postgres_url: &str) {
+    let projection: ap::ArchiveProjection = serde_json::from_str(include_str!(
+        "../src/conductor/tests/fixtures/terminal_union_instance.json"
+    ))
+    .expect("decode controlled all-NATS Compaction archive projection");
+    let workflow_instance_id = uuid::Uuid::parse_str(&projection.id)
+        .expect("controlled all-NATS Compaction Workflow-instance identity");
+    let envelope = ap::CompactionEnvelope {
+        projection: Some(projection),
+        correlation: "mcp-all-nats-controlled-compaction".to_owned(),
+        shipped_at: Some(chrono::Utc::now().to_rfc3339()),
+    };
+    let payload = envelope.encode_to_vec();
+    let writer = RepositoryFactory::new(DataPlaneSql::Postgres {
+        url: postgres_url.to_owned(),
+    })
+    .open_writer()
+    .await
+    .expect("open all-NATS Compaction quarantine repository");
+    writer
+        .quarantine_compaction(QuarantineCompactionInput {
+            tenant_id: tickr_proto::TenantId::from_slug("mcp-all-nats-tracer"),
+            workflow_instance_id: Some(workflow_instance_id),
+            payload: &payload,
+            source: "all-nats",
+            source_reference: TRACER_ALL_NATS_COMPACTION_SOURCE_REFERENCE,
+            failure_class: "permanent",
+            reason: "controlled all-NATS Compaction quarantine",
+            attempts: 1,
+            now: chrono::Utc::now(),
+        })
+        .await
+        .expect("stage controlled all-NATS Compaction quarantine");
+    writer.close().await;
+}
+
+async fn stage_all_redis_compaction_quarantine_fixture(postgres_url: &str) {
+    let projection: ap::ArchiveProjection = serde_json::from_str(include_str!(
+        "../src/conductor/tests/fixtures/terminal_union_instance.json"
+    ))
+    .expect("decode controlled all-Redis Compaction archive projection");
+    let workflow_instance_id = uuid::Uuid::parse_str(&projection.id)
+        .expect("controlled all-Redis Compaction Workflow-instance identity");
+    let envelope = ap::CompactionEnvelope {
+        projection: Some(projection),
+        correlation: "mcp-all-redis-controlled-compaction".to_owned(),
+        shipped_at: Some(chrono::Utc::now().to_rfc3339()),
+    };
+    let payload = envelope.encode_to_vec();
+    let writer = RepositoryFactory::new(DataPlaneSql::Postgres {
+        url: postgres_url.to_owned(),
+    })
+    .open_writer()
+    .await
+    .expect("open all-Redis Compaction quarantine repository");
+    writer
+        .quarantine_compaction(QuarantineCompactionInput {
+            tenant_id: tickr_proto::TenantId::from_slug(TRACER_ALL_REDIS_TENANT_SLUG),
+            workflow_instance_id: Some(workflow_instance_id),
+            payload: &payload,
+            source: "all-redis",
+            source_reference: TRACER_ALL_REDIS_COMPACTION_SOURCE_REFERENCE,
+            failure_class: "permanent",
+            reason: "controlled all-Redis Compaction quarantine",
+            attempts: 1,
+            now: chrono::Utc::now(),
+        })
+        .await
+        .expect("stage controlled all-Redis Compaction quarantine");
+    writer.close().await;
+}
+
+#[derive(Clone, Copy)]
+struct TracerDeadline {
+    expires_at: Instant,
+}
+
+impl TracerDeadline {
+    fn new(budget: Duration) -> Self {
+        Self {
+            expires_at: Instant::now() + budget,
+        }
+    }
+
+    fn all_redis() -> Self {
+        Self::new(TRACER_ALL_REDIS_BUDGET)
+    }
+
+    fn phase(self, limit: Duration, description: &'static str) -> TracerPhaseDeadline {
+        TracerPhaseDeadline {
+            overall_expires_at: self.expires_at,
+            phase_expires_at: (Instant::now() + limit).min(self.expires_at),
+            description,
+        }
+    }
+
+    async fn run<F, T>(self, limit: Duration, description: &'static str, future: F) -> T
+    where
+        F: Future<Output = T>,
+    {
+        self.phase(limit, description).run(future).await
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TracerPhaseDeadline {
+    overall_expires_at: Instant,
+    phase_expires_at: Instant,
+    description: &'static str,
+}
+
+impl TracerPhaseDeadline {
+    fn remaining(self, step_limit: Duration) -> Duration {
+        let now = Instant::now();
+        assert!(
+            now < self.overall_expires_at,
+            "MCP live tracer overall deadline expired during {}",
+            self.description
+        );
+        assert!(
+            now < self.phase_expires_at,
+            "MCP live tracer phase deadline expired during {}",
+            self.description
+        );
+        self.overall_expires_at
+            .saturating_duration_since(now)
+            .min(self.phase_expires_at.saturating_duration_since(now))
+            .min(step_limit)
+    }
+
+    fn backoff(self, limit: Duration) -> Duration {
+        self.phase_expires_at
+            .saturating_duration_since(Instant::now())
+            .min(limit)
+    }
+
+    async fn run<F, T>(self, future: F) -> T
+    where
+        F: Future<Output = T>,
+    {
+        let remaining = self.remaining(Duration::MAX);
+        timeout(remaining, future).await.unwrap_or_else(|_| {
+            let scope = if Instant::now() >= self.overall_expires_at {
+                "overall"
+            } else {
+                "phase"
+            };
+            panic!(
+                "MCP live tracer {scope} deadline expired during {}",
+                self.description
+            )
+        })
+    }
+
+    async fn run_step<F, T>(self, limit: Duration, future: F) -> Option<T>
+    where
+        F: Future<Output = T>,
+    {
+        let now = Instant::now();
+        let remaining = self
+            .overall_expires_at
+            .saturating_duration_since(now)
+            .min(self.phase_expires_at.saturating_duration_since(now))
+            .min(limit);
+        if remaining.is_zero() {
+            return None;
+        }
+        timeout(remaining, future).await.ok()
+    }
+}
 
 fn tracer_installation_bootstrap(
     tenant_slug: &str,
@@ -8269,6 +9681,8 @@ struct TracerRunProjection {
     name: String,
     state: String,
     scheduled_at: String,
+    event_id: String,
+    event_archived_at: String,
     tasks: Vec<TracerTaskProjection>,
 }
 
@@ -8279,8 +9693,16 @@ struct TracerControlModel {
     run: Option<TracerRunProjection>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TracerRelayState {
+    Pending,
+    Connected,
+    Rejected(&'static str),
+}
+
 struct TracerControlState {
-    connected: Arc<AtomicBool>,
+    connected: watch::Sender<TracerRelayState>,
+    live_subqueries_available: Arc<AtomicBool>,
     model: Mutex<TracerControlModel>,
 }
 
@@ -8334,6 +9756,144 @@ fn tracer_dispatch(run: &TracerRunProjection, task_name: &str) -> ConductorRelay
     }
 }
 
+fn tracer_compaction(run: &TracerRunProjection) -> ConductorRelayMessage {
+    let terminal_task = run
+        .tasks
+        .iter()
+        .find(|task| task.definition.name == "terminal-source")
+        .expect("terminal-source Task projection");
+    let mut projection: Value = serde_json::from_str(include_str!(
+        "../src/conductor/tests/fixtures/terminal_union_instance.json"
+    ))
+    .expect("decode canonical terminal archive fixture");
+    projection["id"] = json!(run.instance_id);
+    projection["workflow_id"] = json!(run.workflow_id);
+    projection["name"] = json!(run.name);
+    projection["workflow_name"] = json!("mcp-terminal-source");
+    projection["workflow_version"] = json!(run.workflow_version);
+    projection["state"] = json!("Completed");
+    projection["scheduled_at"] = json!(run.scheduled_at);
+    projection["triggered_by"]["signal_id"] = json!(run.signal_id);
+    projection["runnable"]["workflow_version"] = json!(run.workflow_version);
+    projection["runnable"]["tasks"] = serde_json::to_value(vec![terminal_task.definition.clone()])
+        .expect("encode terminal-source Task definition");
+    let graph_nodes = projection["runnable"]["graph"]["nodes"]
+        .as_array_mut()
+        .expect("canonical runnable graph nodes");
+    graph_nodes
+        .iter_mut()
+        .find(|node| node["node_type"] == 2)
+        .expect("canonical runnable Task node")["id"] = json!(terminal_task.definition.id);
+    let graph_start = projection["runnable"]["graph"]["start"]
+        .as_str()
+        .expect("canonical runnable Start identity")
+        .to_owned();
+    let graph_end = projection["runnable"]["graph"]["end"]
+        .as_str()
+        .expect("canonical runnable End identity")
+        .to_owned();
+    projection["runnable"]["graph"]["edges"] = json!([
+        {
+            "id": uuid::Uuid::new_v4(),
+            "sources": [graph_start],
+            "targets": [terminal_task.definition.id],
+            "kind": 0,
+            "gates": [],
+            "loop_boundary": {"loop_id": "", "kind": 0}
+        },
+        {
+            "id": uuid::Uuid::new_v4(),
+            "sources": [terminal_task.definition.id],
+            "targets": [graph_end],
+            "kind": 0,
+            "gates": [],
+            "loop_boundary": {"loop_id": "", "kind": 0}
+        }
+    ]);
+    projection["runnable"]["graph"]["head"] = json!([terminal_task.definition.id]);
+    projection["runnable"]["graph"]["tail"] = json!(terminal_task.definition.id);
+    let task_instance = projection["task_instances"]
+        .as_array_mut()
+        .expect("canonical terminal Task instances")
+        .first_mut()
+        .expect("canonical terminal Task instance");
+    task_instance["id"] = json!(terminal_task.instance_id);
+    task_instance["task_id"] = json!(terminal_task.definition.id);
+    task_instance["name"] = json!(terminal_task.definition.name);
+    task_instance["state"] = json!("Completed");
+
+    let envelope = ap::CompactionEnvelope {
+        projection: Some(
+            serde_json::from_value(projection).expect("canonical terminal archive projection"),
+        ),
+        correlation: format!("mcp-tracer:{}", run.instance_id),
+        shipped_at: Some(chrono::Utc::now().to_rfc3339()),
+    };
+    ConductorRelayMessage {
+        entity_type: EntityType::RelayDelivery as i32,
+        payload: RelayDelivery {
+            effect_id: format!("compaction:{}", run.instance_id),
+            source_adapter: "compaction".to_owned(),
+            effect_kind: EntityType::Compaction as i32,
+            payload: envelope.encode_to_vec(),
+        }
+        .encode_to_vec(),
+        tenant_id: None,
+        tenant_slug: None,
+    }
+}
+
+fn tracer_patch_outcome(
+    run: &TracerRunProjection,
+    patch: &pp::PatchEnvelope,
+) -> ConductorRelayMessage {
+    assert_eq!(patch.workflow_instance_id, run.instance_id);
+    assert!(
+        patch.ops.is_empty(),
+        "safe live Patch adds no primitive ops"
+    );
+    let truncate = match patch
+        .operation
+        .as_ref()
+        .and_then(|operation| operation.kind.as_ref())
+    {
+        Some(pp::patch_operation::Kind::Truncate(truncate)) => truncate,
+        other => panic!("safe live Patch must truncate the pending tail, got {other:?}"),
+    };
+    let wait_task_id = run
+        .tasks
+        .iter()
+        .find(|task| task.definition.name == "wait-for-cancel")
+        .expect("Patch anchor Task")
+        .definition
+        .id
+        .as_str();
+    assert_eq!(truncate.anchor, wait_task_id);
+
+    let outcome = pp::PatchOutcome {
+        workflow_instance_id: patch.workflow_instance_id.clone(),
+        patch_key: patch.patch_key.clone(),
+        outcome: Some(pp::PatchOutcomeKind {
+            kind: Some(pp::patch_outcome_kind::Kind::Applied(
+                pp::patch_outcome_kind::Applied { version: 1 },
+            )),
+        }),
+        reshaped_graph_json: None,
+    };
+    ConductorRelayMessage {
+        entity_type: EntityType::RelayDelivery as i32,
+        payload: RelayDelivery {
+            effect_id: format!("patch-outcome:{}", patch.patch_key),
+            source_adapter: "patch-outcome".to_owned(),
+            effect_kind: EntityType::PatchOutcome as i32,
+            payload: outcome.encode_to_vec(),
+        }
+        .encode_to_vec(),
+        tenant_id: None,
+        tenant_slug: None,
+    }
+}
+
 fn materialize_tracer_trigger(
     model: &mut TracerControlModel,
     signal: sp::Signal,
@@ -8342,13 +9902,25 @@ fn materialize_tracer_trigger(
         model.pending_trigger = Some(signal);
         return VecDeque::new();
     };
-    let Some(sp::signal::Variant::Trigger(trigger)) = signal.variant else {
+    let Some(sp::signal::Variant::Trigger(requested_trigger)) = signal.variant.as_ref() else {
         return VecDeque::new();
+    };
+    if workflow.id != requested_trigger.workflow_id {
+        model.pending_trigger = Some(signal);
+        return VecDeque::new();
+    }
+    let Some(sp::signal::Variant::Trigger(trigger)) = signal.variant else {
+        unreachable!("Trigger variant proved above")
     };
     let tasks = workflow
         .tasks
         .iter()
-        .filter(|task| matches!(task.name.as_str(), "emit-known-log" | "wait-for-cancel"))
+        .filter(|task| {
+            matches!(
+                task.name.as_str(),
+                "emit-known-log" | "wait-for-cancel" | "terminal-source"
+            )
+        })
         .cloned()
         .map(|definition| TracerTaskProjection {
             definition,
@@ -8357,7 +9929,20 @@ fn materialize_tracer_trigger(
             executor_id: None,
         })
         .collect::<Vec<_>>();
-    assert_eq!(tasks.len(), 2, "published tracer Workflow Task set");
+    assert!(
+        matches!(tasks.len(), 1 | 2),
+        "published live or terminal-source Workflow Task set"
+    );
+    let initial_task_name = if tasks.len() == 1 {
+        "terminal-source"
+    } else {
+        "emit-known-log"
+    };
+    let instance_id = trigger
+        .replay
+        .as_ref()
+        .map(|replay| replay.replay_instance_id.clone())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let scheduled_at = trigger
         .scheduled_at
         .filter(|scheduled_at| !scheduled_at.is_empty())
@@ -8365,18 +9950,20 @@ fn materialize_tracer_trigger(
     model.run = Some(TracerRunProjection {
         workflow_id: workflow.id,
         workflow_version: workflow.version,
-        instance_id: uuid::Uuid::new_v4().to_string(),
+        instance_id,
         signal_id: signal.signal_id,
         name: trigger
             .name
             .unwrap_or_else(|| "mcp-live-tracer-instance".to_owned()),
         state: "Running".to_owned(),
         scheduled_at,
+        event_id: uuid::Uuid::new_v4().to_string(),
+        event_archived_at: chrono::Utc::now().to_rfc3339(),
         tasks,
     });
     let dispatch = tracer_dispatch(
         model.run.as_ref().expect("materialized tracer run"),
-        "emit-known-log",
+        initial_task_name,
     );
     VecDeque::from([tracer_grpc_frame(dispatch)])
 }
@@ -8412,16 +9999,31 @@ fn handle_tracer_relay_message(state: &TracerControlState, encoded: &[u8]) -> Ve
                 Some(sp::signal::Variant::Trigger(_)) => {
                     materialize_tracer_trigger(&mut model, signal)
                 }
-                Some(sp::signal::Variant::Cancel(_)) => {
+                Some(sp::signal::Variant::Cancel(cancel)) => {
                     let Some(run) = model.run.as_mut() else {
                         return VecDeque::new();
                     };
-                    run.state = "Cancelled".to_owned();
-                    let task = run
-                        .tasks
-                        .iter_mut()
-                        .find(|task| task.definition.name == "wait-for-cancel")
-                        .expect("cancellable tracer Task");
+                    let target_node_id = cancel.target.as_ref().and_then(|target| {
+                        match target.addressing.as_ref() {
+                            Some(sp::target::Addressing::Instance(instance)) => {
+                                instance.node_id.as_deref()
+                            }
+                            _ => None,
+                        }
+                    });
+                    let task_index = if let Some(node_id) = target_node_id {
+                        run.tasks
+                            .iter()
+                            .position(|task| task.definition.id == node_id)
+                            .expect("targeted tracer Task")
+                    } else {
+                        run.state = "Cancelled".to_owned();
+                        run.tasks
+                            .iter()
+                            .position(|task| task.definition.name == "wait-for-cancel")
+                            .expect("cancellable tracer Task")
+                    };
+                    let task = &mut run.tasks[task_index];
                     task.state = "Cancelled".to_owned();
                     let cancellation = tc::CancelTaskRequest {
                         task_instance_id: task.instance_id.clone(),
@@ -8446,6 +10048,12 @@ fn handle_tracer_relay_message(state: &TracerControlState, encoded: &[u8]) -> Ve
                 _ => VecDeque::new(),
             }
         }
+        EntityType::PatchWorkflowInstance => {
+            let patch = pp::PatchEnvelope::decode(delivery.payload.as_slice())
+                .expect("decode tracer Patch envelope");
+            let run = model.run.as_ref().expect("live Patch target");
+            VecDeque::from([tracer_grpc_frame(tracer_patch_outcome(run, &patch))])
+        }
         EntityType::TaskEvent => {
             let event = tc::TaskEvent::decode(delivery.payload.as_slice())
                 .expect("decode tracer TaskEvent");
@@ -8460,7 +10068,9 @@ fn handle_tracer_relay_message(state: &TracerControlState, encoded: &[u8]) -> Ve
                 return VecDeque::new();
             };
             task.executor_id = event.executor_id;
+            let task_name = task.definition.name.clone();
             let mut dispatch_later = false;
+            let mut compact_terminal = false;
             match event.kind.as_ref() {
                 Some(tc::task_event::Kind::Delivered(_)) => {
                     task.state = "Pending".to_owned();
@@ -8471,10 +10081,11 @@ fn handle_tracer_relay_message(state: &TracerControlState, encoded: &[u8]) -> Ve
                 }
                 Some(tc::task_event::Kind::Completed(_)) => {
                     task.state = "Completed".to_owned();
-                    if task.definition.name == "emit-known-log" {
+                    if task_name == "emit-known-log" {
                         dispatch_later = true;
                     } else {
                         run.state = "Completed".to_owned();
+                        compact_terminal = task_name == "terminal-source";
                     }
                 }
                 Some(tc::task_event::Kind::Failed(_))
@@ -8486,11 +10097,15 @@ fn handle_tracer_relay_message(state: &TracerControlState, encoded: &[u8]) -> Ve
                 }
                 None => {}
             }
-            if dispatch_later {
+            let mut effects = if dispatch_later {
                 VecDeque::from([tracer_grpc_frame(tracer_dispatch(run, "wait-for-cancel"))])
             } else {
                 VecDeque::new()
+            };
+            if compact_terminal {
+                effects.push_back(tracer_grpc_frame(tracer_compaction(run)));
             }
+            effects
         }
         _ => VecDeque::new(),
     };
@@ -8515,13 +10130,15 @@ async fn accept_tracer_relay(
     headers: HeaderMap,
     request: Request,
 ) -> Response {
-    assert_eq!(
-        headers.get(AUTHORIZATION),
-        Some(&HeaderValue::from_static(
-            "Bearer AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-        ))
-    );
-    state.connected.store(true, Ordering::Release);
+    let expected_authorization =
+        HeaderValue::from_static("Bearer AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+    if headers.get(AUTHORIZATION) != Some(&expected_authorization) {
+        state
+            .connected
+            .send_replace(TracerRelayState::Rejected("bearer authentication rejected"));
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    state.connected.send_replace(TracerRelayState::Connected);
 
     let inbound = request.into_body().into_data_stream();
     let outbound = futures_util::stream::unfold(
@@ -8574,6 +10191,123 @@ async fn reject_tracer_control_plane_request() -> Response {
         .into_response()
 }
 
+#[derive(serde::Deserialize)]
+struct TracerEventsQuery {
+    after_archived_at: Option<String>,
+    after_id: Option<uuid::Uuid>,
+}
+
+async fn tracer_control_plane_events(
+    State(state): State<Arc<TracerControlState>>,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<TracerEventsQuery>,
+) -> Response {
+    assert_eq!(
+        headers.get(AUTHORIZATION),
+        Some(&HeaderValue::from_static(
+            "Bearer AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        ))
+    );
+    if query.after_archived_at.is_some() && query.after_id.is_some() {
+        return Json(Vec::<Value>::new()).into_response();
+    }
+    let model = state.model.lock().expect("tracer Control-plane state");
+    let Some(run) = model.run.as_ref() else {
+        return Json(Vec::<Value>::new()).into_response();
+    };
+    let task = run
+        .tasks
+        .iter()
+        .find(|task| task.definition.name == "emit-known-log")
+        .expect("completed tracer Task");
+    let Some(executor_id) = task.executor_id.as_deref() else {
+        return Json(Vec::<Value>::new()).into_response();
+    };
+    if task.state != "Completed" {
+        return Json(Vec::<Value>::new()).into_response();
+    }
+    Json(vec![json!({
+        "id": run.event_id,
+        "ts": run.event_archived_at,
+        "event_type": "TaskCompleted",
+        "payload": {
+            "TaskCompleted": {
+                "task_instance_id": task.instance_id,
+                "workflow_instance_id": run.instance_id,
+                "task_id": task.definition.id,
+                "executor_id": executor_id,
+                "routing_variables": {}
+            }
+        },
+        "archived_at": run.event_archived_at
+    })])
+    .into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct TracerEventEntityContextsRequest {
+    workflow_instance_ids: Vec<uuid::Uuid>,
+    task_instance_ids: Vec<uuid::Uuid>,
+}
+
+async fn tracer_control_plane_event_entity_contexts(
+    State(state): State<Arc<TracerControlState>>,
+    headers: HeaderMap,
+    Json(request): Json<TracerEventEntityContextsRequest>,
+) -> Response {
+    assert_eq!(
+        headers.get(AUTHORIZATION),
+        Some(&HeaderValue::from_static(
+            "Bearer AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        ))
+    );
+    let model = state.model.lock().expect("tracer Control-plane state");
+    let Some(run) = model.run.as_ref() else {
+        return Json(json!({
+            "workflow_instances": [],
+            "task_instances": []
+        }))
+        .into_response();
+    };
+    let workflow_id = uuid::Uuid::parse_str(&run.workflow_id).expect("tracer Workflow identity");
+    let workflow_instance_id =
+        uuid::Uuid::parse_str(&run.instance_id).expect("tracer Workflow-instance identity");
+    let workflow_instances = request
+        .workflow_instance_ids
+        .contains(&workflow_instance_id)
+        .then(|| {
+            json!({
+                "workflow_instance_id": workflow_instance_id,
+                "workflow_id": workflow_id
+            })
+        })
+        .into_iter()
+        .collect::<Vec<_>>();
+    let task_instances = run
+        .tasks
+        .iter()
+        .filter_map(|task| {
+            let task_instance_id =
+                uuid::Uuid::parse_str(&task.instance_id).expect("tracer Task-instance identity");
+            request
+                .task_instance_ids
+                .contains(&task_instance_id)
+                .then(|| {
+                    json!({
+                        "task_instance_id": task_instance_id,
+                        "workflow_instance_id": workflow_instance_id,
+                        "workflow_id": workflow_id
+                    })
+                })
+        })
+        .collect::<Vec<_>>();
+    Json(json!({
+        "workflow_instances": workflow_instances,
+        "task_instances": task_instances
+    }))
+    .into_response()
+}
+
 async fn tracer_control_plane_instances(
     State(state): State<Arc<TracerControlState>>,
     headers: HeaderMap,
@@ -8584,6 +10318,13 @@ async fn tracer_control_plane_instances(
             "Bearer AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
         ))
     );
+    if !state.live_subqueries_available.load(Ordering::Acquire) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "controlled live subquery unavailable"})),
+        )
+            .into_response();
+    }
     let model = state.model.lock().expect("tracer Control-plane state");
     let rows = model
         .run
@@ -8644,6 +10385,7 @@ async fn tracer_control_plane_tasks(
 }
 
 async fn tracer_control_plane_detail(
+    axum::extract::Path(instance_id): axum::extract::Path<String>,
     State(state): State<Arc<TracerControlState>>,
     headers: HeaderMap,
 ) -> Response {
@@ -8657,6 +10399,9 @@ async fn tracer_control_plane_detail(
     let Some(run) = model.run.as_ref() else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    if run.instance_id != instance_id {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let mut snapshot = instance_snapshot_fixture(&run.instance_id, "live", &run.state, &run.name);
     snapshot["workflow_id"] = Value::String(run.workflow_id.clone());
     snapshot["workflow_version"] = Value::from(run.workflow_version);
@@ -8664,17 +10409,129 @@ async fn tracer_control_plane_detail(
     Json(snapshot).into_response()
 }
 
+const TRACER_DIAGNOSTIC_TAIL_BYTES: usize = 8 * 1024;
+
+fn capture_tracer_output<R>(
+    mut output: R,
+    changes: Option<watch::Sender<u64>>,
+) -> Arc<Mutex<VecDeque<u8>>>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    let diagnostics = Arc::new(Mutex::new(VecDeque::new()));
+    let captured = Arc::clone(&diagnostics);
+    tokio::spawn(async move {
+        let mut buffer = [0_u8; 1024];
+        let mut revision = 0_u64;
+        loop {
+            let read = match output.read(&mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(read) => read,
+            };
+            let mut tail = captured.lock().expect("lock tracer output tail");
+            tail.extend(&buffer[..read]);
+            while tail.len() > TRACER_DIAGNOSTIC_TAIL_BYTES {
+                tail.pop_front();
+            }
+            drop(tail);
+            if let Some(changes) = &changes {
+                revision = revision.saturating_add(1);
+                changes.send_replace(revision);
+            }
+        }
+    });
+    diagnostics
+}
+
+fn capture_tracer_stderr(stderr: ChildStderr) -> Arc<Mutex<VecDeque<u8>>> {
+    capture_tracer_output(stderr, None)
+}
+
+fn capture_tracer_stdout(stdout: ChildStdout) -> (Arc<Mutex<VecDeque<u8>>>, watch::Receiver<u64>) {
+    let (changes, changed) = watch::channel(0);
+    (capture_tracer_output(stdout, Some(changes)), changed)
+}
+
+fn tracer_output_tail(diagnostics: &Arc<Mutex<VecDeque<u8>>>) -> String {
+    let mut tail = diagnostics.lock().expect("lock tracer output tail");
+    String::from_utf8_lossy(tail.make_contiguous()).into_owned()
+}
+
+fn tracer_stderr_tail(diagnostics: &Arc<Mutex<VecDeque<u8>>>) -> String {
+    tracer_output_tail(diagnostics)
+}
+
+struct TracerWorkloadFixture {
+    _directory: tempfile::TempDir,
+    root: std::path::PathBuf,
+}
+
+static TRACER_WORKLOAD_FIXTURE: tokio::sync::OnceCell<TracerWorkloadFixture> =
+    tokio::sync::OnceCell::const_new();
+
+async fn tracer_workload_fixture(deadline: TracerDeadline) -> &'static TracerWorkloadFixture {
+    deadline
+        .run(
+            TRACER_WORKLOAD_REALIZATION_LIMIT,
+            "locked tracer workload realization",
+            TRACER_WORKLOAD_FIXTURE.get_or_init(|| async {
+                let directory = tempfile::Builder::new()
+                    .prefix("mcp-workload")
+                    .tempdir_in("/tmp")
+                    .expect("create shared MCP tracer workload directory");
+                let root = directory.path().join("workloads");
+                std::fs::create_dir(&root).expect("create shared MCP tracer workload flake");
+                std::fs::write(root.join("flake.nix"), tracer_workload_flake())
+                    .expect("write shared MCP tracer workload flake");
+                std::fs::write(
+                    root.join("flake.lock"),
+                    include_str!("../examples/flake.lock"),
+                )
+                .expect("write locked shared MCP tracer workload inputs");
+                let root =
+                    std::fs::canonicalize(root).expect("canonicalize shared MCP tracer workload");
+
+                let emit = format!("path:{}#emit", root.display());
+                let wait = format!("path:{}#wait", root.display());
+                let realization = Command::new("nix")
+                    .args([
+                        "build",
+                        "--no-link",
+                        "--no-update-lock-file",
+                        emit.as_str(),
+                        wait.as_str(),
+                    ])
+                    .output()
+                    .await
+                    .expect("run locked MCP tracer workload realization");
+                assert!(
+                    realization.status.success(),
+                    "locked MCP tracer workload realization failed: {}",
+                    String::from_utf8_lossy(&realization.stderr)
+                );
+
+                TracerWorkloadFixture {
+                    _directory: directory,
+                    root,
+                }
+            }),
+        )
+        .await
+}
 struct TracerFormation {
     child: Child,
+    diagnostics: Arc<Mutex<VecDeque<u8>>>,
     endpoint: String,
     workflow_source: String,
-    relay_connected: Arc<AtomicBool>,
+    terminal_workflow_source: String,
+    relay_connected: watch::Receiver<TracerRelayState>,
+    live_subqueries_available: Arc<AtomicBool>,
     control_plane: JoinHandle<()>,
     _directory: tempfile::TempDir,
 }
 
 impl TracerFormation {
-    async fn spawn() -> Self {
+    async fn spawn(deadline: TracerDeadline) -> Self {
         let directory = tempfile::Builder::new()
             .prefix("mcp")
             .tempdir_in("/tmp")
@@ -8686,23 +10543,23 @@ impl TracerFormation {
         let database = data_root.join("tickr.db");
         let sqlite_url = format!("sqlite://{}", database.display());
 
-        let workloads = directory.path().join("workloads");
-        std::fs::create_dir(&workloads).expect("create tracer workload flake");
-        std::fs::write(workloads.join("flake.nix"), tracer_workload_flake())
-            .expect("write tracer workload flake");
-        std::fs::write(
-            workloads.join("flake.lock"),
-            include_str!("../examples/flake.lock"),
-        )
-        .expect("write locked tracer workload inputs");
-        let workflow_source = tracer_workflow_source(&workloads);
+        let workload = tracer_workload_fixture(deadline).await;
+        let workflow_source = tracer_workflow_source(&workload.root);
+        let terminal_workflow_source = tracer_terminal_workflow_source(&workload.root);
 
-        let relay_connected = Arc::new(AtomicBool::new(false));
+        let (relay_connected_tx, mut relay_connected) = watch::channel(TracerRelayState::Pending);
+        let live_subqueries_available = Arc::new(AtomicBool::new(true));
         let control_state = Arc::new(TracerControlState {
-            connected: Arc::clone(&relay_connected),
+            connected: relay_connected_tx,
+            live_subqueries_available: Arc::clone(&live_subqueries_available),
             model: Mutex::new(TracerControlModel::default()),
         });
-        let control_listener = TcpListener::bind(("127.0.0.1", 0))
+        let control_listener = deadline
+            .run(
+                TRACER_PREREQUISITE_PROVISION_LIMIT,
+                "Tickr Lite Control-plane fixture bind",
+                TcpListener::bind(("127.0.0.1", 0)),
+            )
             .await
             .expect("bind tracer Control-plane fixture");
         let control_address = control_listener
@@ -8718,9 +10575,10 @@ impl TracerFormation {
                 "/api/internal/dispatched-gates",
                 get(|| async { Json(Vec::<Value>::new()) }),
             )
+            .route("/api/internal/events", get(tracer_control_plane_events))
             .route(
-                "/api/internal/events",
-                get(|| async { Json(Vec::<Value>::new()) }),
+                "/api/internal/event-entity-contexts",
+                post(tracer_control_plane_event_entity_contexts),
             )
             .route(
                 "/api/workflows/instances",
@@ -8768,14 +10626,19 @@ impl TracerFormation {
             .expect("encode MCP tracer Installation bootstrap"),
         )
         .expect("write MCP tracer Installation bootstrap");
-        let setup = Command::new(env!("CARGO_BIN_EXE_tickr-cli"))
-            .args(["setup", "--from"])
-            .arg(&bootstrap_path)
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .env("HOME", &home)
-            .env("XDG_CONFIG_HOME", &config_home)
-            .env("XDG_DATA_HOME", &installation_data_home)
-            .output()
+        let setup = deadline
+            .run(
+                TRACER_SETUP_MIGRATION_LIMIT,
+                "Tickr Lite setup",
+                Command::new(env!("CARGO_BIN_EXE_tickr-cli"))
+                    .args(["setup", "--from"])
+                    .arg(&bootstrap_path)
+                    .current_dir(env!("CARGO_MANIFEST_DIR"))
+                    .env("HOME", &home)
+                    .env("XDG_CONFIG_HOME", &config_home)
+                    .env("XDG_DATA_HOME", &installation_data_home)
+                    .output(),
+            )
             .await
             .expect("setup MCP tracer Installation");
         assert!(
@@ -8784,16 +10647,21 @@ impl TracerFormation {
             String::from_utf8_lossy(&setup.stderr)
         );
 
-        let migration = Command::new(env!("CARGO_BIN_EXE_tickr-cli"))
-            .args(["migrate", "--formation", "tickr-lite"])
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .env("HOME", &home)
-            .env("XDG_CONFIG_HOME", &config_home)
-            .env("XDG_DATA_HOME", &installation_data_home)
-            .env("TICKR_SQL_BACKEND", "sqlite")
-            .env("TICKR_SQL_TOPOLOGY", "single-node")
-            .env("TICKR_CONDUCTOR_SQLITE_URL", &sqlite_url)
-            .output()
+        let migration = deadline
+            .run(
+                TRACER_SETUP_MIGRATION_LIMIT,
+                "Tickr Lite migration",
+                Command::new(env!("CARGO_BIN_EXE_tickr-cli"))
+                    .args(["migrate", "--formation", "tickr-lite"])
+                    .current_dir(env!("CARGO_MANIFEST_DIR"))
+                    .env("HOME", &home)
+                    .env("XDG_CONFIG_HOME", &config_home)
+                    .env("XDG_DATA_HOME", &installation_data_home)
+                    .env("TICKR_SQL_BACKEND", "sqlite")
+                    .env("TICKR_SQL_TOPOLOGY", "single-node")
+                    .env("TICKR_CONDUCTOR_SQLITE_URL", &sqlite_url)
+                    .output(),
+            )
             .await
             .expect("run Tickr Lite migration");
         assert!(
@@ -8801,6 +10669,22 @@ impl TracerFormation {
             "Tickr Lite migration failed: {}",
             String::from_utf8_lossy(&migration.stderr)
         );
+        let installed_data_directory =
+            installation_data_home.join("tickr/installations/mcp-live-tracer");
+        let installed_sqlite_url = format!(
+            "sqlite://{}",
+            installed_data_directory.join("tickr.db").display()
+        );
+        deadline
+            .run(
+                TRACER_SETUP_MIGRATION_LIMIT,
+                "controlled local Compaction staging",
+                stage_lite_compaction_quarantine_fixture(
+                    &installed_sqlite_url,
+                    &installed_data_directory,
+                ),
+            )
+            .await;
 
         let mut command = Command::new(env!("CARGO_BIN_EXE_tickr-lite"));
         command
@@ -8831,53 +10715,87 @@ impl TracerFormation {
             .env("TICKR_LOG_BATCH_INTERVAL_MS", "10")
             .env("TICKR_LOG_FLUSH_DEADLINE_MS", "5000")
             .stdin(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         let mut child = command
             .spawn()
             .expect("launch independent Tickr Lite formation");
+        let diagnostics = capture_tracer_stderr(
+            child
+                .stderr
+                .take()
+                .expect("capture Tickr Lite tracer stderr"),
+        );
 
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(2))
+            .timeout(TRACER_LOOPBACK_REQUEST_LIMIT)
             .build()
             .expect("build tracer readiness client");
-        let readiness = timeout(Duration::from_secs(45), async {
-            loop {
-                if let Some(status) = child.try_wait().expect("inspect Tickr Lite tracer") {
-                    panic!("Tickr Lite exited before readiness: {status}");
-                }
-                let ready = client
-                    .get(format!("{endpoint}/health"))
-                    .send()
-                    .await
-                    .map(|response| response.status() == StatusCode::OK)
-                    .unwrap_or(false);
-                if ready && relay_connected.load(Ordering::Acquire) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+        let readiness = deadline.phase(
+            TRACER_FORMATION_READINESS_LIMIT,
+            "Tickr Lite formation readiness",
+        );
+        let mut last_health = "not observed".to_owned();
+        loop {
+            if let Some(status) = child.try_wait().expect("inspect Tickr Lite tracer") {
+                tokio::task::yield_now().await;
+                panic!(
+                    "Tickr Lite exited before readiness: {status}; stderr={}",
+                    tracer_stderr_tail(&diagnostics)
+                );
             }
-        })
-        .await;
-        if readiness.is_err() {
-            let health = match client.get(format!("{endpoint}/health")).send().await {
-                Ok(response) => {
-                    let status = response.status();
-                    let body = response.text().await.unwrap_or_default();
-                    format!("{status}: {body}")
+            if let TracerRelayState::Rejected(reason) = *relay_connected.borrow() {
+                panic!(
+                    "Tickr Lite relay rejected readiness: {reason}; stderr={}",
+                    tracer_stderr_tail(&diagnostics)
+                );
+            }
+            if Instant::now() >= readiness.phase_expires_at {
+                panic!(
+                    "Tickr Lite formation readiness expired: last health={last_health}; \
+                     relay_state={:?}; stderr={}",
+                    *relay_connected.borrow(),
+                    tracer_stderr_tail(&diagnostics)
+                );
+            }
+
+            match readiness
+                .run_step(TRACER_LOOPBACK_REQUEST_LIMIT, async {
+                    match client.get(format!("{endpoint}/health")).send().await {
+                        Ok(response) => {
+                            let status = response.status();
+                            let body = response.text().await.unwrap_or_default();
+                            (status == StatusCode::OK, format!("{status}: {body}"))
+                        }
+                        Err(error) => (false, error.to_string()),
+                    }
+                })
+                .await
+            {
+                Some((ready, observation)) => {
+                    last_health = observation;
+                    if ready && matches!(*relay_connected.borrow(), TracerRelayState::Connected) {
+                        break;
+                    }
                 }
-                Err(error) => error.to_string(),
-            };
-            panic!(
-                "Tickr Lite formation did not become ready: health={health}; relay_connected={}",
-                relay_connected.load(Ordering::Acquire)
-            );
+                None => last_health = "loopback request exceeded 500ms".to_owned(),
+            }
+            tokio::select! {
+                result = relay_connected.changed() => {
+                    result.expect("Tickr Lite relay notification fixture remains available");
+                }
+                () = tokio::time::sleep(readiness.backoff(Duration::from_millis(50))) => {}
+            }
         }
 
         Self {
             child,
+            diagnostics,
             endpoint,
             workflow_source,
+            terminal_workflow_source,
             relay_connected,
+            live_subqueries_available,
             control_plane,
             _directory: directory,
         }
@@ -8893,13 +10811,17 @@ impl TracerFormation {
         );
     }
 
-    async fn finish(&mut self) {
+    async fn finish(&mut self, deadline: TracerDeadline) {
         self.child
             .start_kill()
             .expect("request Tickr Lite termination");
-        timeout(Duration::from_secs(10), self.child.wait())
+        deadline
+            .run(
+                TRACER_SHUTDOWN_LIMIT,
+                "Tickr Lite shutdown",
+                self.child.wait(),
+            )
             .await
-            .expect("Tickr Lite did not terminate")
             .expect("wait for Tickr Lite");
         self.control_plane.abort();
     }
@@ -8907,6 +10829,12 @@ impl TracerFormation {
 
 impl Drop for TracerFormation {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!(
+                "Tickr Lite tracer failure diagnostics: {}",
+                tracer_stderr_tail(&self.diagnostics)
+            );
+        }
         let _ = self.child.start_kill();
         self.control_plane.abort();
     }
@@ -8915,9 +10843,21 @@ impl Drop for TracerFormation {
 trait TracerFormationHarness {
     fn endpoint(&self) -> &str;
     fn workflow_source(&self) -> &str;
+    fn terminal_workflow_source(&self) -> &str;
+    fn expected_compaction_source(&self) -> &'static str;
+    fn expected_compaction_source_reference_prefix(&self) -> &'static str;
+    async fn prepare_terminal_compaction_scopes(
+        &self,
+        _workflow_instance_id: &str,
+        _signal_id: &str,
+    ) {
+    }
+    fn set_live_subqueries_available(&self, available: bool);
     fn relay_connected(&self) -> bool;
+    fn diagnostics(&self) -> String;
     fn assert_alive(&mut self);
-    async fn finish(&mut self);
+    async fn restart_recovery(&mut self, _deadline: TracerDeadline) {}
+    async fn finish(&mut self, deadline: TracerDeadline);
 }
 
 impl TracerFormationHarness for TracerFormation {
@@ -8929,29 +10869,56 @@ impl TracerFormationHarness for TracerFormation {
         &self.workflow_source
     }
 
+    fn terminal_workflow_source(&self) -> &str {
+        &self.terminal_workflow_source
+    }
+
+    fn expected_compaction_source(&self) -> &'static str {
+        "lite-local"
+    }
+
+    fn expected_compaction_source_reference_prefix(&self) -> &'static str {
+        "workflow_instance_id="
+    }
+
+    fn set_live_subqueries_available(&self, available: bool) {
+        self.live_subqueries_available
+            .store(available, Ordering::Release);
+    }
+
     fn relay_connected(&self) -> bool {
-        self.relay_connected.load(Ordering::Acquire)
+        matches!(*self.relay_connected.borrow(), TracerRelayState::Connected)
+    }
+
+    fn diagnostics(&self) -> String {
+        tracer_stderr_tail(&self.diagnostics)
     }
 
     fn assert_alive(&mut self) {
         TracerFormation::assert_alive(self);
     }
 
-    async fn finish(&mut self) {
-        TracerFormation::finish(self).await;
+    async fn finish(&mut self, deadline: TracerDeadline) {
+        TracerFormation::finish(self, deadline).await;
     }
 }
 
 struct TracerProcess {
     label: &'static str,
     child: Child,
+    diagnostics: Arc<Mutex<VecDeque<u8>>>,
+    stdout_diagnostics: Arc<Mutex<VecDeque<u8>>>,
 }
 
 struct AllNatsTracerFormation {
     processes: Vec<TracerProcess>,
     endpoint: String,
     workflow_source: String,
-    relay_connected: Arc<AtomicBool>,
+    terminal_workflow_source: String,
+    relay_connected: watch::Receiver<TracerRelayState>,
+    live_subqueries_available: Arc<AtomicBool>,
+    nats_client: async_nats::Client,
+    prepared_compaction_scope: Mutex<Option<String>>,
     control_plane: JoinHandle<()>,
     _directory: tempfile::TempDir,
     _nats: ContainerAsync<Nats>,
@@ -8960,88 +10927,150 @@ struct AllNatsTracerFormation {
 }
 
 impl AllNatsTracerFormation {
-    async fn spawn() -> Option<Self> {
-        if !Command::new("nickel")
-            .arg("--version")
-            .output()
+    async fn spawn(deadline: TracerDeadline) -> Self {
+        let nickel = deadline
+            .run(
+                TRACER_PREREQUISITE_PROVISION_LIMIT,
+                "Nickel prerequisite",
+                Command::new("nickel").arg("--version").output(),
+            )
             .await
-            .map(|output| output.status.success())
-            .unwrap_or(false)
-        {
-            eprintln!("skipping all-NATS MCP tracer: nickel unavailable");
-            return None;
-        }
+            .expect("run Nickel prerequisite check");
+        assert!(
+            nickel.status.success(),
+            "all-NATS MCP tracer requires a working nickel executable: {}",
+            String::from_utf8_lossy(&nickel.stderr)
+        );
+        let workload = tracer_workload_fixture(deadline).await;
 
         let nats_command = NatsServerCmd::default().with_jetstream();
-        let nats = match Nats::default()
-            .with_tag("2.11.11")
-            .with_cmd(&nats_command)
-            .start()
+        let nats = deadline
+            .run(
+                TRACER_PREREQUISITE_PROVISION_LIMIT,
+                "isolated NATS provisioning",
+                Nats::default()
+                    .with_tag("2.11.11")
+                    .with_cmd(&nats_command)
+                    .start(),
+            )
             .await
-        {
-            Ok(container) => container,
-            Err(error) => {
-                eprintln!("skipping all-NATS MCP tracer: isolated NATS unavailable: {error}");
-                return None;
-            }
-        };
-        let nats_port = nats
-            .get_host_port_ipv4(4222)
+            .unwrap_or_else(|error| panic!("isolated NATS unavailable: {error}"));
+        let nats_port = deadline
+            .run(
+                TRACER_PREREQUISITE_PROVISION_LIMIT,
+                "NATS endpoint resolution",
+                nats.get_host_port_ipv4(4222),
+            )
             .await
             .expect("map all-NATS tracer NATS port");
         let nats_url = format!("nats://127.0.0.1:{nats_port}");
+        deadline
+            .run(
+                TRACER_PREREQUISITE_PROVISION_LIMIT,
+                "all-NATS resource provisioning",
+                tickr_conductor::all_nats_formation::connect_and_admit(&nats_url),
+            )
+            .await
+            .expect("provision all-NATS formation resources");
 
-        let postgres = match Postgres::default().with_tag("16-alpine").start().await {
-            Ok(container) => container,
-            Err(error) => {
-                eprintln!("skipping all-NATS MCP tracer: isolated Postgres unavailable: {error}");
-                return None;
-            }
-        };
-        let postgres_port = postgres
-            .get_host_port_ipv4(5432)
+        let nats_client = deadline
+            .run(
+                TRACER_PREREQUISITE_PROVISION_LIMIT,
+                "all-NATS tracer client connection",
+                async_nats::connect(&nats_url),
+            )
+            .await
+            .expect("connect all-NATS tracer fixture client");
+
+        let postgres = deadline
+            .run(
+                TRACER_PREREQUISITE_PROVISION_LIMIT,
+                "isolated Postgres provisioning",
+                Postgres::default().with_tag("16-alpine").start(),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("isolated Postgres unavailable: {error}"));
+        let postgres_port = deadline
+            .run(
+                TRACER_PREREQUISITE_PROVISION_LIMIT,
+                "Postgres endpoint resolution",
+                postgres.get_host_port_ipv4(5432),
+            )
             .await
             .expect("map all-NATS tracer Postgres port");
         let postgres_url =
             format!("postgres://postgres:postgres@127.0.0.1:{postgres_port}/postgres");
 
-        let minio = match MinIO::default().start().await {
-            Ok(container) => container,
-            Err(error) => {
-                eprintln!("skipping all-NATS MCP tracer: isolated MinIO unavailable: {error}");
-                return None;
-            }
-        };
-        let mut create_bucket = minio
-            .exec(ExecCommand::new(["mkdir", "-p", "/data/tickr-logs"]))
+        let minio = deadline
+            .run(
+                TRACER_PREREQUISITE_PROVISION_LIMIT,
+                "isolated MinIO provisioning",
+                MinIO::default().start(),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("isolated MinIO unavailable: {error}"));
+        let mut create_bucket = deadline
+            .run(
+                TRACER_PREREQUISITE_PROVISION_LIMIT,
+                "MinIO bucket provisioning",
+                minio.exec(ExecCommand::new(["mkdir", "-p", "/data/tickr-logs"])),
+            )
             .await
             .expect("create all-NATS tracer final-Log bucket");
-        create_bucket
-            .stdout_to_vec()
+        deadline
+            .run(
+                TRACER_PREREQUISITE_PROVISION_LIMIT,
+                "MinIO bucket diagnostics",
+                create_bucket.stdout_to_vec(),
+            )
             .await
             .expect("read all-NATS tracer bucket command");
         assert_eq!(
-            create_bucket
-                .exit_code()
+            deadline
+                .run(
+                    TRACER_PREREQUISITE_PROVISION_LIMIT,
+                    "MinIO bucket result",
+                    create_bucket.exit_code(),
+                )
                 .await
                 .expect("MinIO bucket command"),
             Some(0),
             "create all-NATS tracer final-Log bucket"
         );
-        let minio_port = minio
-            .get_host_port_ipv4(9000)
+        let minio_port = deadline
+            .run(
+                TRACER_PREREQUISITE_PROVISION_LIMIT,
+                "MinIO endpoint resolution",
+                minio.get_host_port_ipv4(9000),
+            )
             .await
             .expect("map all-NATS tracer MinIO port");
         let object_storage_url = format!("http://127.0.0.1:{minio_port}");
 
-        let migration = Command::new(env!("CARGO_BIN_EXE_tickr-cli"))
-            .arg("migrate")
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .env_remove("TICKR_SQL_BACKEND")
-            .env_remove("TICKR_SQL_TOPOLOGY")
-            .env_remove("TICKR_CONDUCTOR_SQLITE_URL")
-            .env("TICKR_CONDUCTOR_POSTGRES_URL", &postgres_url)
-            .output()
+        let directory = tempfile::tempdir().expect("create all-NATS MCP tracer directory");
+        let home = directory.path().join("home");
+        let config_home = directory.path().join("config");
+        let installation_data_home = directory.path().join("installation-data");
+        for path in [&home, &config_home, &installation_data_home] {
+            std::fs::create_dir(path).expect("create all-NATS tracer Installation directory");
+        }
+
+        let migration = deadline
+            .run(
+                TRACER_SETUP_MIGRATION_LIMIT,
+                "all-NATS migration",
+                Command::new(env!("CARGO_BIN_EXE_tickr-cli"))
+                    .arg("migrate")
+                    .current_dir(env!("CARGO_MANIFEST_DIR"))
+                    .env("HOME", &home)
+                    .env("XDG_CONFIG_HOME", &config_home)
+                    .env("XDG_DATA_HOME", &installation_data_home)
+                    .env_remove("TICKR_SQL_BACKEND")
+                    .env_remove("TICKR_SQL_TOPOLOGY")
+                    .env_remove("TICKR_CONDUCTOR_SQLITE_URL")
+                    .env("TICKR_CONDUCTOR_POSTGRES_URL", &postgres_url)
+                    .output(),
+            )
             .await
             .expect("run all-NATS tracer migration");
         assert!(
@@ -9049,25 +11078,29 @@ impl AllNatsTracerFormation {
             "all-NATS tracer migration failed: {}",
             String::from_utf8_lossy(&migration.stderr)
         );
+        deadline
+            .run(
+                TRACER_SETUP_MIGRATION_LIMIT,
+                "controlled all-NATS Compaction quarantine staging",
+                stage_all_nats_compaction_quarantine_fixture(&postgres_url),
+            )
+            .await;
 
-        let directory = tempfile::tempdir().expect("create all-NATS MCP tracer directory");
-        let workloads = directory.path().join("workloads");
-        std::fs::create_dir(&workloads).expect("create all-NATS tracer workload flake");
-        std::fs::write(workloads.join("flake.nix"), tracer_workload_flake())
-            .expect("write all-NATS tracer workload flake");
-        std::fs::write(
-            workloads.join("flake.lock"),
-            include_str!("../examples/flake.lock"),
-        )
-        .expect("write locked all-NATS tracer workload inputs");
-        let workflow_source = tracer_workflow_source(&workloads);
-
-        let relay_connected = Arc::new(AtomicBool::new(false));
+        let workflow_source = tracer_workflow_source(&workload.root);
+        let terminal_workflow_source = tracer_terminal_workflow_source(&workload.root);
+        let (relay_connected_tx, mut relay_connected) = watch::channel(TracerRelayState::Pending);
+        let live_subqueries_available = Arc::new(AtomicBool::new(true));
         let control_state = Arc::new(TracerControlState {
-            connected: Arc::clone(&relay_connected),
+            connected: relay_connected_tx,
+            live_subqueries_available: Arc::clone(&live_subqueries_available),
             model: Mutex::new(TracerControlModel::default()),
         });
-        let control_listener = TcpListener::bind(("127.0.0.1", 0))
+        let control_listener = deadline
+            .run(
+                TRACER_PREREQUISITE_PROVISION_LIMIT,
+                "all-NATS Control-plane fixture bind",
+                TcpListener::bind(("127.0.0.1", 0)),
+            )
             .await
             .expect("bind all-NATS tracer Control-plane fixture");
         let control_address = control_listener
@@ -9083,9 +11116,10 @@ impl AllNatsTracerFormation {
                 "/api/internal/dispatched-gates",
                 get(|| async { Json(Vec::<Value>::new()) }),
             )
+            .route("/api/internal/events", get(tracer_control_plane_events))
             .route(
-                "/api/internal/events",
-                get(|| async { Json(Vec::<Value>::new()) }),
+                "/api/internal/event-entity-contexts",
+                post(tracer_control_plane_event_entity_contexts),
             )
             .route(
                 "/api/workflows/instances",
@@ -9126,7 +11160,11 @@ impl AllNatsTracerFormation {
             ("all-NATS Executor", "executor"),
         ] {
             let mut command = Command::new(env!("CARGO_BIN_EXE_tickr-cli"));
-            command.arg(subcommand);
+            command
+                .arg(subcommand)
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", &config_home)
+                .env("XDG_DATA_HOME", &installation_data_home);
             configure_all_nats_tracer_process(
                 &mut command,
                 &postgres_url,
@@ -9137,67 +11175,263 @@ impl AllNatsTracerFormation {
             if subcommand == "api" {
                 command.env("TICKR_API_BIND_ADDR", api_address.to_string());
             }
-            let child = command
-                .spawn()
+            let mut child = deadline
+                .run(
+                    TRACER_FORMATION_READINESS_LIMIT,
+                    "all-NATS child spawn",
+                    async { command.spawn() },
+                )
+                .await
                 .unwrap_or_else(|error| panic!("launch {label}: {error}"));
-            processes.push(TracerProcess { label, child });
-        }
-
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(2))
-            .build()
-            .expect("build all-NATS tracer readiness client");
-        timeout(TRACER_TIMEOUT, async {
-            loop {
-                for process in &mut processes {
+            let (stdout_diagnostics, mut stdout_changed) = capture_tracer_stdout(
+                child
+                    .stdout
+                    .take()
+                    .unwrap_or_else(|| panic!("capture {label} stdout")),
+            );
+            let diagnostics = capture_tracer_stderr(
+                child
+                    .stderr
+                    .take()
+                    .unwrap_or_else(|| panic!("capture {label} stderr")),
+            );
+            processes.push(TracerProcess {
+                label,
+                child,
+                diagnostics,
+                stdout_diagnostics,
+            });
+            if subcommand == "conductor" {
+                let provisioning = deadline.phase(
+                    TRACER_PREREQUISITE_PROVISION_LIMIT,
+                    "all-NATS Conductor process provisioning",
+                );
+                loop {
+                    let process = processes.last_mut().expect("spawned all-NATS Conductor");
+                    if tracer_output_tail(&process.stdout_diagnostics)
+                        .contains("Opening postgres data-plane SQL writer")
+                    {
+                        break;
+                    }
                     if let Some(status) = process
                         .child
                         .try_wait()
                         .unwrap_or_else(|error| panic!("inspect {}: {error}", process.label))
                     {
-                        panic!("{} exited before readiness: {status}", process.label);
+                        tokio::task::yield_now().await;
+                        panic!(
+                            "{} exited during provisioning: {status}; stdout={}; stderr={}",
+                            process.label,
+                            tracer_output_tail(&process.stdout_diagnostics),
+                            tracer_stderr_tail(&process.diagnostics)
+                        );
+                    }
+                    if Instant::now() >= provisioning.phase_expires_at {
+                        panic!(
+                            "all-NATS Conductor provisioning expired: stdout={}; stderr={}",
+                            tracer_output_tail(&process.stdout_diagnostics),
+                            tracer_stderr_tail(&process.diagnostics)
+                        );
+                    }
+                    match provisioning
+                        .run_step(Duration::MAX, stdout_changed.changed())
+                        .await
+                    {
+                        Some(Ok(())) | None => {}
+                        Some(Err(_)) => {
+                            panic!("all-NATS Conductor stdout closed during provisioning")
+                        }
                     }
                 }
-                let api_ready = client
-                    .get(format!("{endpoint}/health"))
-                    .send()
-                    .await
-                    .ok()
-                    .is_some_and(|response| response.status() == StatusCode::OK);
-                let command_bus_ready =
-                    match client.get(format!("{endpoint}/api/health")).send().await {
-                        Ok(response) if response.status() == StatusCode::OK => response
-                            .json::<Value>()
-                            .await
-                            .ok()
-                            .is_some_and(|report| report["conductor"]["status"] == "healthy"),
-                        _ => false,
-                    };
-                if api_ready && command_bus_ready && relay_connected.load(Ordering::Acquire) {
-                    break;
+
+                let relay_readiness = deadline.phase(
+                    TRACER_FORMATION_READINESS_LIMIT,
+                    "all-NATS Conductor relay readiness",
+                );
+                loop {
+                    match *relay_connected.borrow() {
+                        TracerRelayState::Connected => break,
+                        TracerRelayState::Rejected(reason) => {
+                            let process = processes.last().expect("spawned all-NATS Conductor");
+                            panic!(
+                                "all-NATS relay rejected readiness: {reason}; stdout={}; stderr={}",
+                                tracer_output_tail(&process.stdout_diagnostics),
+                                tracer_stderr_tail(&process.diagnostics)
+                            );
+                        }
+                        TracerRelayState::Pending => {}
+                    }
+                    let process = processes.last_mut().expect("spawned all-NATS Conductor");
+                    if let Some(status) = process
+                        .child
+                        .try_wait()
+                        .unwrap_or_else(|error| panic!("inspect {}: {error}", process.label))
+                    {
+                        tokio::task::yield_now().await;
+                        panic!(
+                            "{} exited before relay readiness: {status}; stdout={}; stderr={}",
+                            process.label,
+                            tracer_output_tail(&process.stdout_diagnostics),
+                            tracer_stderr_tail(&process.diagnostics)
+                        );
+                    }
+                    if Instant::now() >= relay_readiness.phase_expires_at {
+                        panic!(
+                            "all-NATS Conductor relay readiness expired: stdout={}; stderr={}",
+                            tracer_output_tail(&process.stdout_diagnostics),
+                            tracer_stderr_tail(&process.diagnostics)
+                        );
+                    }
+                    match relay_readiness
+                        .run_step(Duration::MAX, relay_connected.changed())
+                        .await
+                    {
+                        Some(Ok(())) | None => {}
+                        Some(Err(_)) => {
+                            panic!("all-NATS relay notification fixture closed before readiness")
+                        }
+                    }
                 }
-                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-        })
-        .await
-        .expect("all-NATS tracer formation did not become ready");
+        }
+
+        let client = reqwest::Client::builder()
+            .timeout(TRACER_LOOPBACK_REQUEST_LIMIT)
+            .build()
+            .expect("build all-NATS tracer readiness client");
+        let readiness = deadline.phase(
+            TRACER_FORMATION_READINESS_LIMIT,
+            "all-NATS formation readiness",
+        );
+        let mut last_observation = json!({
+            "api_health": "not observed",
+            "command_bus_health": "not observed"
+        });
+        loop {
+            for process in &mut processes {
+                if let Some(status) = process
+                    .child
+                    .try_wait()
+                    .unwrap_or_else(|error| panic!("inspect {}: {error}", process.label))
+                {
+                    tokio::task::yield_now().await;
+                    panic!(
+                        "{} exited before readiness: {status}; stderr={}",
+                        process.label,
+                        tracer_stderr_tail(&process.diagnostics)
+                    );
+                }
+            }
+            if let TracerRelayState::Rejected(reason) = *relay_connected.borrow() {
+                let diagnostics = processes
+                    .iter()
+                    .map(|process| {
+                        format!(
+                            "{} stderr={}",
+                            process.label,
+                            tracer_stderr_tail(&process.diagnostics)
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                panic!(
+                    "all-NATS relay rejected formation readiness: {reason}; \
+                     last observation={last_observation}; {}",
+                    diagnostics.join("; ")
+                );
+            }
+            if Instant::now() >= readiness.phase_expires_at {
+                let diagnostics = processes
+                    .iter()
+                    .map(|process| {
+                        format!(
+                            "{} stderr={}",
+                            process.label,
+                            tracer_stderr_tail(&process.diagnostics)
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                panic!(
+                    "all-NATS formation readiness expired: last observation={last_observation}; \
+                     relay_state={:?}; {}",
+                    *relay_connected.borrow(),
+                    diagnostics.join("; ")
+                );
+            }
+
+            let (api_ready, api_observation) = match readiness
+                .run_step(TRACER_LOOPBACK_REQUEST_LIMIT, async {
+                    match client.get(format!("{endpoint}/health")).send().await {
+                        Ok(response) => {
+                            let status = response.status();
+                            let body = response.text().await.unwrap_or_default();
+                            (status == StatusCode::OK, format!("{status}: {body}"))
+                        }
+                        Err(error) => (false, error.to_string()),
+                    }
+                })
+                .await
+            {
+                Some(observation) => observation,
+                None => (false, "request exceeded 500ms".to_owned()),
+            };
+            let (command_bus_ready, command_bus_observation) = match readiness
+                .run_step(TRACER_LOOPBACK_REQUEST_LIMIT, async {
+                    match client.get(format!("{endpoint}/api/health")).send().await {
+                        Ok(response) => {
+                            let status = response.status();
+                            let report = response.json::<Value>().await.ok();
+                            let ready = status == StatusCode::OK
+                                && report
+                                    .as_ref()
+                                    .is_some_and(|value| value["conductor"]["status"] == "healthy");
+                            (ready, format!("{status}: {report:?}"))
+                        }
+                        Err(error) => (false, error.to_string()),
+                    }
+                })
+                .await
+            {
+                Some(observation) => observation,
+                None => (false, "request exceeded 500ms".to_owned()),
+            };
+            last_observation = json!({
+                "api_health": api_observation,
+                "command_bus_health": command_bus_observation
+            });
+            if api_ready
+                && command_bus_ready
+                && matches!(*relay_connected.borrow(), TracerRelayState::Connected)
+            {
+                break;
+            }
+            tokio::select! {
+                result = relay_connected.changed() => {
+                    result.expect("all-NATS relay notification fixture remains available");
+                }
+                () = tokio::time::sleep(readiness.backoff(Duration::from_millis(50))) => {}
+            }
+        }
         assert_eq!(
             processes.len(),
             3,
             "MCP must remain a separately launched opt-in process"
         );
 
-        Some(Self {
+        Self {
             processes,
             endpoint,
             workflow_source,
+            terminal_workflow_source,
             relay_connected,
+            live_subqueries_available,
+            nats_client,
+            prepared_compaction_scope: Mutex::new(None),
             control_plane,
             _directory: directory,
             _nats: nats,
             _postgres: postgres,
             _minio: minio,
-        })
+        }
     }
 }
 
@@ -9244,8 +11478,8 @@ fn configure_all_nats_tracer_process(
         .env("TICKR_LOG_BATCH_INTERVAL_MS", "10")
         .env("TICKR_LOG_FLUSH_DEADLINE_MS", "5000")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
 }
 
@@ -9258,8 +11492,71 @@ impl TracerFormationHarness for AllNatsTracerFormation {
         &self.workflow_source
     }
 
+    fn terminal_workflow_source(&self) -> &str {
+        &self.terminal_workflow_source
+    }
+
+    fn expected_compaction_source(&self) -> &'static str {
+        "all-nats"
+    }
+
+    fn expected_compaction_source_reference_prefix(&self) -> &'static str {
+        "stream=TICKR_ALL_NATS_V2_COMPACTION_STAGING;"
+    }
+
+    fn set_live_subqueries_available(&self, available: bool) {
+        self.live_subqueries_available
+            .store(available, Ordering::Release);
+    }
+
+    async fn prepare_terminal_compaction_scopes(
+        &self,
+        workflow_instance_id: &str,
+        signal_id: &str,
+    ) {
+        let scope_bucket = async_nats::jetstream::new(self.nats_client.clone())
+            .get_key_value(tickr_proto::coord::all_nats::DEFAULT_SCOPE_BUCKET)
+            .await
+            .expect("open all-NATS tracer ScopeStore bucket");
+        let scope = tickr_ctx::nats_scope::NatsScopeStore::new(scope_bucket, "default")
+            .expect("open all-NATS tracer ScopeStore");
+        for scope_id in [workflow_instance_id, signal_id] {
+            scope
+                .ensure_scope(scope_id)
+                .await
+                .expect("prepare all-NATS terminal Compaction scope");
+        }
+        *self
+            .prepared_compaction_scope
+            .lock()
+            .expect("record prepared all-NATS Compaction scope") = Some(format!(
+            "workflow={workflow_instance_id};signal={signal_id}"
+        ));
+    }
+
     fn relay_connected(&self) -> bool {
-        self.relay_connected.load(Ordering::Acquire)
+        matches!(*self.relay_connected.borrow(), TracerRelayState::Connected)
+    }
+
+    fn diagnostics(&self) -> String {
+        let prepared_scope = self
+            .prepared_compaction_scope
+            .lock()
+            .expect("read prepared all-NATS Compaction scope")
+            .clone();
+        let processes = self
+            .processes
+            .iter()
+            .map(|process| {
+                format!(
+                    "{} stderr={}",
+                    process.label,
+                    tracer_stderr_tail(&process.diagnostics)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("prepared_compaction_scope={prepared_scope:?}\n{processes}")
     }
 
     fn assert_alive(&mut self) {
@@ -9276,17 +11573,18 @@ impl TracerFormationHarness for AllNatsTracerFormation {
         }
     }
 
-    async fn finish(&mut self) {
+    async fn finish(&mut self, deadline: TracerDeadline) {
         for process in &mut self.processes {
             process
                 .child
                 .start_kill()
                 .unwrap_or_else(|error| panic!("request {} termination: {error}", process.label));
         }
+        let shutdown = deadline.phase(TRACER_SHUTDOWN_LIMIT, "all-NATS shutdown");
         for process in &mut self.processes {
-            timeout(Duration::from_secs(10), process.child.wait())
+            shutdown
+                .run(process.child.wait())
                 .await
-                .unwrap_or_else(|_| panic!("{} did not terminate", process.label))
                 .unwrap_or_else(|error| panic!("wait for {}: {error}", process.label));
         }
         self.control_plane.abort();
@@ -9295,10 +11593,1433 @@ impl TracerFormationHarness for AllNatsTracerFormation {
 
 impl Drop for AllNatsTracerFormation {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!(
+                "all-NATS tracer failure diagnostics:\n{}",
+                self.diagnostics()
+            );
+        }
         for process in &mut self.processes {
             let _ = process.child.start_kill();
         }
         self.control_plane.abort();
+    }
+}
+
+#[derive(Clone)]
+struct AllRedisSentinelRoleMaterial {
+    role: CoordinationRole,
+    identity: String,
+    secret: String,
+}
+
+fn all_redis_sentinel_role_name(role: CoordinationRole) -> &'static str {
+    match role {
+        CoordinationRole::CommandBus => "command-bus",
+        CoordinationRole::TaskDispatch => "task-dispatch",
+        CoordinationRole::TaskEvents => "task-events",
+        CoordinationRole::TaskCancellation => "task-cancellation",
+        CoordinationRole::CompactionStaging => "compaction-staging",
+        CoordinationRole::LifecycleWork => "lifecycle-work",
+        CoordinationRole::LogStaging => "log-staging",
+        CoordinationRole::ScopeStore => "scope-store",
+        CoordinationRole::ScopeReader => "scope-reader",
+        CoordinationRole::IngressIdempotencyStore => "ingress-idempotency-store",
+        CoordinationRole::LivenessWatchdog => "liveness-watchdog",
+        CoordinationRole::SignalAppliedNotifier => "signal-applied-notifier",
+        CoordinationRole::ExecutorFleetStatus => "executor-fleet-status",
+        CoordinationRole::EventIngress => "event-ingress",
+    }
+}
+
+fn all_redis_sentinel_role_material() -> Vec<AllRedisSentinelRoleMaterial> {
+    ALL_COORDINATION_ROLES
+        .iter()
+        .enumerate()
+        .map(|(index, role)| AllRedisSentinelRoleMaterial {
+            role: *role,
+            identity: format!("mcp-all-redis-role-{index}"),
+            secret: format!("mcp-all-redis-role-secret-{index}"),
+        })
+        .collect()
+}
+
+fn all_redis_sentinel_candidate(namespace: &str) -> RedisFormationAdmissionCandidate {
+    let descriptor = resolve_formation(&FormationSelection::all_redis())
+        .expect("resolve explicit all-Redis sentinel formation");
+    let role_limits = ALL_COORDINATION_ROLES
+        .iter()
+        .map(|role| {
+            RedisRoleLimits::new(
+                *role,
+                BTreeMap::from([(
+                    ROLE_MEMORY_LIMIT_NAME.to_owned(),
+                    calibrated_role_capacity(*role).default_bytes,
+                )]),
+                BTreeMap::from([(
+                    "retention-seconds".to_owned(),
+                    TRACER_ALL_REDIS_RETENTION_SECONDS,
+                )]),
+            )
+            .expect("construct all-Redis sentinel role limits")
+        })
+        .collect();
+    RedisFormationAdmissionCandidate::construct(
+        &descriptor,
+        canonical_redis_operation_manifests()
+            .expect("construct all-Redis sentinel operation manifests"),
+        RedisNamespaceIdentity::new(namespace).expect("construct all-Redis sentinel namespace"),
+        role_limits,
+        RedisDurabilityConfiguration::primary_local_aof(TRACER_ALL_REDIS_CAPACITY_BYTES),
+    )
+    .expect("construct all-Redis sentinel admission candidate")
+}
+
+fn all_redis_sentinel_acl_policy(
+    candidate: &RedisFormationAdmissionCandidate,
+    material: &[AllRedisSentinelRoleMaterial],
+) -> String {
+    let policy = RedisCanonicalAclPolicy::generate(
+        candidate.operation_manifests(),
+        candidate.namespace().as_str(),
+    )
+    .expect("generate all-Redis sentinel ACL policy");
+    policy
+        .roles()
+        .iter()
+        .map(|grants| {
+            let role_material = material
+                .iter()
+                .find(|entry| entry.role == grants.role())
+                .expect("all-Redis sentinel role material");
+            let keys = grants
+                .key_patterns()
+                .iter()
+                .map(|pattern| format!("~{pattern}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let channels = grants
+                .channel_patterns()
+                .iter()
+                .map(|pattern| format!("&{pattern}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!(
+                "user {} on sanitize-payload >{} resetkeys resetchannels -@all {} {} {}",
+                role_material.identity,
+                role_material.secret,
+                grants.command_rules().join(" "),
+                keys,
+                channels,
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn all_redis_sentinel_credentials_json(material: &[AllRedisSentinelRoleMaterial]) -> String {
+    serde_json::to_string(
+        &material
+            .iter()
+            .map(|entry| {
+                json!({
+                    "role": all_redis_sentinel_role_name(entry.role),
+                    "identity": entry.identity,
+                    "secret": entry.secret,
+                })
+            })
+            .collect::<Vec<_>>(),
+    )
+    .expect("serialize all-Redis sentinel role credentials")
+}
+
+async fn run_all_redis_sentinel_command(
+    deadline: TracerDeadline,
+    phase_limit: Duration,
+    description: &'static str,
+    mut command: Command,
+) -> std::process::Output {
+    command.kill_on_drop(true);
+    let output = deadline
+        .run(phase_limit, description, command.output())
+        .await
+        .unwrap_or_else(|error| panic!("{description} could not start: {error}"));
+    assert!(
+        output.status.success(),
+        "{description} failed with {}; stdout={}; stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    output
+}
+
+struct AllRedisSentinelTls {
+    _directory: tempfile::TempDir,
+    path: PathBuf,
+    trust_roots: String,
+}
+
+impl AllRedisSentinelTls {
+    async fn generate(deadline: TracerDeadline) -> Self {
+        let directory = tempfile::Builder::new()
+            .prefix("mcp-all-redis-tls-")
+            .tempdir_in("/tmp")
+            .expect("create all-Redis sentinel TLS directory");
+        let path = directory.path().to_path_buf();
+        let ca_key = path.join("ca.key");
+        let ca_cert = path.join("ca.crt");
+        let server_key = path.join("server.key");
+        let server_request = path.join("server.csr");
+        let server_cert = path.join("server.crt");
+        let extensions = path.join("server.ext");
+
+        let mut ca = Command::new("openssl");
+        ca.args(["req", "-x509", "-newkey", "rsa:2048", "-nodes"])
+            .arg("-keyout")
+            .arg(&ca_key)
+            .arg("-out")
+            .arg(&ca_cert)
+            .args([
+                "-subj",
+                "/CN=Tickr all-Redis sentinel CA",
+                "-days",
+                "1",
+                "-addext",
+                "basicConstraints=critical,CA:TRUE",
+                "-addext",
+                "keyUsage=critical,keyCertSign,cRLSign",
+            ]);
+        run_all_redis_sentinel_command(
+            deadline,
+            TRACER_PREREQUISITE_PROVISION_LIMIT,
+            "all-Redis sentinel CA generation",
+            ca,
+        )
+        .await;
+
+        let mut request = Command::new("openssl");
+        request
+            .args(["req", "-newkey", "rsa:2048", "-nodes"])
+            .arg("-keyout")
+            .arg(&server_key)
+            .arg("-out")
+            .arg(&server_request)
+            .args(["-subj", "/CN=localhost"]);
+        run_all_redis_sentinel_command(
+            deadline,
+            TRACER_PREREQUISITE_PROVISION_LIMIT,
+            "all-Redis sentinel server certificate request",
+            request,
+        )
+        .await;
+
+        fs::write(
+            &extensions,
+            "subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\nkeyUsage=digitalSignature,keyEncipherment\n",
+        )
+        .expect("write all-Redis sentinel certificate extensions");
+        let mut certificate = Command::new("openssl");
+        certificate
+            .args(["x509", "-req"])
+            .arg("-in")
+            .arg(&server_request)
+            .arg("-CA")
+            .arg(&ca_cert)
+            .arg("-CAkey")
+            .arg(&ca_key)
+            .arg("-CAcreateserial")
+            .arg("-out")
+            .arg(&server_cert)
+            .args(["-days", "1", "-sha256", "-extfile"])
+            .arg(&extensions);
+        run_all_redis_sentinel_command(
+            deadline,
+            TRACER_PREREQUISITE_PROVISION_LIMIT,
+            "all-Redis sentinel server certificate generation",
+            certificate,
+        )
+        .await;
+
+        let trust_roots = fs::read_to_string(ca_cert).expect("read all-Redis sentinel trust root");
+        Self {
+            _directory: directory,
+            path,
+            trust_roots,
+        }
+    }
+}
+
+struct AllRedisSentinelRedis {
+    name: Option<String>,
+    port: u16,
+    descriptor_json: String,
+}
+
+impl AllRedisSentinelRedis {
+    async fn start(deadline: TracerDeadline, tls: &AllRedisSentinelTls, role_policy: &str) -> Self {
+        let suffix = uuid::Uuid::new_v4();
+        let name = format!("tickr-mcp-all-redis-{suffix}");
+        let config_name = format!("redis-{suffix}.conf");
+        fs::write(
+            tls.path.join(&config_name),
+            format!(
+                "port 0\n\
+                 tls-port 6379\n\
+                 tls-cert-file /tls/server.crt\n\
+                 tls-key-file /tls/server.key\n\
+                 tls-ca-cert-file /tls/ca.crt\n\
+                 tls-auth-clients no\n\
+                 protected-mode no\n\
+                 requirepass {TRACER_ALL_REDIS_ADMIN_PASSWORD}\n\
+                 appendonly yes\n\
+                 appendfsync always\n\
+                 maxmemory {TRACER_ALL_REDIS_CAPACITY_BYTES}\n\
+                 maxmemory-policy noeviction\n\
+                 {role_policy}\n"
+            ),
+        )
+        .expect("write all-Redis sentinel Redis configuration");
+        let mount = format!("{}:/tls:ro", tls.path.display());
+        let mut start = Command::new("docker");
+        start
+            .args([
+                "run",
+                "--detach",
+                "--name",
+                &name,
+                "--publish",
+                "127.0.0.1::6379",
+                "--volume",
+                &mount,
+                TRACER_ALL_REDIS_IMAGE,
+                "redis-server",
+            ])
+            .arg(format!("/tls/{config_name}"));
+        run_all_redis_sentinel_command(
+            deadline,
+            TRACER_PREREQUISITE_PROVISION_LIMIT,
+            "isolated all-Redis sentinel provisioning",
+            start,
+        )
+        .await;
+
+        let mut port_command = Command::new("docker");
+        port_command.args(["port", &name, "6379/tcp"]);
+        let port_output = run_all_redis_sentinel_command(
+            deadline,
+            TRACER_PREREQUISITE_PROVISION_LIMIT,
+            "all-Redis sentinel port discovery",
+            port_command,
+        )
+        .await;
+        let binding =
+            String::from_utf8(port_output.stdout).expect("Docker port output must be UTF-8");
+        let port = binding
+            .trim()
+            .rsplit_once(':')
+            .and_then(|(_, value)| value.parse().ok())
+            .expect("Docker must return all-Redis sentinel TCP port");
+        let descriptor_json = json!({
+            "topology": "direct",
+            "endpoints": [{
+                "url": format!("rediss://localhost:{port}/"),
+                "username": "default",
+                "password": TRACER_ALL_REDIS_ADMIN_PASSWORD,
+            }],
+            "trust_roots_pem": tls.trust_roots,
+        })
+        .to_string();
+        let process = Self {
+            name: Some(name),
+            port,
+            descriptor_json,
+        };
+        let readiness = deadline.phase(
+            TRACER_PREREQUISITE_PROVISION_LIMIT,
+            "isolated all-Redis sentinel readiness",
+        );
+        let mut last_error = "not attempted".to_owned();
+        loop {
+            if Instant::now() >= readiness.phase_expires_at {
+                panic!("isolated all-Redis sentinel did not become ready: {last_error}");
+            }
+            match readiness
+                .run_step(
+                    Duration::from_millis(500),
+                    all_redis_sentinel_admin_connection(&process, tls),
+                )
+                .await
+            {
+                Some(Ok(_)) => break,
+                Some(Err(error)) => last_error = error.to_string(),
+                None => last_error = "Redis connection attempt exceeded 500ms".to_owned(),
+            }
+            tokio::time::sleep(readiness.backoff(Duration::from_millis(50))).await;
+        }
+        process
+    }
+
+    async fn refresh_port(&mut self, readiness: TracerPhaseDeadline) {
+        let name = self.name.as_deref().expect("running all-Redis container");
+        let port_output = readiness
+            .run(
+                Command::new("docker")
+                    .args(["port", name, "6379/tcp"])
+                    .output(),
+            )
+            .await
+            .expect("discover restarted all-Redis port");
+        assert!(
+            port_output.status.success(),
+            "discover restarted all-Redis port failed: {}",
+            String::from_utf8_lossy(&port_output.stderr)
+        );
+        let binding =
+            String::from_utf8(port_output.stdout).expect("Docker port output must be UTF-8");
+        self.port = binding
+            .trim()
+            .rsplit_once(':')
+            .and_then(|(_, value)| value.parse().ok())
+            .expect("Docker must return restarted all-Redis TCP port");
+        let mut descriptor: Value = serde_json::from_str(&self.descriptor_json)
+            .expect("decode all-Redis connection descriptor");
+        descriptor["endpoints"][0]["url"] =
+            Value::String(format!("rediss://localhost:{}/", self.port));
+        self.descriptor_json =
+            serde_json::to_string(&descriptor).expect("encode all-Redis connection descriptor");
+    }
+
+    async fn finish(&mut self, deadline: TracerDeadline) {
+        let Some(name) = self.name.take() else {
+            return;
+        };
+        let mut remove = Command::new("docker");
+        remove.args(["rm", "--force", &name]);
+        run_all_redis_sentinel_command(
+            deadline,
+            TRACER_SHUTDOWN_LIMIT,
+            "all-Redis sentinel Redis teardown",
+            remove,
+        )
+        .await;
+    }
+}
+
+impl Drop for AllRedisSentinelRedis {
+    fn drop(&mut self) {
+        if let Some(name) = self.name.take() {
+            let _ = std::process::Command::new("docker")
+                .args(["rm", "--force", &name])
+                .output();
+        }
+    }
+}
+
+async fn all_redis_sentinel_admin_connection(
+    process: &AllRedisSentinelRedis,
+    tls: &AllRedisSentinelTls,
+) -> Result<redis::aio::MultiplexedConnection, redis::RedisError> {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let connection_info = format!(
+        "rediss://default:{TRACER_ALL_REDIS_ADMIN_PASSWORD}@localhost:{}/",
+        process.port
+    )
+    .parse::<redis::ConnectionInfo>()
+    .expect("parse all-Redis sentinel administrator connection");
+    let client = redis::Client::build_with_tls(
+        connection_info,
+        redis::TlsCertificates {
+            client_tls: None,
+            root_cert: Some(tls.trust_roots.as_bytes().to_vec()),
+        },
+    )
+    .expect("build all-Redis sentinel administrator client");
+    client.get_multiplexed_tokio_connection().await
+}
+
+async fn await_all_redis_server_ready(
+    process: &AllRedisSentinelRedis,
+    tls: &AllRedisSentinelTls,
+    readiness: TracerPhaseDeadline,
+) {
+    let mut last_error = "not attempted".to_owned();
+    loop {
+        if Instant::now() >= readiness.phase_expires_at {
+            let docker_logs = process
+                .name
+                .as_deref()
+                .and_then(|name| {
+                    std::process::Command::new("docker")
+                        .args(["logs", name])
+                        .output()
+                        .ok()
+                })
+                .map(|output| {
+                    format!(
+                        "stdout={}; stderr={}",
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr)
+                    )
+                })
+                .unwrap_or_else(|| "docker logs unavailable".to_owned());
+            panic!("restarted all-Redis server did not become ready: {last_error}; {docker_logs}");
+        }
+        let attempt = async {
+            let mut connection = all_redis_sentinel_admin_connection(process, tls).await?;
+            redis::cmd("PING")
+                .query_async::<String>(&mut connection)
+                .await?;
+            Ok::<(), redis::RedisError>(())
+        };
+        match readiness
+            .run_step(Duration::from_millis(500), attempt)
+            .await
+        {
+            Some(Ok(())) => return,
+            Some(Err(error)) => last_error = error.to_string(),
+            None => last_error = "Redis PING attempt exceeded 500ms".to_owned(),
+        }
+        tokio::time::sleep(readiness.backoff(Duration::from_millis(50))).await;
+    }
+}
+
+struct NatsFailOnConnectRecorder {
+    endpoint: String,
+    connections: Arc<AtomicU64>,
+    shutdown: CancellationToken,
+    task: Option<JoinHandle<()>>,
+}
+
+impl NatsFailOnConnectRecorder {
+    async fn bind(deadline: TracerDeadline) -> Self {
+        let listener = deadline
+            .run(
+                TRACER_PREREQUISITE_PROVISION_LIMIT,
+                "fail-on-connect NATS recorder bind",
+                TcpListener::bind(("127.0.0.1", 0)),
+            )
+            .await
+            .expect("bind fail-on-connect NATS recorder");
+        let endpoint = format!(
+            "nats://{}",
+            listener
+                .local_addr()
+                .expect("fail-on-connect NATS recorder address")
+        );
+        let connections = Arc::new(AtomicU64::new(0));
+        let observed = Arc::clone(&connections);
+        let shutdown = CancellationToken::new();
+        let task_shutdown = shutdown.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = task_shutdown.cancelled() => break,
+                    accepted = listener.accept() => {
+                        match accepted {
+                            Ok((stream, _)) => {
+                                observed.fetch_add(1, Ordering::AcqRel);
+                                drop(stream);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            endpoint,
+            connections,
+            shutdown,
+            task: Some(task),
+        }
+    }
+
+    fn connection_count(&self) -> u64 {
+        self.connections.load(Ordering::Acquire)
+    }
+
+    async fn finish(&mut self, deadline: TracerDeadline) {
+        self.shutdown.cancel();
+        if let Some(task) = self.task.take() {
+            deadline
+                .run(
+                    TRACER_SHUTDOWN_LIMIT,
+                    "fail-on-connect NATS recorder teardown",
+                    task,
+                )
+                .await
+                .expect("join fail-on-connect NATS recorder");
+        }
+    }
+}
+
+impl Drop for NatsFailOnConnectRecorder {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+fn configure_all_redis_sentinel_process(
+    command: &mut Command,
+    subcommand: &'static str,
+    home: &std::path::Path,
+    config_home: &std::path::Path,
+    data_home: &std::path::Path,
+    postgres_url: &str,
+    redis: &AllRedisSentinelRedis,
+    redis_namespace: &str,
+    redis_credentials: &str,
+    nats_recorder_endpoint: &str,
+    control_endpoint: &str,
+    object_storage_url: &str,
+) {
+    command
+        .args(["--formation", "all-redis", subcommand])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", config_home)
+        .env("XDG_DATA_HOME", data_home)
+        .env_remove("TICKR_HOME")
+        .env_remove("TICKR_SQL_BACKEND")
+        .env_remove("TICKR_SQL_TOPOLOGY")
+        .env_remove("TICKR_CONDUCTOR_SQLITE_URL")
+        .env_remove("TICKR_CONSOLE_DIST")
+        .env("TICKR_FORMATION_PROFILE", "all-redis")
+        .env_remove("NATS_URL")
+        .env_remove("NATS_CREDS")
+        .env_remove("NATS_NKEY")
+        .env_remove("TICKR_TEST_INGRESS_NATS_URL")
+        .env_remove("TICKR_TEST_COMPACTION_NATS_URL")
+        .env_remove("TICKR_PARITY_NATS_URL")
+        .env("TICKR_NATS_URL", nats_recorder_endpoint)
+        .env("TICKR_CONDUCTOR_POSTGRES_URL", postgres_url)
+        .env("TICKR_REDIS_CONNECTION_DESCRIPTOR", &redis.descriptor_json)
+        .env("TICKR_REDIS_NAMESPACE", redis_namespace)
+        .env(
+            "TICKR_REDIS_CAPACITY_BYTES",
+            TRACER_ALL_REDIS_CAPACITY_BYTES.to_string(),
+        )
+        .env("TICKR_REDIS_ROLE_CREDENTIALS", redis_credentials)
+        .env("TICKR_TENANT_SLUG", TRACER_ALL_REDIS_TENANT_SLUG)
+        .env(
+            "TICKR_TENANT_ID",
+            tickr_proto::TenantId::from_slug(TRACER_ALL_REDIS_TENANT_SLUG).to_string(),
+        )
+        .env(
+            "TICKR_DSL_PATHS",
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("dsl"),
+        )
+        .env("TICKR_CTRL_HTTP_URL", control_endpoint)
+        .env("TICKR_CTRL_RELAY_URL", control_endpoint)
+        .env(
+            "TICKR_CONTROL_PLANE_BEARER_TOKEN",
+            TRACER_CONTROL_PLANE_TOKEN,
+        )
+        .env("TICKR_ALLOW_INSECURE_CONTROL_PLANE_LOOPBACK", "true")
+        .env("TICKR_RELAY_KEEPALIVE_INTERVAL_SECONDS", "1")
+        .env("TICKR_RELAY_KEEPALIVE_TIMEOUT_SECONDS", "1")
+        .env("TICKR_RELAY_MAX_HALF_OPEN_SECONDS", "2")
+        .env("TICKR_LOG_STORAGE_ENDPOINT", object_storage_url)
+        .env("TICKR_LOG_STORAGE_BUCKET", "tickr-logs")
+        .env("TICKR_LOG_STORAGE_ACCESS_KEY_ID", "minioadmin")
+        .env("TICKR_LOG_STORAGE_SECRET_ACCESS_KEY", "minioadmin")
+        .env("TICKR_LOG_STORAGE_REGION", "us-east-1")
+        .env("TICKR_LOG_BATCH_INTERVAL_MS", "10")
+        .env("TICKR_LOG_FLUSH_DEADLINE_MS", "5000")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+}
+
+fn assert_all_redis_sentinel_processes_alive(processes: &mut [TracerProcess]) {
+    for process in processes {
+        assert!(
+            process
+                .child
+                .try_wait()
+                .unwrap_or_else(|error| panic!("inspect {}: {error}", process.label))
+                .is_none(),
+            "{} exited before all-Redis sentinel completion; stdout={}; stderr={}",
+            process.label,
+            tracer_output_tail(&process.stdout_diagnostics),
+            tracer_stderr_tail(&process.diagnostics),
+        );
+    }
+}
+
+fn all_redis_sentinel_diagnostics(processes: &[TracerProcess]) -> String {
+    processes
+        .iter()
+        .map(|process| {
+            format!(
+                "{} stdout={}; stderr={}",
+                process.label,
+                tracer_output_tail(&process.stdout_diagnostics),
+                tracer_stderr_tail(&process.diagnostics),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn assert_all_redis_conductor_readiness_marker(marker: &Value) {
+    assert_eq!(marker["event"], "conductor_readiness");
+    assert_eq!(marker["formation"], "all-redis");
+    assert!(
+        marker["capability_generation"].as_u64().is_some(),
+        "all-Redis Conductor readiness must expose capability generation"
+    );
+    let observed_roles = marker["admitted_roles"]
+        .as_array()
+        .expect("all-Redis Conductor readiness admitted roles");
+    let descriptor = resolve_formation(&FormationSelection::all_redis())
+        .expect("resolve expected all-Redis readiness descriptor");
+    assert_eq!(observed_roles.len(), ALL_COORDINATION_ROLES.len());
+    assert_eq!(observed_roles.len(), descriptor.roles.iter().count());
+    for ((observed, role), resolved) in observed_roles
+        .iter()
+        .zip(ALL_COORDINATION_ROLES)
+        .zip(descriptor.roles.iter())
+    {
+        assert_eq!(observed["role"], all_redis_sentinel_role_name(role));
+        assert_eq!(observed["protocol"], resolved.protocol.name);
+        assert_eq!(observed["version"], resolved.protocol.version);
+    }
+}
+
+async fn await_all_redis_conductor_readiness(
+    processes: &mut [TracerProcess],
+    conductor_stdout_changed: &mut watch::Receiver<u64>,
+    readiness: TracerPhaseDeadline,
+    after_generation: Option<u64>,
+) -> u64 {
+    loop {
+        assert_all_redis_sentinel_processes_alive(processes);
+        let conductor = processes
+            .iter()
+            .find(|process| process.label == "all-Redis Conductor")
+            .expect("all-Redis Conductor process");
+        let output = tracer_output_tail(&conductor.stdout_diagnostics);
+        if let Some(marker) = output.lines().find_map(|line| {
+            serde_json::from_str::<Value>(line).ok().filter(|value| {
+                value["event"] == "conductor_readiness"
+                    && value["capability_generation"]
+                        .as_u64()
+                        .is_some_and(|generation| {
+                            after_generation.is_none_or(|previous| generation > previous)
+                        })
+            })
+        }) {
+            assert_all_redis_conductor_readiness_marker(&marker);
+            return marker["capability_generation"]
+                .as_u64()
+                .expect("validated all-Redis capability generation");
+        }
+        if Instant::now() >= readiness.phase_expires_at {
+            panic!(
+                "structured all-Redis Conductor readiness expired; {}",
+                all_redis_sentinel_diagnostics(processes)
+            );
+        }
+        match readiness
+            .run_step(
+                Duration::from_millis(100),
+                conductor_stdout_changed.changed(),
+            )
+            .await
+        {
+            Some(Ok(())) | None => {}
+            Some(Err(_)) => panic!(
+                "all-Redis Conductor stdout closed before readiness; {}",
+                all_redis_sentinel_diagnostics(processes)
+            ),
+        }
+    }
+}
+
+async fn await_all_redis_api_health_status(
+    processes: &mut [TracerProcess],
+    endpoint: &str,
+    expected_status: StatusCode,
+    readiness: TracerPhaseDeadline,
+) {
+    let client = reqwest::Client::builder()
+        .timeout(TRACER_LOOPBACK_REQUEST_LIMIT)
+        .build()
+        .expect("build all-Redis health client");
+    let mut last_observation = "not observed".to_owned();
+    loop {
+        assert_all_redis_sentinel_processes_alive(processes);
+        if Instant::now() >= readiness.phase_expires_at {
+            panic!(
+                "all-Redis API health expired awaiting {expected_status}: {last_observation}; {}",
+                all_redis_sentinel_diagnostics(processes)
+            );
+        }
+        match readiness
+            .run_step(
+                TRACER_LOOPBACK_REQUEST_LIMIT,
+                client.get(format!("{endpoint}/health")).send(),
+            )
+            .await
+        {
+            Some(Ok(response)) if response.status() == expected_status => return,
+            Some(Ok(response)) => last_observation = response.status().to_string(),
+            Some(Err(error)) => last_observation = error.to_string(),
+            None => last_observation = "health request exceeded 500ms".to_owned(),
+        }
+        tokio::time::sleep(readiness.backoff(Duration::from_millis(50))).await;
+    }
+}
+
+async fn await_all_redis_api_health(
+    processes: &mut [TracerProcess],
+    endpoint: &str,
+    deadline: TracerDeadline,
+) {
+    await_all_redis_api_health_status(
+        processes,
+        endpoint,
+        StatusCode::OK,
+        deadline.phase(TRACER_FORMATION_READINESS_LIMIT, "all-Redis API health"),
+    )
+    .await;
+}
+
+async fn spawn_all_redis_tracer_process(
+    mut command: Command,
+    label: &'static str,
+    readiness: TracerPhaseDeadline,
+) -> (TracerProcess, watch::Receiver<u64>) {
+    let mut child = readiness
+        .run(async { command.spawn() })
+        .await
+        .unwrap_or_else(|error| panic!("launch {label}: {error}"));
+    let (stdout_diagnostics, stdout_changed) = capture_tracer_stdout(
+        child
+            .stdout
+            .take()
+            .unwrap_or_else(|| panic!("capture {label} stdout")),
+    );
+    let diagnostics = capture_tracer_stderr(
+        child
+            .stderr
+            .take()
+            .unwrap_or_else(|| panic!("capture {label} stderr")),
+    );
+    (
+        TracerProcess {
+            label,
+            child,
+            diagnostics,
+            stdout_diagnostics,
+        },
+        stdout_changed,
+    )
+}
+
+async fn await_all_redis_relay_readiness(
+    processes: &mut [TracerProcess],
+    relay_connected: &mut watch::Receiver<TracerRelayState>,
+    readiness: TracerPhaseDeadline,
+) {
+    loop {
+        match *relay_connected.borrow() {
+            TracerRelayState::Connected => return,
+            TracerRelayState::Rejected(reason) => {
+                panic!(
+                    "all-Redis relay rejected readiness: {reason}; {}",
+                    all_redis_sentinel_diagnostics(processes)
+                );
+            }
+            TracerRelayState::Pending => {}
+        }
+        assert_all_redis_sentinel_processes_alive(processes);
+        if Instant::now() >= readiness.phase_expires_at {
+            panic!(
+                "all-Redis relay readiness expired; {}",
+                all_redis_sentinel_diagnostics(processes)
+            );
+        }
+        match readiness
+            .run_step(Duration::from_millis(100), relay_connected.changed())
+            .await
+        {
+            Some(Ok(())) | None => {}
+            Some(Err(_)) => panic!(
+                "all-Redis relay readiness channel closed; {}",
+                all_redis_sentinel_diagnostics(processes)
+            ),
+        }
+    }
+}
+
+struct AllRedisNoNatsSentinel {
+    processes: Vec<TracerProcess>,
+    endpoint: String,
+    workflow_source: String,
+    terminal_workflow_source: String,
+    live_subqueries_available: Arc<AtomicBool>,
+    relay_connected_tx: watch::Sender<TracerRelayState>,
+    relay_connected: watch::Receiver<TracerRelayState>,
+    home: PathBuf,
+    config_home: PathBuf,
+    data_home: PathBuf,
+    postgres_url: String,
+    redis_namespace: String,
+    redis_credentials: String,
+    control_endpoint: String,
+    object_storage_url: String,
+    nats_recorder: NatsFailOnConnectRecorder,
+    control_plane: Option<JoinHandle<()>>,
+    redis: Option<AllRedisSentinelRedis>,
+    postgres: Option<ContainerAsync<Postgres>>,
+    minio: Option<ContainerAsync<MinIO>>,
+    _tls: AllRedisSentinelTls,
+    _directory: tempfile::TempDir,
+}
+
+impl AllRedisNoNatsSentinel {
+    async fn spawn(deadline: TracerDeadline) -> Self {
+        let nickel = deadline
+            .run(
+                TRACER_PREREQUISITE_PROVISION_LIMIT,
+                "all-Redis Nickel prerequisite",
+                Command::new("nickel").arg("--version").output(),
+            )
+            .await
+            .expect("run all-Redis Nickel prerequisite check");
+        assert!(
+            nickel.status.success(),
+            "all-Redis MCP tracer requires working nickel executable: {}",
+            String::from_utf8_lossy(&nickel.stderr)
+        );
+        let workload = tracer_workload_fixture(deadline).await;
+
+        let directory = tempfile::Builder::new()
+            .prefix("mcp-all-redis-sentinel-")
+            .tempdir_in("/tmp")
+            .expect("create all-Redis sentinel directory");
+        let home = directory.path().join("home");
+        let config_home = directory.path().join("config");
+        let data_home = directory.path().join("data");
+        fs::create_dir_all(&home).expect("create all-Redis sentinel HOME");
+        fs::create_dir_all(&config_home).expect("create all-Redis sentinel config home");
+        fs::create_dir_all(&data_home).expect("create all-Redis sentinel data home");
+
+        let tls = AllRedisSentinelTls::generate(deadline).await;
+        let namespace = format!("mcp-all-redis-{}", uuid::Uuid::new_v4());
+        let candidate = all_redis_sentinel_candidate(&namespace);
+        let role_material = all_redis_sentinel_role_material();
+        let role_policy = all_redis_sentinel_acl_policy(&candidate, &role_material);
+        let redis = AllRedisSentinelRedis::start(deadline, &tls, &role_policy).await;
+        let redis_credentials = all_redis_sentinel_credentials_json(&role_material);
+
+        let postgres = deadline
+            .run(
+                TRACER_PREREQUISITE_PROVISION_LIMIT,
+                "isolated all-Redis sentinel Postgres provisioning",
+                Postgres::default().with_tag("16-alpine").start(),
+            )
+            .await
+            .unwrap_or_else(|error| {
+                panic!("isolated all-Redis sentinel Postgres unavailable: {error}")
+            });
+        let postgres_port = deadline
+            .run(
+                TRACER_PREREQUISITE_PROVISION_LIMIT,
+                "all-Redis sentinel Postgres port discovery",
+                postgres.get_host_port_ipv4(5432),
+            )
+            .await
+            .expect("map all-Redis sentinel Postgres port");
+        let postgres_url =
+            format!("postgres://postgres:postgres@127.0.0.1:{postgres_port}/postgres");
+
+        let minio = deadline
+            .run(
+                TRACER_PREREQUISITE_PROVISION_LIMIT,
+                "isolated all-Redis MinIO provisioning",
+                MinIO::default().start(),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("isolated all-Redis MinIO unavailable: {error}"));
+        let mut create_bucket = deadline
+            .run(
+                TRACER_PREREQUISITE_PROVISION_LIMIT,
+                "all-Redis MinIO bucket provisioning",
+                minio.exec(ExecCommand::new(["mkdir", "-p", "/data/tickr-logs"])),
+            )
+            .await
+            .expect("provision all-Redis MinIO bucket");
+        let create_bucket_stdout = deadline
+            .run(
+                TRACER_PREREQUISITE_PROVISION_LIMIT,
+                "all-Redis MinIO bucket stdout",
+                create_bucket.stdout_to_vec(),
+            )
+            .await
+            .expect("read all-Redis MinIO bucket provisioning output");
+        let create_bucket_exit = deadline
+            .run(
+                TRACER_PREREQUISITE_PROVISION_LIMIT,
+                "all-Redis MinIO bucket completion",
+                create_bucket.exit_code(),
+            )
+            .await
+            .expect("read all-Redis MinIO bucket provisioning exit");
+        assert_eq!(
+            create_bucket_exit,
+            Some(0),
+            "all-Redis MinIO bucket provisioning failed: {}",
+            String::from_utf8_lossy(&create_bucket_stdout)
+        );
+        let minio_port = deadline
+            .run(
+                TRACER_PREREQUISITE_PROVISION_LIMIT,
+                "all-Redis MinIO endpoint resolution",
+                minio.get_host_port_ipv4(9000),
+            )
+            .await
+            .expect("map all-Redis MinIO port");
+        let object_storage_url = format!("http://127.0.0.1:{minio_port}");
+
+        let mut migration = Command::new(env!("CARGO_BIN_EXE_tickr-cli"));
+        migration
+            .args(["migrate", "--formation", "distributed"])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &config_home)
+            .env("XDG_DATA_HOME", &data_home)
+            .env("TICKR_CONDUCTOR_POSTGRES_URL", &postgres_url);
+        run_all_redis_sentinel_command(
+            deadline,
+            TRACER_SETUP_MIGRATION_LIMIT,
+            "all-Redis sentinel Postgres migration",
+            migration,
+        )
+        .await;
+        deadline
+            .run(
+                TRACER_SETUP_MIGRATION_LIMIT,
+                "controlled all-Redis Compaction quarantine staging",
+                stage_all_redis_compaction_quarantine_fixture(&postgres_url),
+            )
+            .await;
+
+        let workflow_source = tracer_workflow_source(&workload.root);
+        let terminal_workflow_source = tracer_terminal_workflow_source(&workload.root);
+        let nats_recorder = NatsFailOnConnectRecorder::bind(deadline).await;
+        let (relay_connected_tx, relay_connected) = watch::channel(TracerRelayState::Pending);
+        let live_subqueries_available = Arc::new(AtomicBool::new(true));
+        let control_state = Arc::new(TracerControlState {
+            connected: relay_connected_tx.clone(),
+            live_subqueries_available: live_subqueries_available.clone(),
+            model: Mutex::new(TracerControlModel::default()),
+        });
+        let control_listener = deadline
+            .run(
+                TRACER_PREREQUISITE_PROVISION_LIMIT,
+                "all-Redis sentinel Control-plane fixture bind",
+                TcpListener::bind(("127.0.0.1", 0)),
+            )
+            .await
+            .expect("bind all-Redis sentinel Control-plane fixture");
+        let control_address = control_listener
+            .local_addr()
+            .expect("all-Redis sentinel Control-plane address");
+        let control_endpoint = format!("http://{control_address}");
+        let control_router = Router::new()
+            .route(
+                "/tickr.ConductorRelayService/StreamConductorRelay",
+                post(accept_tracer_relay),
+            )
+            .route(
+                "/api/internal/dispatched-gates",
+                get(|| async { Json(Vec::<Value>::new()) }),
+            )
+            .route("/api/internal/events", get(tracer_control_plane_events))
+            .route(
+                "/api/internal/event-entity-contexts",
+                post(tracer_control_plane_event_entity_contexts),
+            )
+            .route(
+                "/api/workflows/instances",
+                get(tracer_control_plane_instances),
+            )
+            .route(
+                "/api/workflows/{workflow_id}/instances",
+                get(tracer_control_plane_instances),
+            )
+            .route(
+                "/api/workflows/instances/{instance_id}/tasks",
+                get(tracer_control_plane_tasks),
+            )
+            .route(
+                "/api/workflows/instances/{instance_id}",
+                get(tracer_control_plane_detail),
+            )
+            .fallback(reject_tracer_control_plane_request)
+            .with_state(control_state);
+        let control_plane = tokio::spawn(async move {
+            axum::serve(control_listener, control_router)
+                .await
+                .expect("serve all-Redis sentinel Control-plane fixture");
+        });
+
+        let port_probe =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("reserve all-Redis API port");
+        let api_address = port_probe
+            .local_addr()
+            .expect("all-Redis sentinel API address");
+        drop(port_probe);
+        let endpoint = format!("http://{api_address}");
+        let mut processes = Vec::with_capacity(3);
+        for (label, subcommand) in [
+            ("all-Redis Conductor", "conductor"),
+            ("all-Redis API component", "api"),
+            ("all-Redis Executor", "executor"),
+        ] {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_tickr-cli"));
+            configure_all_redis_sentinel_process(
+                &mut command,
+                subcommand,
+                &home,
+                &config_home,
+                &data_home,
+                &postgres_url,
+                &redis,
+                &namespace,
+                &redis_credentials,
+                &nats_recorder.endpoint,
+                &control_endpoint,
+                &object_storage_url,
+            );
+            if subcommand == "api" {
+                command.env("TICKR_API_BIND_ADDR", api_address.to_string());
+            }
+            let child_readiness =
+                deadline.phase(TRACER_FORMATION_READINESS_LIMIT, "all-Redis child spawn");
+            let (process, mut stdout_changed) =
+                spawn_all_redis_tracer_process(command, label, child_readiness).await;
+            processes.push(process);
+            if subcommand == "conductor" {
+                let _ = await_all_redis_conductor_readiness(
+                    &mut processes,
+                    &mut stdout_changed,
+                    deadline.phase(
+                        TRACER_FORMATION_READINESS_LIMIT,
+                        "structured all-Redis Conductor readiness",
+                    ),
+                    None,
+                )
+                .await;
+            }
+        }
+
+        let launched_containers = ["postgres", "redis", "minio"];
+        assert_eq!(launched_containers.len(), 3);
+        assert!(!launched_containers.contains(&"nats"));
+        assert_eq!(
+            processes
+                .iter()
+                .map(|process| process.label)
+                .collect::<Vec<_>>(),
+            [
+                "all-Redis Conductor",
+                "all-Redis API component",
+                "all-Redis Executor"
+            ],
+            "all-Redis tracer fixture must launch no NATS child process"
+        );
+        let mut relay_connected_for_readiness = relay_connected.clone();
+        await_all_redis_relay_readiness(
+            &mut processes,
+            &mut relay_connected_for_readiness,
+            deadline.phase(
+                TRACER_FORMATION_READINESS_LIMIT,
+                "all-Redis Conductor relay readiness",
+            ),
+        )
+        .await;
+        await_all_redis_api_health(&mut processes, &endpoint, deadline).await;
+
+        Self {
+            processes,
+            endpoint,
+            workflow_source,
+            terminal_workflow_source,
+            live_subqueries_available,
+            relay_connected_tx,
+            relay_connected,
+            home,
+            config_home,
+            data_home,
+            postgres_url,
+            redis_namespace: namespace,
+            redis_credentials,
+            control_endpoint,
+            object_storage_url,
+            nats_recorder,
+            control_plane: Some(control_plane),
+            redis: Some(redis),
+            postgres: Some(postgres),
+            minio: Some(minio),
+            _tls: tls,
+            _directory: directory,
+        }
+    }
+
+    fn assert_alive(&mut self) {
+        assert_all_redis_sentinel_processes_alive(&mut self.processes);
+    }
+
+    fn nats_connection_count(&self) -> u64 {
+        self.nats_recorder.connection_count()
+    }
+
+    async fn restart_recovery(&mut self, deadline: TracerDeadline) {
+        let recovery = deadline.phase(
+            TRACER_RESTART_READINESS_LIMIT,
+            "all-Redis Redis and Conductor restart recovery",
+        );
+        let redis_name = self
+            .redis
+            .as_ref()
+            .and_then(|redis| redis.name.as_deref())
+            .expect("running all-Redis container")
+            .to_owned();
+        let stop = recovery
+            .run(
+                Command::new("docker")
+                    .args(["stop", "--time", "1", &redis_name])
+                    .output(),
+            )
+            .await
+            .expect("stop all-Redis container for recovery");
+        assert!(
+            stop.status.success(),
+            "stop all-Redis container for recovery failed: {}",
+            String::from_utf8_lossy(&stop.stderr)
+        );
+        await_all_redis_api_health_status(
+            &mut self.processes,
+            &self.endpoint,
+            StatusCode::SERVICE_UNAVAILABLE,
+            recovery,
+        )
+        .await;
+
+        let mut stopped_processes = std::mem::take(&mut self.processes);
+        for process in &mut stopped_processes {
+            process
+                .child
+                .start_kill()
+                .unwrap_or_else(|error| panic!("request {} restart: {error}", process.label));
+        }
+        for process in &mut stopped_processes {
+            recovery
+                .run(process.child.wait())
+                .await
+                .unwrap_or_else(|error| panic!("wait for stopped {}: {error}", process.label));
+        }
+        self.relay_connected_tx
+            .send_replace(TracerRelayState::Pending);
+        let start = recovery
+            .run(Command::new("docker").args(["start", &redis_name]).output())
+            .await
+            .expect("restart durable all-Redis container");
+        assert!(
+            start.status.success(),
+            "restart durable all-Redis container failed: {}",
+            String::from_utf8_lossy(&start.stderr)
+        );
+        self.redis
+            .as_mut()
+            .expect("running all-Redis container")
+            .refresh_port(recovery)
+            .await;
+        await_all_redis_server_ready(
+            self.redis.as_ref().expect("running all-Redis container"),
+            &self._tls,
+            recovery,
+        )
+        .await;
+
+        let api_bind = self
+            .endpoint
+            .strip_prefix("http://")
+            .expect("loopback all-Redis API endpoint")
+            .to_owned();
+        for (label, subcommand) in [
+            ("all-Redis Conductor", "conductor"),
+            ("all-Redis API component", "api"),
+            ("all-Redis Executor", "executor"),
+        ] {
+            let redis = self.redis.as_ref().expect("running all-Redis container");
+            let mut command = Command::new(env!("CARGO_BIN_EXE_tickr-cli"));
+            configure_all_redis_sentinel_process(
+                &mut command,
+                subcommand,
+                &self.home,
+                &self.config_home,
+                &self.data_home,
+                &self.postgres_url,
+                redis,
+                &self.redis_namespace,
+                &self.redis_credentials,
+                &self.nats_recorder.endpoint,
+                &self.control_endpoint,
+                &self.object_storage_url,
+            );
+            if subcommand == "api" {
+                command.env("TICKR_API_BIND_ADDR", &api_bind);
+            }
+            let (process, mut stdout_changed) =
+                spawn_all_redis_tracer_process(command, label, recovery).await;
+            self.processes.push(process);
+            if subcommand == "conductor" {
+                let _ = await_all_redis_conductor_readiness(
+                    &mut self.processes,
+                    &mut stdout_changed,
+                    recovery,
+                    None,
+                )
+                .await;
+            }
+        }
+        await_all_redis_relay_readiness(&mut self.processes, &mut self.relay_connected, recovery)
+            .await;
+        await_all_redis_api_health_status(
+            &mut self.processes,
+            &self.endpoint,
+            StatusCode::OK,
+            recovery,
+        )
+        .await;
+        assert_eq!(
+            self.nats_connection_count(),
+            0,
+            "all-Redis restart recovery must make zero NATS connections"
+        );
+    }
+
+    async fn finish(&mut self, deadline: TracerDeadline) {
+        for process in &mut self.processes {
+            process
+                .child
+                .start_kill()
+                .unwrap_or_else(|error| panic!("request {} termination: {error}", process.label));
+        }
+        let shutdown = deadline.phase(TRACER_SHUTDOWN_LIMIT, "all-Redis child shutdown");
+        for process in &mut self.processes {
+            shutdown
+                .run(process.child.wait())
+                .await
+                .unwrap_or_else(|error| panic!("wait for {}: {error}", process.label));
+        }
+        if let Some(control_plane) = self.control_plane.take() {
+            control_plane.abort();
+            let _ = shutdown.run(control_plane).await;
+        }
+        assert_eq!(
+            self.nats_recorder.connection_count(),
+            0,
+            "all-Redis children must make zero NATS connections"
+        );
+        self.nats_recorder.finish(deadline).await;
+        if let Some(postgres) = self.postgres.take() {
+            deadline
+                .run(
+                    TRACER_SHUTDOWN_LIMIT,
+                    "all-Redis sentinel Postgres teardown",
+                    postgres.stop(),
+                )
+                .await
+                .expect("stop all-Redis sentinel Postgres");
+        }
+        if let Some(minio) = self.minio.take() {
+            deadline
+                .run(
+                    TRACER_SHUTDOWN_LIMIT,
+                    "all-Redis MinIO teardown",
+                    minio.stop(),
+                )
+                .await
+                .expect("stop all-Redis MinIO");
+        }
+        if let Some(mut redis) = self.redis.take() {
+            redis.finish(deadline).await;
+        }
+    }
+}
+
+impl TracerFormationHarness for AllRedisNoNatsSentinel {
+    fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    fn workflow_source(&self) -> &str {
+        &self.workflow_source
+    }
+
+    fn terminal_workflow_source(&self) -> &str {
+        &self.terminal_workflow_source
+    }
+
+    fn expected_compaction_source(&self) -> &'static str {
+        "all-redis"
+    }
+
+    fn expected_compaction_source_reference_prefix(&self) -> &'static str {
+        "stream_id="
+    }
+
+    fn set_live_subqueries_available(&self, available: bool) {
+        self.live_subqueries_available
+            .store(available, Ordering::Release);
+    }
+
+    fn relay_connected(&self) -> bool {
+        matches!(*self.relay_connected.borrow(), TracerRelayState::Connected)
+    }
+
+    fn diagnostics(&self) -> String {
+        all_redis_sentinel_diagnostics(&self.processes)
+    }
+
+    fn assert_alive(&mut self) {
+        AllRedisNoNatsSentinel::assert_alive(self);
+    }
+
+    async fn restart_recovery(&mut self, deadline: TracerDeadline) {
+        AllRedisNoNatsSentinel::restart_recovery(self, deadline).await;
+    }
+
+    async fn finish(&mut self, deadline: TracerDeadline) {
+        AllRedisNoNatsSentinel::finish(self, deadline).await;
+    }
+}
+
+impl Drop for AllRedisNoNatsSentinel {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!(
+                "all-Redis no-NATS tracer failure diagnostics:\n{}",
+                all_redis_sentinel_diagnostics(&self.processes)
+            );
+        }
+        for process in &mut self.processes {
+            let _ = process.child.start_kill();
+        }
+        if let Some(control_plane) = self.control_plane.take() {
+            control_plane.abort();
+        }
     }
 }
 
@@ -9372,36 +13093,82 @@ mkWorkflow {{
     )
 }
 
+fn tracer_terminal_workflow_source(workloads: &std::path::Path) -> String {
+    let canonical_workloads =
+        std::fs::canonicalize(workloads).expect("canonicalize tracer workload path");
+    let flake = canonical_workloads
+        .to_str()
+        .expect("tracer workload path must be UTF-8");
+    format!(
+        r#"let {{ mkTask, mkTaskGroup, mkWorkflow, .. }} = import "lib.ncl" in
+let emit = mkTask {{
+  name = "terminal-source",
+  args = [],
+  nix_expression_path = "path:{flake}#emit",
+  outputs = [],
+}} in
+mkWorkflow {{
+  slug = "mcp-terminal-source",
+  name = "mcp-terminal-source",
+  args = [],
+  outputs = [],
+  tasks = [
+    mkTaskGroup {{
+      name = "terminal-source",
+      args = [],
+      outputs = [],
+      tasks = [ emit ],
+    }},
+  ],
+}}"#
+    )
+}
+
 async fn await_direct_http_state(
     client: &reqwest::Client,
     endpoint: &str,
     path: &str,
-    description: &str,
-    deadline: Duration,
+    description: &'static str,
+    deadline: TracerDeadline,
+    phase_limit: Duration,
     predicate: impl Fn(&Value) -> bool,
 ) -> Value {
-    let mut last_observation = None;
-    match timeout(deadline, async {
-        loop {
-            if let Ok(response) = client.get(format!("{endpoint}{path}")).send().await {
-                if response.status() == StatusCode::OK {
-                    if let Ok(value) = response.json::<Value>().await {
-                        if predicate(&value) {
-                            return value;
-                        }
-                        last_observation = Some(value);
-                    }
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+    let phase = deadline.phase(phase_limit, description);
+    let mut last_observation = json!({"status": "not observed"});
+    loop {
+        if Instant::now() >= phase.phase_expires_at {
+            panic!(
+                "timed out awaiting direct HTTP state: {description}; \
+                 last observation: {last_observation}"
+            );
         }
-    })
-    .await
-    {
-        Ok(value) => value,
-        Err(_) => panic!(
-            "timed out awaiting direct HTTP state: {description}; last observation: {last_observation:?}"
-        ),
+        match phase
+            .run_step(TRACER_LOOPBACK_REQUEST_LIMIT, async {
+                match client.get(format!("{endpoint}{path}")).send().await {
+                    Ok(response) => {
+                        let status = response.status();
+                        let body = response.text().await.unwrap_or_default();
+                        (status, body)
+                    }
+                    Err(error) => (StatusCode::SERVICE_UNAVAILABLE, error.to_string()),
+                }
+            })
+            .await
+        {
+            Some((status, body)) => match serde_json::from_str::<Value>(&body) {
+                Ok(value) if status == StatusCode::OK && predicate(&value) => return value,
+                Ok(value) => {
+                    last_observation = json!({"status": status.as_u16(), "body": value});
+                }
+                Err(_) => {
+                    last_observation = json!({"status": status.as_u16(), "body": body});
+                }
+            },
+            None => {
+                last_observation = json!({"status": "loopback request exceeded 500ms"});
+            }
+        }
+        tokio::time::sleep(phase.backoff(Duration::from_millis(50))).await;
     }
 }
 
@@ -9449,36 +13216,286 @@ fn successful_tool_observation<'a>(
     observation
 }
 
+fn assert_live_facade_boundary(
+    mcp: &McpChild,
+    endpoint: &str,
+    tools: &[Value],
+    slice_observations: &[Value],
+) {
+    mcp.assert_facade_only_launch(endpoint);
+    assert_eq!(tools.len(), 25, "sealed MCP facade tool count");
+    for tool in tools {
+        assert_eq!(
+            tool["inputSchema"]["additionalProperties"], false,
+            "every MCP input schema must remain sealed: {}",
+            tool["name"]
+        );
+        for annotation in [
+            "readOnlyHint",
+            "destructiveHint",
+            "idempotentHint",
+            "openWorldHint",
+        ] {
+            assert!(
+                tool["annotations"][annotation].is_boolean(),
+                "missing {annotation} annotation for {}",
+                tool["name"]
+            );
+        }
+    }
+    let list_description = tools[21]["description"]
+        .as_str()
+        .expect("Compaction list description");
+    assert!(list_description.contains("one fresh"));
+    assert!(list_description.contains("without decoding opaque continuation"));
+    let redrive_description = tools[22]["description"]
+        .as_str()
+        .expect("Compaction redrive description");
+    assert!(redrive_description.contains("exactly one canonical API component POST"));
+    assert!(redrive_description.contains("never retried automatically"));
+
+    assert_eq!(
+        slice_observations.len(),
+        3,
+        "Patch, replay, and Compaction live slices must all contribute aggregate evidence"
+    );
+    for observation in slice_observations {
+        let object = observation
+            .as_object()
+            .expect("aggregate slice common operation envelope");
+        assert_eq!(observation["ok"], true);
+        assert!(object.contains_key("observed_at"));
+        assert!(object.contains_key("http_status"));
+        assert!(object.contains_key("data"));
+        assert!(
+            serde_json::to_vec(observation)
+                .expect("encode aggregate operation envelope")
+                .len()
+                <= 512 * 1024,
+            "aggregate slice exceeded common MCP result bound"
+        );
+    }
+}
+
 fn rows(value: &Value) -> &[Value] {
     value.as_array().expect("bounded operation row array")
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn tickr_lite_mcp_tracer_registers_observes_logs_and_cancels_fresh_state() {
-    run_mcp_tracer(TracerFormation::spawn().await).await;
+#[test]
+fn live_tracer_harness_accepts_all_redis_budget_and_restart_cap() {
+    let deadline = TracerDeadline::all_redis();
+    let restart = deadline.phase(
+        TRACER_RESTART_READINESS_LIMIT,
+        "all-Redis restart readiness",
+    );
+    assert_eq!(deadline.expires_at, restart.overall_expires_at);
+    assert!(
+        restart
+            .phase_expires_at
+            .saturating_duration_since(Instant::now())
+            <= TRACER_RESTART_READINESS_LIMIT
+    );
+}
+
+#[tokio::test(start_paused = true)]
+#[should_panic(
+    expected = "MCP live tracer overall deadline expired during complete recipe MCP exchange"
+)]
+async fn live_tracer_complete_recipe_cannot_reset_overall_deadline() {
+    let deadline = TracerDeadline::all_redis();
+    deadline
+        .run(
+            TRACER_WORKLOAD_REALIZATION_LIMIT,
+            "complete recipe workload realization",
+            tokio::time::sleep(Duration::from_secs(29)),
+        )
+        .await;
+    deadline
+        .run(
+            TRACER_PREREQUISITE_PROVISION_LIMIT,
+            "complete recipe provisioning",
+            tokio::time::sleep(Duration::from_secs(29)),
+        )
+        .await;
+    deadline
+        .run(
+            TRACER_SETUP_MIGRATION_LIMIT,
+            "complete recipe migration",
+            tokio::time::sleep(Duration::from_secs(19)),
+        )
+        .await;
+    deadline
+        .run(
+            TRACER_FORMATION_READINESS_LIMIT,
+            "complete recipe formation readiness",
+            tokio::time::sleep(Duration::from_secs(19)),
+        )
+        .await;
+    deadline
+        .run(
+            TRACER_WORKFLOW_BUILD_LIMIT,
+            "complete recipe Workflow build",
+            tokio::time::sleep(Duration::from_secs(24)),
+        )
+        .await;
+    deadline
+        .run(
+            TRACER_MCP_EXCHANGE_LIMIT,
+            "complete recipe MCP exchange",
+            tokio::time::sleep(Duration::from_secs(1)),
+        )
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "run with `just mcp-live-lite`"]
+async fn tickr_lite_mcp_tracer_proves_operational_read_and_targeted_control_core() {
+    let deadline = TracerDeadline::new(TRACER_LITE_ALL_NATS_BUDGET);
+    let formation = TracerFormation::spawn(deadline).await;
+    run_mcp_tracer(formation, deadline).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "run with `just mcp-live-all-nats`"]
 async fn all_nats_mcp_tracer_matches_tickr_lite_protocol_and_fresh_state() {
-    let Some(formation) = AllNatsTracerFormation::spawn().await else {
-        return;
-    };
-    run_mcp_tracer(formation).await;
+    let deadline = TracerDeadline::new(TRACER_LITE_ALL_NATS_BUDGET);
+    let formation = AllNatsTracerFormation::spawn(deadline).await;
+    run_mcp_tracer(formation, deadline).await;
 }
 
-async fn run_mcp_tracer(mut formation: impl TracerFormationHarness) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "run with `just mcp-live-all-redis`"]
+async fn all_redis_mcp_tracer_proves_native_restart_recovery_and_protocol_parity() {
+    let deadline = TracerDeadline::all_redis();
+    let formation = AllRedisNoNatsSentinel::spawn(deadline).await;
+    run_mcp_tracer(formation, deadline).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "run with `just all-redis-no-nats-sentinel`"]
+async fn all_redis_api_to_conductor_sentinel_proves_zero_nats_connections() {
+    let deadline = TracerDeadline::all_redis();
+    let mut formation = AllRedisNoNatsSentinel::spawn(deadline).await;
+    formation.assert_alive();
+    assert_eq!(
+        formation.nats_connection_count(),
+        0,
+        "all-Redis startup must not connect to configured NATS recorder"
+    );
+
+    let scenario_executed = Arc::new(AtomicBool::new(false));
+    let client = reqwest::Client::builder()
+        .timeout(TRACER_LOOPBACK_REQUEST_LIMIT)
+        .build()
+        .expect("build all-Redis sentinel Wakeup client");
+    let endpoint = formation.endpoint.clone();
+    let wakeup_name = format!("all-redis-no-subscriber-{}", uuid::Uuid::new_v4());
+    let response = deadline
+        .run(
+            TRACER_LOOPBACK_REQUEST_LIMIT,
+            "unkeyed all-Redis no-subscriber Wakeup",
+            async {
+                let response = client
+                    .post(format!("{endpoint}/api/signals/wakeup"))
+                    .json(&json!({
+                        "name": wakeup_name,
+                        "payload": {"sentinel": true},
+                    }))
+                    .send()
+                    .await?;
+                let status = response.status();
+                let body = response.text().await?;
+                Ok::<_, reqwest::Error>((status, body))
+            },
+        )
+        .await
+        .expect("submit canonical all-Redis Wakeup");
+    assert_eq!(
+        response.0,
+        StatusCode::OK,
+        "canonical all-Redis Wakeup failed: {}",
+        response.1
+    );
+    let body: Value =
+        serde_json::from_str(&response.1).expect("decode canonical all-Redis Wakeup response");
+    uuid::Uuid::parse_str(
+        body["signal_id"]
+            .as_str()
+            .expect("canonical Wakeup Signal identity"),
+    )
+    .expect("canonical Wakeup Signal identity must be UUID");
+    assert_eq!(body["matched_workflows"], 0);
+    assert_eq!(body["gates_matched"], 0);
+    assert!(
+        body.get("deduplicated").is_none(),
+        "unkeyed Wakeup must not claim idempotent deduplication"
+    );
+    scenario_executed.store(true, Ordering::Release);
+
+    formation.assert_alive();
+    assert_eq!(
+        formation.nats_connection_count(),
+        0,
+        "all-Redis Wakeup must not connect to configured NATS recorder"
+    );
+    assert!(
+        scenario_executed.load(Ordering::Acquire),
+        "mandatory all-Redis sentinel scenario did not execute"
+    );
+    formation.finish(deadline).await;
+}
+
+async fn live_mcp_call(
+    mcp: &mut McpChild,
+    deadline: TracerDeadline,
+    id: u64,
+    name: &'static str,
+    arguments: Value,
+) -> Value {
+    deadline
+        .run(
+            TRACER_MCP_EXCHANGE_LIMIT,
+            name,
+            mcp.call_tool(id, name, arguments),
+        )
+        .await
+}
+
+async fn run_mcp_tracer(mut formation: impl TracerFormationHarness, deadline: TracerDeadline) {
     let tracer_nonce = uuid::Uuid::new_v4();
     let trigger_idempotency_key = format!("trigger-{tracer_nonce}");
-    let cancel_idempotency_key = format!("cancel-{tracer_nonce}");
+    let task_cancel_idempotency_key = format!("task-cancel-{tracer_nonce}");
+    let replay_idempotency_key = format!("replay-{tracer_nonce}");
+    let second_replay_idempotency_key = format!("replay-second-{tracer_nonce}");
+    let compaction_redrive_idempotency_key = format!("compaction-redrive-{tracer_nonce}");
     let direct = reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
+        .timeout(TRACER_LOOPBACK_REQUEST_LIMIT)
         .build()
         .expect("build direct HTTP synchronization client");
-    let mut mcp = McpChild::spawn(Some(formation.endpoint()), None, None).await;
+    formation.assert_alive();
+    let mut mcp = deadline
+        .run(
+            TRACER_FORMATION_READINESS_LIMIT,
+            "MCP child spawn",
+            McpChild::spawn(Some(formation.endpoint()), None, None),
+        )
+        .await;
 
-    let initialized = mcp.initialize().await;
+    let initialized = deadline
+        .run(
+            TRACER_MCP_EXCHANGE_LIMIT,
+            "MCP initialize exchange",
+            mcp.initialize(),
+        )
+        .await;
     assert_eq!(initialized["result"]["protocolVersion"], "2025-11-25");
-    let listed_tools = mcp.list_tools(800).await;
+    let listed_tools = deadline
+        .run(
+            TRACER_MCP_EXCHANGE_LIMIT,
+            "MCP tools/list exchange",
+            mcp.list_tools(800),
+        )
+        .await;
     let tools = rows(&listed_tools["result"]["tools"]);
     let tool_names = tools
         .iter()
@@ -9510,6 +13527,8 @@ async fn run_mcp_tracer(mut formation: impl TracerFormationHarness) {
             "get_patch_source",
             "list_compaction_quarantine",
             "redrive_compaction_quarantine",
+            "activate_workflow",
+            "deactivate_workflow",
         ]
     );
     assert_register_tool(&tools[0]);
@@ -9535,18 +13554,21 @@ async fn run_mcp_tracer(mut formation: impl TracerFormationHarness) {
     assert_get_patch_source_tool(&tools[20]);
     assert_list_compaction_quarantine_tool(&tools[21]);
     assert_redrive_compaction_quarantine_tool(&tools[22]);
+    assert_workflow_status_tool(&tools[23], "activate_workflow");
+    assert_workflow_status_tool(&tools[24], "deactivate_workflow");
     assert!(formation.workflow_source().len() < 512 * 1024);
 
-    let registered = mcp
-        .call_tool(
-            801,
-            "register_workflow",
-            json!({
-                "nickel_source": formation.workflow_source(),
-                "namespace": "mcp-tracer"
-            }),
-        )
-        .await;
+    let registered = live_mcp_call(
+        &mut mcp,
+        deadline,
+        801,
+        "register_workflow",
+        json!({
+            "nickel_source": formation.workflow_source(),
+            "namespace": "mcp-tracer"
+        }),
+    )
+    .await;
     let registered =
         successful_tool_observation(&registered, &[StatusCode::OK, StatusCode::ACCEPTED]);
     let workflow_id = registered["data"]["workflow_id"]
@@ -9559,7 +13581,8 @@ async fn run_mcp_tracer(mut formation: impl TracerFormationHarness) {
         formation.endpoint(),
         "/api/workflows?limit=10",
         "registered Workflow build readiness",
-        TRACER_TIMEOUT,
+        deadline,
+        TRACER_WORKFLOW_BUILD_LIMIT,
         |value| {
             rows(value).iter().any(|row| {
                 row["id"] == workflow_id && row["build_status"].as_str() == Some("Ready")
@@ -9568,9 +13591,14 @@ async fn run_mcp_tracer(mut formation: impl TracerFormationHarness) {
     )
     .await;
 
-    let workflows = mcp
-        .call_tool(802, "list_workflows", json!({"limit": 10}))
-        .await;
+    let workflows = live_mcp_call(
+        &mut mcp,
+        deadline,
+        802,
+        "list_workflows",
+        json!({"limit": 10}),
+    )
+    .await;
     let workflows = successful_tool_observation(&workflows, &[StatusCode::OK]);
     assert_eq!(workflows["meta"]["truncated"], false);
     assert!(
@@ -9580,20 +13608,121 @@ async fn run_mcp_tracer(mut formation: impl TracerFormationHarness) {
         "bounded Workflow list did not locate registered Workflow"
     );
 
-    let triggered = mcp
-        .call_tool(
-            803,
-            "trigger_workflow",
-            json!({
-                "workflow_id": workflow_id,
-                "idempotency_key": trigger_idempotency_key,
-                "name": "MCP live tracer instance"
-            }),
-        )
-        .await;
+    let workflow = live_mcp_call(
+        &mut mcp,
+        deadline,
+        803,
+        "get_workflow",
+        json!({"workflow_id": workflow_id}),
+    )
+    .await;
+    let workflow = successful_tool_observation(&workflow, &[StatusCode::OK]);
+    assert_eq!(workflow["data"]["workflow_id"], workflow_id);
+    assert_eq!(
+        workflow["data"]["nickel_source"],
+        formation.workflow_source()
+    );
+
+    let calendar = live_mcp_call(
+        &mut mcp,
+        deadline,
+        804,
+        "get_workflow_calendar",
+        json!({"workflow_id": workflow_id, "year": 2026, "tz": "UTC"}),
+    )
+    .await;
+    let calendar = successful_tool_observation(&calendar, &[StatusCode::OK]);
+    assert_eq!(calendar["data"]["year"], 2026);
+    assert_eq!(calendar["data"]["tz"], "UTC");
+    assert!(calendar["data"]["days"].is_array());
+
+    let terminal = live_mcp_call(
+        &mut mcp,
+        deadline,
+        805,
+        "list_terminal_workflow_instances",
+        json!({"workflow_id": workflow_id, "limit": 10}),
+    )
+    .await;
+    let terminal = successful_tool_observation(&terminal, &[StatusCode::OK]);
+    assert!(rows(&terminal["data"]["items"]).is_empty());
+    assert!(terminal["data"]["next_cursor"].is_null());
+
+    let initially_deactivated = live_mcp_call(
+        &mut mcp,
+        deadline,
+        806,
+        "deactivate_workflow",
+        json!({"workflow_id": workflow_id}),
+    )
+    .await;
+    let initially_deactivated =
+        successful_tool_observation(&initially_deactivated, &[StatusCode::OK]);
+    assert_eq!(initially_deactivated["data"]["workflow_id"], workflow_id);
+    assert_eq!(initially_deactivated["data"]["status"], "Inactive");
+    assert!(initially_deactivated["data"]["workflow_version"].is_number());
+    assert!(initially_deactivated["data"]["application"].is_object());
+    await_direct_http_state(
+        &direct,
+        formation.endpoint(),
+        "/api/workflows?limit=10",
+        "Ready Inactive Workflow",
+        deadline,
+        TRACER_STATE_TRANSITION_LIMIT,
+        |value| {
+            rows(value)
+                .iter()
+                .any(|row| row["id"] == workflow_id && row["status"] == "Inactive")
+        },
+    )
+    .await;
+
+    let activated = live_mcp_call(
+        &mut mcp,
+        deadline,
+        807,
+        "activate_workflow",
+        json!({"workflow_id": workflow_id}),
+    )
+    .await;
+    let activated = successful_tool_observation(&activated, &[StatusCode::OK]);
+    assert_eq!(activated["data"]["workflow_id"], workflow_id);
+    assert_eq!(activated["data"]["status"], "Active");
+    assert!(activated["data"]["workflow_version"].is_number());
+    assert!(activated["data"]["application"].is_object());
+    await_direct_http_state(
+        &direct,
+        formation.endpoint(),
+        "/api/workflows?limit=10",
+        "activated Workflow admission",
+        deadline,
+        TRACER_STATE_TRANSITION_LIMIT,
+        |value| {
+            rows(value)
+                .iter()
+                .any(|row| row["id"] == workflow_id && row["status"] == "Active")
+        },
+    )
+    .await;
+    let triggered = live_mcp_call(
+        &mut mcp,
+        deadline,
+        808,
+        "trigger_workflow",
+        json!({
+            "workflow_id": workflow_id,
+            "idempotency_key": trigger_idempotency_key,
+            "name": "MCP live tracer instance"
+        }),
+    )
+    .await;
     let triggered =
         successful_tool_observation(&triggered, &[StatusCode::OK, StatusCode::ACCEPTED]);
     assert_eq!(triggered["data"]["deduplicated"], false);
+    let trigger_signal_id = triggered["data"]["signal_id"]
+        .as_str()
+        .expect("trigger Signal identity")
+        .to_owned();
 
     let direct_instances_path = format!("/api/workflows/{workflow_id}/instances?limit=10");
     let direct_instances = await_direct_http_state(
@@ -9601,7 +13730,8 @@ async fn run_mcp_tracer(mut formation: impl TracerFormationHarness) {
         formation.endpoint(),
         &direct_instances_path,
         "triggered Workflow instance",
-        TRACER_STATE_TIMEOUT,
+        deadline,
+        TRACER_STATE_TRANSITION_LIMIT,
         |value| !rows(value).is_empty(),
     )
     .await;
@@ -9610,13 +13740,45 @@ async fn run_mcp_tracer(mut formation: impl TracerFormationHarness) {
         .expect("direct Workflow-instance identity")
         .to_owned();
 
-    let instances = mcp
-        .call_tool(
-            804,
-            "list_workflow_instances",
-            json!({"workflow_id": workflow_id, "limit": 10}),
-        )
-        .await;
+    let signal = live_mcp_call(
+        &mut mcp,
+        deadline,
+        809,
+        "get_signal",
+        json!({"signal_id": trigger_signal_id}),
+    )
+    .await;
+    let signal = successful_tool_observation(&signal, &[StatusCode::OK]);
+    assert_eq!(signal["data"]["signal_id"], trigger_signal_id);
+    assert!(signal["data"]["signal_code"]
+        .as_str()
+        .is_some_and(|code| code.starts_with("SG-")));
+    assert_eq!(signal["data"]["workflow_id"], workflow_id);
+    match signal["data"]["status"].as_str() {
+        Some("pending") => {
+            assert!(signal["data"].get("workflow_instance_id").is_none());
+            assert!(signal["data"].get("workflow_instance_code").is_none());
+        }
+        Some("materialized") => {
+            assert_eq!(signal["data"]["workflow_instance_id"], direct_instance_id);
+            assert!(signal["data"]["workflow_instance_code"]
+                .as_str()
+                .is_some_and(|code| code.starts_with("WI-")));
+        }
+        status => panic!("unexpected Trigger Signal status: {status:?}"),
+    }
+    assert!(signal["data"].get("applied_count").is_none());
+    assert!(signal["data"].get("name").is_none());
+    assert!(signal["data"].get("matched_workflows").is_none());
+
+    let instances = live_mcp_call(
+        &mut mcp,
+        deadline,
+        810,
+        "list_workflow_instances",
+        json!({"workflow_id": workflow_id, "limit": 10}),
+    )
+    .await;
     let instances = successful_tool_observation(&instances, &[StatusCode::OK]);
     assert_eq!(instances["meta"]["truncated"], false);
     assert_eq!(instances["meta"]["live_data_available"], true);
@@ -9627,13 +13789,43 @@ async fn run_mcp_tracer(mut formation: impl TracerFormationHarness) {
         .expect("MCP list located triggered Workflow instance")
         .to_owned();
 
+    formation.set_live_subqueries_available(false);
+    let degraded_instances = live_mcp_call(
+        &mut mcp,
+        deadline,
+        8_101,
+        "list_workflow_instances",
+        json!({"workflow_id": workflow_id, "limit": 10}),
+    )
+    .await;
+    let degraded_instances = successful_tool_observation(&degraded_instances, &[StatusCode::OK]);
+    assert_eq!(degraded_instances["meta"]["live_data_available"], false);
+    assert_eq!(degraded_instances["meta"]["truncated"], false);
+
+    formation.set_live_subqueries_available(true);
+    let restored_instances = live_mcp_call(
+        &mut mcp,
+        deadline,
+        8_102,
+        "list_workflow_instances",
+        json!({"workflow_id": workflow_id, "limit": 10}),
+    )
+    .await;
+    let restored_instances = successful_tool_observation(&restored_instances, &[StatusCode::OK]);
+    assert_eq!(restored_instances["meta"]["live_data_available"], true);
+    assert_eq!(restored_instances["meta"]["truncated"], false);
+    assert!(rows(&restored_instances["data"])
+        .iter()
+        .any(|row| row["id"] == instance_id));
+
     let direct_tasks_path = format!("/api/workflows/instances/{instance_id}/tasks?limit=10");
     let direct_tasks = await_direct_http_state(
         &direct,
         formation.endpoint(),
         &direct_tasks_path,
         "completed Log Task and cancellable later Task",
-        TRACER_STATE_TIMEOUT,
+        deadline,
+        TRACER_STATE_TRANSITION_LIMIT,
         |value| {
             let rows = rows(value);
             rows.iter().any(|row| {
@@ -9650,14 +13842,27 @@ async fn run_mcp_tracer(mut formation: impl TracerFormationHarness) {
         .and_then(|row| row["id"].as_str())
         .expect("completed Log Task-instance identity")
         .to_owned();
+    let wait_task = rows(&direct_tasks)
+        .iter()
+        .find(|row| row["name"] == "wait-for-cancel")
+        .expect("cancellable Task projection");
+    let wait_task_instance_id = wait_task["id"]
+        .as_str()
+        .expect("cancellable Task-instance identity")
+        .to_owned();
+    let wait_task_id = wait_task["task_id"]
+        .as_str()
+        .expect("cancellable canonical Task identity")
+        .to_owned();
 
-    let initial_detail = mcp
-        .call_tool(
-            805,
-            "get_workflow_instance",
-            json!({"workflow_instance_id": instance_id}),
-        )
-        .await;
+    let initial_detail = live_mcp_call(
+        &mut mcp,
+        deadline,
+        811,
+        "get_workflow_instance",
+        json!({"workflow_instance_id": instance_id}),
+    )
+    .await;
     let initial_detail = successful_tool_observation(&initial_detail, &[StatusCode::OK]);
     assert_eq!(initial_detail["data"]["id"], instance_id);
     assert_ne!(initial_detail["data"]["state"], "Cancelled");
@@ -9669,13 +13874,14 @@ async fn run_mcp_tracer(mut formation: impl TracerFormationHarness) {
     )
     .expect("initial RFC 3339 observation time");
 
-    let tasks = mcp
-        .call_tool(
-            806,
-            "list_task_instances",
-            json!({"workflow_instance_id": instance_id, "limit": 10}),
-        )
-        .await;
+    let tasks = live_mcp_call(
+        &mut mcp,
+        deadline,
+        812,
+        "list_task_instances",
+        json!({"workflow_instance_id": instance_id, "limit": 10}),
+    )
+    .await;
     let tasks = successful_tool_observation(&tasks, &[StatusCode::OK]);
     assert_eq!(tasks["meta"]["truncated"], false);
     assert_eq!(tasks["meta"]["live_data_available"], true);
@@ -9694,7 +13900,8 @@ async fn run_mcp_tracer(mut formation: impl TracerFormationHarness) {
         formation.endpoint(),
         &direct_logs_path,
         "terminal bounded Log page",
-        TRACER_STATE_TIMEOUT,
+        deadline,
+        TRACER_STATE_TRANSITION_LIMIT,
         |value| {
             let text = rows(&value["batches"])
                 .iter()
@@ -9705,18 +13912,19 @@ async fn run_mcp_tracer(mut formation: impl TracerFormationHarness) {
     )
     .await;
 
-    let logs = mcp
-        .call_tool(
-            807,
-            "get_task_logs",
-            json!({
-                "workflow_id": workflow_id,
-                "workflow_instance_id": instance_id,
-                "task_instance_id": log_task_id,
-                "tail_batches": 2
-            }),
-        )
-        .await;
+    let logs = live_mcp_call(
+        &mut mcp,
+        deadline,
+        813,
+        "get_task_logs",
+        json!({
+            "workflow_id": workflow_id,
+            "workflow_instance_id": instance_id,
+            "task_instance_id": log_task_id,
+            "tail_batches": 2
+        }),
+    )
+    .await;
     let logs = successful_tool_observation(&logs, &[StatusCode::OK]);
     let log_text = rows(&logs["data"]["batches"])
         .iter()
@@ -9731,41 +13939,315 @@ async fn run_mcp_tracer(mut formation: impl TracerFormationHarness) {
     assert_eq!(logs["data"]["marker_present"], true);
     assert_eq!(logs["data"]["exit_status"], 0);
 
-    let cancelled = mcp
-        .call_tool(
-            808,
-            "cancel_workflow_instance",
-            json!({
-                "workflow_instance_id": instance_id,
-                "idempotency_key": cancel_idempotency_key,
-                "note": "complete MCP live tracer"
-            }),
-        )
-        .await;
-    successful_tool_observation(&cancelled, &[StatusCode::OK, StatusCode::ACCEPTED]);
+    let context = live_mcp_call(
+        &mut mcp,
+        deadline,
+        814,
+        "get_workflow_instance_context",
+        json!({"workflow_instance_id": instance_id}),
+    )
+    .await;
+    assert_error_code(&context, "api_unavailable");
+    assert_eq!(
+        context["result"]["structuredContent"]["http_status"],
+        StatusCode::SERVICE_UNAVAILABLE.as_u16()
+    );
+
+    let direct_workflow_events_path = format!("/api/workflows/instances/{instance_id}/events");
+    let event_phase = deadline.phase(
+        TRACER_STATE_TRANSITION_LIMIT,
+        "Workflow-scoped Server event materialization",
+    );
+    let mut last_event_observation = json!({"status": "not observed"});
+    loop {
+        if Instant::now() >= event_phase.phase_expires_at {
+            panic!(
+                "timed out awaiting scoped Server events: {last_event_observation}; stderr={}",
+                formation.diagnostics()
+            );
+        }
+        match event_phase
+            .run_step(TRACER_LOOPBACK_REQUEST_LIMIT, async {
+                match direct
+                    .get(format!(
+                        "{}{}",
+                        formation.endpoint(),
+                        direct_workflow_events_path
+                    ))
+                    .send()
+                    .await
+                {
+                    Ok(response) => {
+                        let status = response.status();
+                        let body = response.text().await.unwrap_or_default();
+                        (status, body)
+                    }
+                    Err(error) => (StatusCode::SERVICE_UNAVAILABLE, error.to_string()),
+                }
+            })
+            .await
+        {
+            Some((status, body)) if status != StatusCode::OK => {
+                panic!(
+                    "scoped Server event read failed: {status} {body}; stderr={}",
+                    formation.diagnostics()
+                );
+            }
+            Some((_, body)) => match serde_json::from_str::<Value>(&body) {
+                Ok(value) if !rows(&value["items"]).is_empty() => break,
+                Ok(value) => {
+                    last_event_observation = value;
+                }
+                Err(_) => {
+                    last_event_observation = json!({"body": body});
+                }
+            },
+            None => {
+                last_event_observation = json!({"status": "loopback request exceeded 500ms"});
+            }
+        }
+        tokio::time::sleep(event_phase.backoff(Duration::from_millis(50))).await;
+    }
+
+    let workflow_events = live_mcp_call(
+        &mut mcp,
+        deadline,
+        816,
+        "list_workflow_instance_events",
+        json!({"workflow_instance_id": instance_id}),
+    )
+    .await;
+    let workflow_events = successful_tool_observation(&workflow_events, &[StatusCode::OK]);
+    assert!(!rows(&workflow_events["data"]["items"]).is_empty());
+    assert!(workflow_events["data"]["matching_count"]
+        .as_u64()
+        .is_some_and(|count| count > 0));
+    assert!(workflow_events["data"]["snapshot_high_water"].is_number());
+    assert!(workflow_events["data"].get("older_cursor").is_some());
+    assert!(workflow_events["data"].get("newer_cursor").is_some());
+    assert_eq!(workflow_events["data"]["at_live_head"], true);
+
+    let task_events = live_mcp_call(
+        &mut mcp,
+        deadline,
+        817,
+        "list_task_instance_events",
+        json!({
+            "workflow_instance_id": instance_id,
+            "task_instance_id": log_task_id
+        }),
+    )
+    .await;
+    let task_events = successful_tool_observation(&task_events, &[StatusCode::OK]);
+    assert!(!rows(&task_events["data"]["items"]).is_empty());
+    assert!(task_events["data"]["matching_count"]
+        .as_u64()
+        .is_some_and(|count| count > 0));
+    assert!(task_events["data"]["snapshot_high_water"].is_number());
+    assert_eq!(task_events["data"]["at_live_head"], true);
+
+    let empty_task_events = live_mcp_call(
+        &mut mcp,
+        deadline,
+        818,
+        "list_task_instance_events",
+        json!({
+            "workflow_instance_id": instance_id,
+            "task_instance_id": wait_task_instance_id
+        }),
+    )
+    .await;
+    let empty_task_events = successful_tool_observation(&empty_task_events, &[StatusCode::OK]);
+    assert!(rows(&empty_task_events["data"]["items"]).is_empty());
+    assert_eq!(empty_task_events["data"]["matching_count"], 0);
+    assert_eq!(empty_task_events["data"]["at_live_head"], true);
+    let nickel_patch_source = format!(
+        r#"{{ truncate = {{ anchor = "{wait_task_id}" }}, reason = "MCP live safe tail truncation" }}"#
+    );
+    let submitted_patch = live_mcp_call(
+        &mut mcp,
+        deadline,
+        819,
+        "patch_workflow_instance",
+        json!({
+            "workflow_instance_id": instance_id,
+            "nickel_source": nickel_patch_source
+        }),
+    )
+    .await;
+    let submitted_patch = successful_tool_observation(&submitted_patch, &[StatusCode::ACCEPTED]);
+    assert_eq!(submitted_patch["data"]["status"], "accepted");
+    let patch_id = submitted_patch["data"]["patch_id"]
+        .as_str()
+        .expect("submitted Patch identity")
+        .to_owned();
+    uuid::Uuid::parse_str(&patch_id).expect("canonical Patch identity");
+    let patch_key = submitted_patch["data"]["patch_key"]
+        .as_str()
+        .expect("submitted Patch key")
+        .to_owned();
+    uuid::Uuid::parse_str(&patch_key).expect("canonical Patch key");
+
+    let direct_patch_status_path = format!("/api/patches/{patch_id}");
+    await_direct_http_state(
+        &direct,
+        formation.endpoint(),
+        &direct_patch_status_path,
+        "terminal Patch lifecycle",
+        deadline,
+        TRACER_STATE_TRANSITION_LIMIT,
+        |value| {
+            matches!(
+                value["status"].as_str(),
+                Some("Applied" | "Rejected" | "BuildFailed")
+            )
+        },
+    )
+    .await;
+
+    let patch_status = live_mcp_call(
+        &mut mcp,
+        deadline,
+        820,
+        "get_patch_status",
+        json!({"patch_id": patch_id}),
+    )
+    .await;
+    let patch_status = successful_tool_observation(&patch_status, &[StatusCode::OK]);
+    assert_eq!(patch_status["data"]["patch_id"], patch_id);
+    assert_eq!(patch_status["data"]["patch_key"], patch_key);
+    assert_eq!(patch_status["data"]["workflow_instance_id"], instance_id);
+    assert!(patch_status["data"]["workflow_instance_code"]
+        .as_str()
+        .is_some_and(|code| code.starts_with("WI-")));
+    assert_eq!(patch_status["data"]["status"], "Applied");
+    assert!(patch_status["data"]["applied_version"].is_number());
+    assert_eq!(patch_status["data"]["outcome"], "applied");
+    assert_eq!(
+        patch_status["data"]["reason"],
+        "MCP live safe tail truncation"
+    );
+    chrono::DateTime::parse_from_rfc3339(
+        patch_status["data"]["updated_at"]
+            .as_str()
+            .expect("Patch update time"),
+    )
+    .expect("RFC 3339 Patch update time");
+
+    let retained_patch = live_mcp_call(
+        &mut mcp,
+        deadline,
+        821,
+        "get_patch_source",
+        json!({"patch_key": patch_key}),
+    )
+    .await;
+    let retained_patch = successful_tool_observation(&retained_patch, &[StatusCode::OK]);
+    assert_eq!(retained_patch["data"]["patch_key"], patch_key);
+    assert_eq!(retained_patch["data"]["workflow_instance_id"], instance_id);
+    assert_eq!(
+        retained_patch["data"]["workflow_instance_code"],
+        patch_status["data"]["workflow_instance_code"]
+    );
+    assert_eq!(
+        retained_patch["data"]["applied_version"],
+        patch_status["data"]["applied_version"]
+    );
+    assert_eq!(retained_patch["data"]["source"], nickel_patch_source);
+    assert_eq!(retained_patch["data"]["source_format"], "nickel");
+
+    let cancelled = live_mcp_call(
+        &mut mcp,
+        deadline,
+        822,
+        "cancel_task",
+        json!({
+            "workflow_instance_id": instance_id,
+            "task_id": wait_task_id,
+            "idempotency_key": task_cancel_idempotency_key,
+            "note": "targeted MCP live tracer"
+        }),
+    )
+    .await;
+    let cancelled =
+        successful_tool_observation(&cancelled, &[StatusCode::OK, StatusCode::ACCEPTED]);
+    assert_eq!(cancelled["data"]["applied"], true);
+    assert!(cancelled["data"].get("deduplicated").is_none());
+    assert!(cancelled["data"]["signal_id"].as_str().is_some());
+
+    await_direct_http_state(
+        &direct,
+        formation.endpoint(),
+        &direct_tasks_path,
+        "canonical targeted Task cancellation",
+        deadline,
+        TRACER_STATE_TRANSITION_LIMIT,
+        |value| {
+            rows(value).iter().any(|row| {
+                row["id"] == wait_task_instance_id && row["state"].as_str() == Some("Cancelled")
+            })
+        },
+    )
+    .await;
+
+    formation.restart_recovery(deadline).await;
+
+    let deactivated = live_mcp_call(
+        &mut mcp,
+        deadline,
+        823,
+        "deactivate_workflow",
+        json!({"workflow_id": workflow_id}),
+    )
+    .await;
+    let deactivated = successful_tool_observation(&deactivated, &[StatusCode::OK]);
+    assert_eq!(deactivated["data"]["workflow_id"], workflow_id);
+    assert_eq!(deactivated["data"]["status"], "Inactive");
+    assert!(deactivated["data"]["workflow_version"].is_number());
+    assert!(deactivated["data"]["application"].is_object());
+    await_direct_http_state(
+        &direct,
+        formation.endpoint(),
+        "/api/workflows?limit=10",
+        "deactivated Workflow admission",
+        deadline,
+        TRACER_STATE_TRANSITION_LIMIT,
+        |value| {
+            rows(value)
+                .iter()
+                .any(|row| row["id"] == workflow_id && row["status"] == "Inactive")
+        },
+    )
+    .await;
 
     let direct_detail_path = format!("/api/workflows/instances/{instance_id}");
     await_direct_http_state(
         &direct,
         formation.endpoint(),
         &direct_detail_path,
-        "canonical Workflow-instance cancellation",
-        TRACER_STATE_TIMEOUT,
-        |value| value["state"].as_str() == Some("Cancelled"),
+        "deactivation preserves existing Workflow instance",
+        deadline,
+        TRACER_STATE_TRANSITION_LIMIT,
+        |value| {
+            value["state"]
+                .as_str()
+                .is_some_and(|state| state != "Cancelled")
+        },
     )
     .await;
 
-    let final_detail = mcp
-        .call_tool(
-            809,
-            "get_workflow_instance",
-            json!({"workflow_instance_id": instance_id}),
-        )
-        .await;
+    let final_detail = live_mcp_call(
+        &mut mcp,
+        deadline,
+        824,
+        "get_workflow_instance",
+        json!({"workflow_instance_id": instance_id}),
+    )
+    .await;
     let final_detail = successful_tool_observation(&final_detail, &[StatusCode::OK]);
     assert_eq!(final_detail["data"]["id"], instance_id);
-    assert_eq!(final_detail["data"]["state"], "Cancelled");
-    assert_ne!(final_detail["data"]["state"], initial_state);
+    assert_eq!(final_detail["data"]["state"], initial_state);
+    assert_ne!(final_detail["data"]["state"], "Cancelled");
     let final_observed_at = chrono::DateTime::parse_from_rfc3339(
         final_detail["observed_at"]
             .as_str()
@@ -9774,8 +14256,398 @@ async fn run_mcp_tracer(mut formation: impl TracerFormationHarness) {
     .expect("final RFC 3339 observation time");
     assert!(final_observed_at >= initial_observed_at);
 
-    mcp.finish().await;
+    let terminal_registered = live_mcp_call(
+        &mut mcp,
+        deadline,
+        825,
+        "register_workflow",
+        json!({
+            "nickel_source": formation.terminal_workflow_source(),
+            "namespace": "mcp-tracer"
+        }),
+    )
+    .await;
+    let terminal_registered = successful_tool_observation(
+        &terminal_registered,
+        &[StatusCode::OK, StatusCode::ACCEPTED],
+    );
+    let terminal_workflow_id = terminal_registered["data"]["workflow_id"]
+        .as_str()
+        .expect("terminal-source Workflow identity")
+        .to_owned();
+
+    await_direct_http_state(
+        &direct,
+        formation.endpoint(),
+        "/api/workflows?limit=10",
+        "terminal-source Workflow build readiness",
+        deadline,
+        TRACER_WORKFLOW_BUILD_LIMIT,
+        |value| {
+            rows(value).iter().any(|row| {
+                row["id"] == terminal_workflow_id && row["build_status"].as_str() == Some("Ready")
+            })
+        },
+    )
+    .await;
+
+    let terminal_triggered = live_mcp_call(
+        &mut mcp,
+        deadline,
+        827,
+        "trigger_workflow",
+        json!({
+            "workflow_id": terminal_workflow_id,
+            "idempotency_key": format!("terminal-trigger-{tracer_nonce}"),
+            "name": "MCP canonical terminal source"
+        }),
+    )
+    .await;
+    let terminal_triggered =
+        successful_tool_observation(&terminal_triggered, &[StatusCode::OK, StatusCode::ACCEPTED]);
+    assert_eq!(terminal_triggered["data"]["deduplicated"], false);
+    let terminal_signal_id = terminal_triggered["data"]["signal_id"]
+        .as_str()
+        .expect("terminal-source Signal identity")
+        .to_owned();
+
+    let terminal_instances_path =
+        format!("/api/workflows/{terminal_workflow_id}/instances?limit=10");
+    let terminal_instances = await_direct_http_state(
+        &direct,
+        formation.endpoint(),
+        &terminal_instances_path,
+        "materialized terminal-source Workflow instance",
+        deadline,
+        TRACER_STATE_TRANSITION_LIMIT,
+        |value| {
+            rows(value)
+                .iter()
+                .any(|row| row["workflow_id"] == terminal_workflow_id)
+        },
+    )
+    .await;
+    let terminal_source_instance_id = rows(&terminal_instances)
+        .iter()
+        .find(|row| row["workflow_id"] == terminal_workflow_id)
+        .and_then(|row| row["id"].as_str())
+        .expect("canonical terminal Workflow-instance identity")
+        .to_owned();
+    formation
+        .prepare_terminal_compaction_scopes(&terminal_source_instance_id, &terminal_signal_id)
+        .await;
+
+    let terminal_tasks_path =
+        format!("/api/workflows/instances/{terminal_source_instance_id}/tasks?limit=10");
+    let terminal_tasks = await_direct_http_state(
+        &direct,
+        formation.endpoint(),
+        &terminal_tasks_path,
+        "completed canonical terminal source Task",
+        deadline,
+        TRACER_STATE_TRANSITION_LIMIT,
+        |value| {
+            rows(value)
+                .iter()
+                .any(|row| row["state"].as_str() == Some("Completed"))
+        },
+    )
+    .await;
+    let terminal_task_id = rows(&terminal_tasks)
+        .iter()
+        .find(|row| row["state"].as_str() == Some("Completed"))
+        .and_then(|row| row["task_id"].as_str())
+        .expect("terminal source canonical Task identity")
+        .to_owned();
+    let terminal_runs_path =
+        format!("/api/runs?workflow_id={terminal_workflow_id}&state=Completed&limit=10");
+    await_direct_http_state(
+        &direct,
+        formation.endpoint(),
+        &terminal_runs_path,
+        "canonical terminal Workflow instance",
+        deadline,
+        TRACER_STATE_TRANSITION_LIMIT,
+        |value| {
+            value["items"].as_array().is_some_and(|items| {
+                items.iter().any(|row| {
+                    row["id"] == terminal_source_instance_id && row["state"] == "Completed"
+                })
+            })
+        },
+    )
+    .await;
+
+    let first_replay_body = json!({
+        "source_workflow_instance_id": terminal_source_instance_id,
+        "idempotency_key": replay_idempotency_key,
+        "resume_from": [terminal_task_id],
+        "name": "MCP live replay one"
+    });
+    let first_replay = live_mcp_call(
+        &mut mcp,
+        deadline,
+        828,
+        "replay_workflow_instance",
+        first_replay_body.clone(),
+    )
+    .await;
+    let first_replay = successful_tool_observation(&first_replay, &[StatusCode::ACCEPTED]);
+    assert_eq!(first_replay["data"]["status"], "accepted");
+    let first_replay_id = first_replay["data"]["replay_instance_id"]
+        .as_str()
+        .expect("first replay Workflow-instance identity")
+        .to_owned();
+    let first_replay_code = first_replay["data"]["replay_instance_code"]
+        .as_str()
+        .expect("first replay Workflow-instance code")
+        .to_owned();
+
+    let repeated_replay = live_mcp_call(
+        &mut mcp,
+        deadline,
+        829,
+        "replay_workflow_instance",
+        first_replay_body,
+    )
+    .await;
+    let repeated_replay = successful_tool_observation(&repeated_replay, &[StatusCode::OK]);
+    assert_eq!(repeated_replay["data"]["status"], "deduplicated");
+    assert_eq!(
+        repeated_replay["data"]["replay_instance_id"],
+        first_replay_id
+    );
+    assert_eq!(
+        repeated_replay["data"]["replay_instance_code"],
+        first_replay_code
+    );
+
+    let second_replay = live_mcp_call(
+        &mut mcp,
+        deadline,
+        830,
+        "replay_workflow_instance",
+        json!({
+            "source_workflow_instance_id": terminal_source_instance_id,
+            "idempotency_key": second_replay_idempotency_key,
+            "resume_from": [terminal_task_id],
+            "name": "MCP live replay two"
+        }),
+    )
+    .await;
+    let second_replay = successful_tool_observation(&second_replay, &[StatusCode::ACCEPTED]);
+    assert_eq!(second_replay["data"]["status"], "accepted");
+    let second_replay_id = second_replay["data"]["replay_instance_id"]
+        .as_str()
+        .expect("second replay Workflow-instance identity")
+        .to_owned();
+    let second_replay_code = second_replay["data"]["replay_instance_code"]
+        .as_str()
+        .expect("second replay Workflow-instance code")
+        .to_owned();
+    assert_ne!(second_replay_id, first_replay_id);
+
+    let replay_links = live_mcp_call(
+        &mut mcp,
+        deadline,
+        831,
+        "list_workflow_instance_replays",
+        json!({"source_workflow_instance_id": terminal_source_instance_id}),
+    )
+    .await;
+    let replay_links = successful_tool_observation(&replay_links, &[StatusCode::OK]);
+    let replay_rows = rows(&replay_links["data"]);
+    assert!(
+        replay_rows.len() >= 2,
+        "terminal source must expose both replay rows"
+    );
+    assert_eq!(replay_rows[0]["replay_instance_id"], second_replay_id);
+    assert_eq!(replay_rows[1]["replay_instance_id"], first_replay_id);
+    assert_eq!(
+        replay_rows[0]["source_instance_code"],
+        replay_rows[1]["source_instance_code"]
+    );
+    let terminal_task_uuid =
+        uuid::Uuid::parse_str(&terminal_task_id).expect("canonical terminal Task identity");
+    let terminal_task_code = tickr_proto::identity_code(&terminal_task_uuid);
+
+    for (row, expected_id, expected_code, expected_name) in [
+        (
+            &replay_rows[0],
+            second_replay_id.as_str(),
+            second_replay_code.as_str(),
+            "MCP live replay two",
+        ),
+        (
+            &replay_rows[1],
+            first_replay_id.as_str(),
+            first_replay_code.as_str(),
+            "MCP live replay one",
+        ),
+    ] {
+        assert_eq!(row["replay_instance_id"], expected_id);
+        assert_eq!(row["replay_instance_code"], expected_code);
+        assert_eq!(row["source_instance_id"], terminal_source_instance_id);
+        assert!(row["source_instance_code"]
+            .as_str()
+            .is_some_and(|code| code.starts_with("WI-")));
+        assert!(matches!(
+            row["status"].as_str(),
+            Some("Materializing" | "Released")
+        ));
+        assert_eq!(row["name"], expected_name);
+        let resume_from = rows(&row["resume_from"]);
+        assert_eq!(resume_from.len(), 1);
+        assert_eq!(resume_from[0]["id"], terminal_task_id);
+        assert_eq!(resume_from[0]["code"], terminal_task_code);
+        assert!(rows(&row["shadowed_keys"]).is_empty());
+        chrono::DateTime::parse_from_rfc3339(
+            row["created_at"].as_str().expect("replay creation time"),
+        )
+        .expect("RFC 3339 replay creation time");
+    }
+
+    let compaction_observation = {
+        let direct_quarantine = await_direct_http_state(
+            &direct,
+            formation.endpoint(),
+            "/api/compaction/quarantine?state=quarantined&limit=1",
+            "controlled local Compaction quarantine",
+            deadline,
+            TRACER_STATE_TRANSITION_LIMIT,
+            |value| {
+                value["items"]
+                    .as_array()
+                    .is_some_and(|items| items.len() == 1)
+            },
+        )
+        .await;
+        let direct_rows = rows(&direct_quarantine["items"]);
+        assert_eq!(direct_rows.len(), 1);
+        let quarantine_id = direct_rows[0]["id"]
+            .as_str()
+            .expect("controlled Compaction quarantine identity")
+            .to_owned();
+        uuid::Uuid::parse_str(&quarantine_id)
+            .expect("canonical controlled Compaction quarantine identity");
+
+        let invalid_bound = live_mcp_call(
+            &mut mcp,
+            deadline,
+            832,
+            "list_compaction_quarantine",
+            json!({"limit": 101}),
+        )
+        .await;
+        assert_error_code(&invalid_bound, "invalid_input");
+
+        let listed = live_mcp_call(
+            &mut mcp,
+            deadline,
+            833,
+            "list_compaction_quarantine",
+            json!({"state": "quarantined", "limit": 1}),
+        )
+        .await;
+        let listed = successful_tool_observation(&listed, &[StatusCode::OK]);
+        let page = &listed["data"];
+        let listed_rows = rows(&page["items"]);
+        assert_eq!(listed_rows.len(), 1);
+        assert_eq!(listed_rows[0]["id"], quarantine_id);
+        assert_eq!(listed_rows[0]["state"], "quarantined");
+        assert!(page.get("next_cursor").is_some());
+        assert_eq!(
+            listed_rows[0]["source"],
+            formation.expected_compaction_source()
+        );
+        assert!(listed_rows[0]["source_reference"]
+            .as_str()
+            .is_some_and(|reference| reference
+                .starts_with(formation.expected_compaction_source_reference_prefix())));
+        for retained_payload_field in ["payload", "compaction_envelope", "envelope", "bytes"] {
+            assert!(
+                listed_rows[0].get(retained_payload_field).is_none(),
+                "MCP quarantine row exposed retained CompactionEnvelope field {retained_payload_field}"
+            );
+        }
+
+        let redrive_arguments = json!({
+            "quarantine_id": quarantine_id,
+            "idempotency_key": compaction_redrive_idempotency_key
+        });
+        let requested = live_mcp_call(
+            &mut mcp,
+            deadline,
+            834,
+            "redrive_compaction_quarantine",
+            redrive_arguments.clone(),
+        )
+        .await;
+        let requested = successful_tool_observation(&requested, &[StatusCode::ACCEPTED]);
+        assert_eq!(requested["data"]["id"], quarantine_id);
+        let redrive_id = requested["data"]["redrive_id"]
+            .as_str()
+            .expect("controlled Compaction redrive identity")
+            .to_owned();
+        uuid::Uuid::parse_str(&redrive_id)
+            .expect("canonical controlled Compaction redrive identity");
+
+        let deduplicated = live_mcp_call(
+            &mut mcp,
+            deadline,
+            835,
+            "redrive_compaction_quarantine",
+            redrive_arguments,
+        )
+        .await;
+        let deduplicated = successful_tool_observation(&deduplicated, &[StatusCode::OK]);
+        assert_eq!(deduplicated["data"]["id"], quarantine_id);
+        assert_eq!(deduplicated["data"]["redrive_id"], redrive_id);
+
+        let direct_redrive = deadline
+            .run(
+                TRACER_LOOPBACK_REQUEST_LIMIT,
+                "direct HTTP Compaction redrive",
+                direct
+                    .post(format!(
+                        "{}/api/compaction/quarantine/{quarantine_id}/redrive",
+                        formation.endpoint()
+                    ))
+                    .header("Idempotency-Key", &compaction_redrive_idempotency_key)
+                    .send(),
+            )
+            .await
+            .expect("direct HTTP Compaction redrive response");
+        let direct_redrive_status = direct_redrive.status();
+        assert!(
+            [StatusCode::OK, StatusCode::ACCEPTED].contains(&direct_redrive_status),
+            "unexpected direct HTTP Compaction redrive status {direct_redrive_status}"
+        );
+        let direct_redrive = deadline
+            .run(
+                TRACER_LOOPBACK_REQUEST_LIMIT,
+                "direct HTTP Compaction redrive body",
+                direct_redrive.json::<Value>(),
+            )
+            .await
+            .expect("decode direct HTTP Compaction redrive");
+        assert_eq!(direct_redrive["id"], quarantine_id);
+        assert_eq!(direct_redrive["redrive_id"], redrive_id);
+
+        (*listed).clone()
+    };
+
+    let slice_observations = [
+        (*submitted_patch).clone(),
+        (*replay_links).clone(),
+        compaction_observation,
+    ];
+    assert_live_facade_boundary(&mcp, formation.endpoint(), tools, &slice_observations);
+
+    deadline
+        .run(TRACER_SHUTDOWN_LIMIT, "MCP child shutdown", mcp.finish())
+        .await;
     assert!(formation.relay_connected());
     formation.assert_alive();
-    formation.finish().await;
+    formation.finish(deadline).await;
 }

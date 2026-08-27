@@ -339,7 +339,9 @@ async fn persist_compaction_projection_inner(
     }
 
     if let Some(nats_client) = nats {
-        match crate::signal_captures_cleanup::on_workflow_terminal(&repository, nats_client, wi_id)
+        let cleaner =
+            crate::signal_captures_cleanup::NatsSignalCaptureScopeCleaner::new(nats_client.clone());
+        match crate::signal_captures_cleanup::on_workflow_terminal(repository, &cleaner, wi_id)
             .await
         {
             Ok(touched) if !touched.is_empty() => {

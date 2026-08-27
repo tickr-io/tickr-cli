@@ -5023,6 +5023,69 @@ paths:
         '500':
           description: Public API contract.
       summary: API operation
+  /api/workflows/instances/{instance}/loops/{name}/control:
+    post:
+      description: Public API contract.
+      operationId: loop_control_handler
+      parameters:
+      - description: Public API contract.
+        in: path
+        name: instance
+        required: true
+        schema:
+          format: uuid
+          type: string
+      - description: Public API contract.
+        in: path
+        name: name
+        required: true
+        schema:
+          type: string
+      - description: Public API contract.
+        in: header
+        name: Idempotency-Key
+        required: true
+        schema:
+          format: uuid
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoopControlBody'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoopControlResult'
+          description: Public API contract.
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoopControlErrorResponse'
+          description: Public API contract.
+        '404':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoopControlErrorResponse'
+          description: Public API contract.
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoopControlErrorResponse'
+          description: Public API contract.
+        '502':
+          description: Public API contract.
+        '503':
+          description: Public API contract.
+        '504':
+          description: Public API contract.
+      summary: Control a live Loop activation
   /api/workflows/instances/{workflow_instance_id}/tasks/{task_instance_id}/events:
     get:
       operationId: list_task_instance_events_handler
@@ -5121,69 +5184,6 @@ paths:
         '503':
           description: Public API contract.
       summary: List Task-instance Event history
-  /api/workflows/instances/{instance}/loops/{name}/control:
-    post:
-      description: Public API contract.
-      operationId: loop_control_handler
-      parameters:
-      - description: Public API contract.
-        in: path
-        name: instance
-        required: true
-        schema:
-          format: uuid
-          type: string
-      - description: Public API contract.
-        in: path
-        name: name
-        required: true
-        schema:
-          type: string
-      - description: Public API contract.
-        in: header
-        name: Idempotency-Key
-        required: true
-        schema:
-          format: uuid
-          type: string
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/LoopControlBody'
-        required: true
-      responses:
-        '200':
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/LoopControlResult'
-          description: Public API contract.
-        '400':
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/LoopControlErrorResponse'
-          description: Public API contract.
-        '404':
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/LoopControlErrorResponse'
-          description: Public API contract.
-        '409':
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/LoopControlErrorResponse'
-          description: Public API contract.
-        '502':
-          description: Public API contract.
-        '503':
-          description: Public API contract.
-        '504':
-          description: Public API contract.
-      summary: Control a live Loop activation
   /api/workflows/register:
     post:
       description: Public API contract.

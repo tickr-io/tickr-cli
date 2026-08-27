@@ -2653,11 +2653,13 @@ async fn all_redis_recovery_process_helper() {
             }
             .operator()
             .expect("construct final-Log operator");
+            let redrive_claim_admission = bundle.readiness_probe();
             let drain_shutdown = CancellationToken::new();
             let drain_handle = tokio::spawn(run_selected_compaction_drain(
                 staging,
                 logs,
                 scopes,
+                redrive_claim_admission,
                 Arc::clone(&repositories),
                 storage,
                 drain_shutdown.clone(),

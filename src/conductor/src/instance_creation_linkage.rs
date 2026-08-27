@@ -28,6 +28,34 @@ use crate::signal_captures;
 /// a different bucket than the executor reads from.
 const DEFAULT_CTX_NAMESPACE: &str = "default";
 
+async fn record_linkage(
+    repositories: &WriterRepositoryBundle,
+    signal_id: Uuid,
+    workflow_instance_id: Uuid,
+) -> Result<()> {
+    signal_captures::mark_materialized(repositories, signal_id, workflow_instance_id)
+        .await
+        .context("mark signal_captures materialized")?;
+    if let Err(error) = repositories
+        .record_activity_workflow_effect(signal_id, workflow_instance_id, None)
+        .await
+    {
+        eprintln!(
+            "Activity effect linkage failed for signal {} and workflow instance {}: {}",
+            signal_id, workflow_instance_id, error
+        );
+    }
+    Ok(())
+}
+
+pub async fn link_without_rehydrate(
+    repositories: &WriterRepositoryBundle,
+    signal_id: Uuid,
+    workflow_instance_id: Uuid,
+) -> Result<()> {
+    record_linkage(repositories, signal_id, workflow_instance_id).await
+}
+
 /// Reconcile a workflow-instance-creation event against the conductor's
 /// signal_captures archive: record the (signal_id → run_id) linkage, and
 /// rehydrate any missing NATS KV keys from the SQL source of truth.
@@ -43,20 +71,7 @@ pub async fn link_and_rehydrate(
     signal_id: Uuid,
     workflow_instance_id: Uuid,
 ) -> Result<()> {
-    // 1. Record the linkage. `mark_materialized` is a no-op when already set;
-    //    no need for read-then-write.
-    signal_captures::mark_materialized(repositories, signal_id, workflow_instance_id)
-        .await
-        .context("mark signal_captures materialized")?;
-    if let Err(error) = repositories
-        .record_activity_workflow_effect(signal_id, workflow_instance_id, None)
-        .await
-    {
-        eprintln!(
-            "Activity effect linkage failed for signal {} and workflow instance {}: {}",
-            signal_id, workflow_instance_id, error
-        );
-    }
+    record_linkage(repositories, signal_id, workflow_instance_id).await?;
 
     // 2. Read the archived captures so we know which keys must exist in NATS.
     let row = match signal_captures::read(repositories, signal_id)

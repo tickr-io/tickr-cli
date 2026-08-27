@@ -831,7 +831,10 @@ impl RedisScopeStore {
         scope_id: Uuid,
         now: DateTime<Utc>,
     ) -> Result<ScopeReadOutcome, RedisScopeStoreError> {
-        match self.load(scope_id).await? {
+        let generation = self.capability.guard_admission()?;
+        let loaded = self.load(scope_id).await?;
+        self.capability.guard_acknowledgement(generation)?;
+        match loaded {
             LoadedScope::Missing => Ok(ScopeReadOutcome::Missing),
             LoadedScope::Cleaned(scope) => Ok(ScopeReadOutcome::Archived(scope.public_snapshot()?)),
             LoadedScope::Current(LoadedCurrent { scope, .. })
@@ -932,6 +935,27 @@ impl RedisScopeStore {
             }
         }
         Err(RedisScopeStoreError::Unavailable)
+    }
+
+    pub async fn read_tickr_ctx_scope_for_run(
+        &self,
+        namespace: &str,
+        run_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<ScopeReadOutcome, RedisScopeStoreError> {
+        validate_scope_identity(namespace, run_id)?;
+        let mut connection = self.connection.clone();
+        let scope_id: Option<String> = redis::cmd("HGET")
+            .arg(&self.keys.owners)
+            .arg(owner_identity(namespace, run_id))
+            .query_async(&mut connection)
+            .await
+            .map_err(|error| self.redis_error(error))?;
+        let Some(scope_id) = scope_id else {
+            return Ok(ScopeReadOutcome::Missing);
+        };
+        let scope_id = Uuid::parse_str(&scope_id).map_err(|_| self.accounting_failure())?;
+        self.read_tickr_ctx_scope(scope_id, now).await
     }
 
     pub async fn snapshot_tickr_ctx_scope_for_run(
@@ -1429,6 +1453,19 @@ impl ScopeStore for RedisScopeStore {
     ) -> ScopeStoreFuture<'_, ScopeReadOutcome> {
         Box::pin(async move {
             RedisScopeStore::read_tickr_ctx_scope(self, scope_id, now)
+                .await
+                .map_err(|error| Box::new(error) as BoxedScopeStoreError)
+        })
+    }
+
+    fn read_tickr_ctx_scope_for_run<'a>(
+        &'a self,
+        namespace: &'a str,
+        run_id: &'a str,
+        now: DateTime<Utc>,
+    ) -> ScopeStoreFuture<'a, ScopeReadOutcome> {
+        Box::pin(async move {
+            RedisScopeStore::read_tickr_ctx_scope_for_run(self, namespace, run_id, now)
                 .await
                 .map_err(|error| Box::new(error) as BoxedScopeStoreError)
         })

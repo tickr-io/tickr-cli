@@ -236,6 +236,12 @@ pub trait ScopeStore: Send + Sync {
         now: DateTime<Utc>,
     ) -> ScopeStoreFuture<'_, ScopeReadOutcome>;
 
+    fn read_tickr_ctx_scope_for_run<'a>(
+        &'a self,
+        namespace: &'a str,
+        run_id: &'a str,
+        now: DateTime<Utc>,
+    ) -> ScopeStoreFuture<'a, ScopeReadOutcome>;
     fn snapshot_tickr_ctx_scope_for_run<'a>(
         &'a self,
         namespace: &'a str,
@@ -774,6 +780,32 @@ impl WriterRepositoryBundle {
         }))
     }
 
+    pub async fn read_tickr_ctx_scope_for_run(
+        &self,
+        namespace: &str,
+        run_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<ScopeReadOutcome, RepositoryError> {
+        validate_scope_identity(namespace, run_id)?;
+        let BackendPool::Sqlite(pool) = &self.pool else {
+            return Err(configuration_error(ScopeRepositoryError::RequiresSqlite));
+        };
+        let scope_id: Option<String> = sqlx::query_scalar(
+            "SELECT scope_id FROM tickr_ctx_scopes WHERE namespace = ?1 AND run_id = ?2",
+        )
+        .bind(namespace)
+        .bind(run_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(repository_sqlx_error)?;
+        let Some(scope_id) = scope_id else {
+            return Ok(ScopeReadOutcome::Missing);
+        };
+        let scope_id = Uuid::parse_str(&scope_id)
+            .map_err(|_| corrupt_value(format!("scope id `{scope_id}` is not a UUID")))?;
+        self.read_tickr_ctx_scope(scope_id, now).await
+    }
+
     /// Resolve the stable scope identity for one namespace/run pair, then
     /// commit or re-read its immutable snapshot. Compaction uses this instead
     /// of guessing an identity from a published archive envelope.
@@ -974,6 +1006,19 @@ impl ScopeStore for WriterRepositoryBundle {
     ) -> ScopeStoreFuture<'_, ScopeReadOutcome> {
         Box::pin(async move {
             WriterRepositoryBundle::read_tickr_ctx_scope(self, scope_id, now)
+                .await
+                .map_err(|error| Box::new(error) as ScopeStoreError)
+        })
+    }
+
+    fn read_tickr_ctx_scope_for_run<'a>(
+        &'a self,
+        namespace: &'a str,
+        run_id: &'a str,
+        now: DateTime<Utc>,
+    ) -> ScopeStoreFuture<'a, ScopeReadOutcome> {
+        Box::pin(async move {
+            WriterRepositoryBundle::read_tickr_ctx_scope_for_run(self, namespace, run_id, now)
                 .await
                 .map_err(|error| Box::new(error) as ScopeStoreError)
         })

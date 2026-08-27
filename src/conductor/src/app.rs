@@ -3,6 +3,7 @@ use crate::ingress_idempotency::IngressCoordinator;
 use crate::lifecycle_work::{all_nats_lifecycle_work, LifecycleWork};
 use crate::nats_ingress;
 use crate::relay;
+use crate::replay_pipeline::{ReplayRelaySender, ScopeStoreReplayRelaySender};
 use crate::signal_applied_notifier::{
     all_nats_signal_applied_notifications, SignalAppliedNotificationRoles,
 };
@@ -20,6 +21,25 @@ use tickr_proto::coord::{
 };
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
+
+#[derive(Clone)]
+enum ConductorRuntimeSubstrate {
+    AllNats(async_nats::Client),
+    Selected {
+        replay_sender: Arc<dyn ReplayRelaySender>,
+        capture_cleaner: Arc<dyn signal_captures_cleanup::SignalCaptureScopeCleaner>,
+    },
+}
+
+fn validate_conductor_role_composition(role_presence: [bool; 8]) -> Result<bool> {
+    let selected_roles = role_presence.iter().all(|present| *present);
+    if role_presence.iter().any(|present| *present) && !selected_roles {
+        anyhow::bail!(
+            "Conductor role composition must select one complete formation before startup"
+        );
+    }
+    Ok(selected_roles)
+}
 
 pub async fn open_conductor_repositories(
 ) -> Result<Arc<tickr_migrations::backend::WriterRepositoryBundle>> {
@@ -75,29 +95,6 @@ pub async fn run_conductor_with_repositories(
         None,
         None,
         None,
-        liveness_deadlines,
-    )
-    .await
-}
-
-pub async fn run_conductor_with_task_events(
-    shutdown_token: CancellationToken,
-    definition_repository: Arc<tickr_migrations::backend::WriterRepositoryBundle>,
-    command_bus: Arc<dyn crate::api_commands_consumer::CommandBusConsumer>,
-    task_event_consumer: Arc<dyn TaskEventConsumer>,
-    task_event_writer: Arc<dyn TaskEventWriter>,
-    liveness_deadlines: relay::LivenessDeadlineSelection,
-) -> Result<()> {
-    run_conductor_composed(
-        shutdown_token,
-        definition_repository,
-        command_bus,
-        Some((task_event_consumer, task_event_writer)),
-        None,
-        None,
-        None,
-        None,
-        None,
         None,
         liveness_deadlines,
     )
@@ -120,6 +117,7 @@ pub async fn run_conductor_with_roles(
     ingress_coordinator: IngressCoordinator,
     signal_applied: SignalAppliedNotificationRoles,
     lifecycle_work: LifecycleWork,
+    recovery_effect_admission: Arc<dyn Fn() -> bool + Send + Sync>,
     liveness_deadlines: relay::LivenessDeadlineSelection,
 ) -> Result<()> {
     run_conductor_composed(
@@ -133,6 +131,7 @@ pub async fn run_conductor_with_roles(
         Some((event_ingress, ingress_coordinator)),
         Some(signal_applied),
         Some(lifecycle_work),
+        Some(recovery_effect_admission),
         liveness_deadlines,
     )
     .await
@@ -156,8 +155,21 @@ async fn run_conductor_composed(
     event_ingress: Option<(Arc<dyn nats_ingress::EventIngress>, IngressCoordinator)>,
     signal_applied: Option<SignalAppliedNotificationRoles>,
     lifecycle_work: Option<LifecycleWork>,
+    recovery_effect_admission: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     liveness_deadlines: relay::LivenessDeadlineSelection,
 ) -> Result<()> {
+    let role_presence = [
+        task_events.is_some(),
+        task_dispatch.is_some(),
+        task_cancellation.is_some(),
+        compaction.is_some(),
+        event_ingress.is_some(),
+        signal_applied.is_some(),
+        lifecycle_work.is_some(),
+        recovery_effect_admission.is_some(),
+    ];
+    let selected_roles = validate_conductor_role_composition(role_presence)?;
+
     println!("Starting conductor client...");
     let control_plane_http_url = tickr_proto::config::ctrl_http_url();
     let events_pull_client =
@@ -192,25 +204,51 @@ async fn run_conductor_composed(
         ),
     }
 
-    // Formation resources are admitted by the process composer only after
-    // this writer role has proved its schema.
-    let nats = async_nats::connect(tickr_proto::config::nats_url()).await?;
-    let signal_applied = match signal_applied {
-        Some(signal_applied) => signal_applied,
-        None => all_nats_signal_applied_notifications(nats.clone())
-            .await
-            .context("constructing all-NATS SignalAppliedNotifier adapter")?,
+    // Complete selected-role composition is decided before any substrate
+    // runtime client is constructed.
+    let substrate = if selected_roles {
+        let scope_store = compaction
+            .as_ref()
+            .map(|(_, _, scope_store)| scope_store.clone())
+            .expect("complete selected Conductor roles include ScopeStore");
+        ConductorRuntimeSubstrate::Selected {
+            replay_sender: Arc::new(ScopeStoreReplayRelaySender::with_admission(
+                scope_store.clone(),
+                recovery_effect_admission
+                    .clone()
+                    .expect("complete selected Conductor roles include recovery effect admission"),
+            )),
+            capture_cleaner: Arc::new(
+                signal_captures_cleanup::ScopeStoreSignalCaptureScopeCleaner::new(scope_store),
+            ),
+        }
+    } else {
+        ConductorRuntimeSubstrate::AllNats(
+            async_nats::connect(tickr_proto::config::nats_url()).await?,
+        )
+    };
+    let signal_applied = match (signal_applied, &substrate) {
+        (Some(signal_applied), ConductorRuntimeSubstrate::Selected { .. }) => signal_applied,
+        (None, ConductorRuntimeSubstrate::AllNats(nats)) => {
+            all_nats_signal_applied_notifications(nats.clone())
+                .await
+                .context("constructing all-NATS SignalAppliedNotifier adapter")?
+        }
+        _ => unreachable!("validated Conductor role composition"),
     };
     let signal_applied_notifier = signal_applied.notifier();
     let signal_applied_notifications = signal_applied.reconciliation();
 
-    let lifecycle_work = match lifecycle_work {
-        Some(lifecycle_work) => lifecycle_work,
-        None => all_nats_lifecycle_work(&nats)
+    let lifecycle_work = match (lifecycle_work, &substrate) {
+        (Some(lifecycle_work), ConductorRuntimeSubstrate::Selected { .. }) => lifecycle_work,
+        (None, ConductorRuntimeSubstrate::AllNats(nats)) => all_nats_lifecycle_work(nats)
             .await
             .context("constructing all-NATS LifecycleWork adapter")?,
+        _ => unreachable!("validated Conductor role composition"),
     };
     let (mut lifecycle_source, lifecycle_wakeups, lifecycle_inputs) = lifecycle_work.into_parts();
+    let command_lifecycle_wakeups = lifecycle_wakeups.clone();
+    let stream_lifecycle_wakeups = lifecycle_wakeups.clone();
     let (
         definition_build_notifications,
         patch_notifications,
@@ -234,6 +272,9 @@ async fn run_conductor_composed(
     let stream_task_dispatch = task_dispatch;
     let stream_task_cancellation = task_cancellation;
     let stream_compaction_staging = compaction.as_ref().map(|(staging, _, _)| staging.clone());
+    let stream_scope_store = compaction
+        .as_ref()
+        .map(|(_, _, scope_store)| scope_store.clone());
     let stream_signal_applied_notifier = Arc::clone(&signal_applied_notifier);
     let stream_tenant = tickr_proto::TenantId::from_env();
     let streaming_handle = tokio::spawn(async move {
@@ -259,20 +300,8 @@ async fn run_conductor_composed(
                     cancellation,
                     acknowledgements,
                     compaction_staging,
-                    stream_signal_applied_notifier,
-                    gate_snapshot_client.clone(),
-                    stream_tenant,
-                    liveness_deadlines,
-                )
-                .await
-            }
-            (Some((consumer, writer)), None, None, None) => {
-                relay::run_streaming_with_task_events(
-                    stream_shutdown,
-                    relay_config.clone(),
-                    stream_definitions,
-                    consumer,
-                    writer,
+                    stream_scope_store.expect("selected ScopeStore role"),
+                    stream_lifecycle_wakeups,
                     stream_signal_applied_notifier,
                     gate_snapshot_client.clone(),
                     stream_tenant,
@@ -308,29 +337,33 @@ async fn run_conductor_composed(
     let drain_shutdown = shutdown_token.clone();
     let drain_repositories = Arc::clone(&definition_repository);
     let drain_storage = system_tasks::production_log_storage()?;
-    let drain_nats = nats.clone();
+    let drain_substrate = substrate.clone();
+    let compaction_redrive_admission = recovery_effect_admission.clone();
     let compaction_drain_handle = tokio::spawn(async move {
-        let result = match compaction {
-            Some((staging, logs, scopes)) => {
+        let result = match (compaction, drain_substrate) {
+            (Some((staging, logs, scopes)), ConductorRuntimeSubstrate::Selected { .. }) => {
                 system_tasks::run_selected_compaction_drain(
                     staging,
                     logs,
                     scopes,
+                    compaction_redrive_admission
+                        .expect("selected Compaction redrive requires recovery effect admission"),
                     drain_repositories,
                     drain_storage,
                     drain_shutdown,
                 )
                 .await
             }
-            None => {
+            (None, ConductorRuntimeSubstrate::AllNats(nats)) => {
                 system_tasks::run_compaction_drain(
-                    drain_nats,
+                    nats,
                     drain_repositories,
                     drain_storage,
                     drain_shutdown,
                 )
                 .await
             }
+            _ => unreachable!("validated Conductor role composition"),
         };
         if let Err(error) = result {
             eprintln!("compaction drain error: {error}");
@@ -348,9 +381,13 @@ async fn run_conductor_composed(
     // Boot-time replay reconcile: re-drive any replay pipeline row a prior
     // conductor left `Materializing` (Trigger relayed but the ctx re-hydration
     // / release never landed before it died). Runs exactly once on startup,
-    // independently from the steady-state re-drive loop whose sender it shares.
-    let replay_sender: Arc<dyn crate::replay_pipeline::ReplayRelaySender> =
-        Arc::new(crate::replay_pipeline::DefaultReplayRelaySender { nats: nats.clone() });
+    let replay_sender = match &substrate {
+        ConductorRuntimeSubstrate::AllNats(nats) => {
+            Arc::new(crate::replay_pipeline::DefaultReplayRelaySender { nats: nats.clone() })
+                as Arc<dyn ReplayRelaySender>
+        }
+        ConductorRuntimeSubstrate::Selected { replay_sender, .. } => replay_sender.clone(),
+    };
     match crate::replay_pipeline::reconcile_orphan_replay_rows(
         definition_repository.as_ref(),
         replay_sender.as_ref(),
@@ -435,8 +472,11 @@ async fn run_conductor_composed(
         Arc<dyn nats_ingress::EventIngress>,
         IngressCoordinator,
         Arc<dyn nats_ingress::IngressWorkingSet>,
-    ) = match event_ingress {
-        Some((event_ingress, ingress_coordinator)) => (
+    ) = match (event_ingress, &substrate) {
+        (
+            Some((event_ingress, ingress_coordinator)),
+            ConductorRuntimeSubstrate::Selected { .. },
+        ) => (
             event_ingress,
             ingress_coordinator,
             Arc::new(nats_ingress::ScopeStoreIngressWorkingSet::new(
@@ -445,9 +485,9 @@ async fn run_conductor_composed(
                     .context("selected EventIngress requires the selected ScopeStore")?,
             )),
         ),
-        None => {
+        (None, ConductorRuntimeSubstrate::AllNats(nats)) => {
             let event_ingress = Arc::new(
-                nats_ingress::NatsEventIngress::connect(&nats)
+                nats_ingress::NatsEventIngress::connect(nats)
                     .await
                     .context("constructing all-NATS EventIngress adapter")?,
             );
@@ -458,6 +498,7 @@ async fn run_conductor_composed(
                 Arc::new(nats_ingress::NatsIngressWorkingSet::new(nats.clone())),
             )
         }
+        _ => unreachable!("validated Conductor role composition"),
     };
     let ingress_shutdown = shutdown_token.clone();
     let ingress_repositories = Arc::clone(&definition_repository);
@@ -480,17 +521,34 @@ async fn run_conductor_composed(
     // and dispatch each to the matching write pipeline. The shared dispatcher
     // preserves the existing typed response and HTTP-equivalent status.
     let api_commands_shutdown = shutdown_token.clone();
-    let api_commands_state = crate::api_commands_consumer::ApiCommandsState {
-        definition_repository: Arc::clone(&definition_repository),
-        nats: nats.clone(),
-        trigger_scope_store: selected_ingress_scope_store,
-        signal_applied_notifications,
-        relay_sender: Arc::new(crate::wakeup_translator::DefaultRelaySender),
-        patch_relay_sender: Arc::new(crate::patch_pipeline::DefaultPatchRelaySender),
-        gate_index: crate::gate_index_lifecycle::gate_index(),
-    };
     let api_commands_handler: Arc<dyn crate::api_commands_consumer::CommandBusHandler> =
-        Arc::new(api_commands_state);
+        match &substrate {
+            ConductorRuntimeSubstrate::AllNats(nats) => {
+                Arc::new(crate::api_commands_consumer::ApiCommandsState {
+                    definition_repository: Arc::clone(&definition_repository),
+                    nats: nats.clone(),
+                    trigger_scope_store: None,
+                    signal_applied_notifications,
+                    relay_sender: Arc::new(crate::wakeup_translator::DefaultRelaySender),
+                    patch_relay_sender: Arc::new(crate::patch_pipeline::DefaultPatchRelaySender),
+                    gate_index: crate::gate_index_lifecycle::gate_index(),
+                })
+            }
+            ConductorRuntimeSubstrate::Selected { replay_sender, .. } => {
+                Arc::new(crate::api_commands_consumer::SelectedApiCommandsState {
+                    definition_repository: Arc::clone(&definition_repository),
+                    trigger_scope_store: selected_ingress_scope_store
+                        .clone()
+                        .expect("complete selected Conductor roles include ScopeStore"),
+                    relay_sender: Arc::new(crate::wakeup_translator::DefaultRelaySender),
+                    patch_relay_sender: Arc::new(crate::patch_pipeline::DefaultPatchRelaySender),
+                    replay_relay_sender: replay_sender.clone(),
+                    lifecycle_wakeups: command_lifecycle_wakeups,
+                    signal_applied_notifications,
+                    gate_index: crate::gate_index_lifecycle::gate_index(),
+                })
+            }
+        };
     let api_commands_handle = tokio::spawn(async move {
         if let Err(e) = command_bus
             .serve(api_commands_handler, api_commands_shutdown)
@@ -535,10 +593,18 @@ async fn run_conductor_composed(
     // briefly but storage doesn't grow unbounded.
     let (sweep_shutdown_tx, sweep_shutdown_rx) = watch::channel(false);
     let sweep_repositories = Arc::clone(&definition_repository);
-    let sweep_nats = nats.clone();
+    let capture_cleaner: Arc<dyn signal_captures_cleanup::SignalCaptureScopeCleaner> =
+        match &substrate {
+            ConductorRuntimeSubstrate::AllNats(nats) => Arc::new(
+                signal_captures_cleanup::NatsSignalCaptureScopeCleaner::new(nats.clone()),
+            ),
+            ConductorRuntimeSubstrate::Selected {
+                capture_cleaner, ..
+            } => capture_cleaner.clone(),
+        };
     let sweep_handle = signal_captures_cleanup::spawn_periodic_sweep(
         sweep_repositories,
-        sweep_nats,
+        capture_cleaner,
         signal_captures_cleanup::DEFAULT_SWEEP_INTERVAL,
         chrono::Duration::from_std(signal_captures_cleanup::DEFAULT_GRACE)
             .expect("DEFAULT_GRACE fits in chrono::Duration"),
@@ -600,4 +666,28 @@ async fn run_conductor_composed(
 
     println!("Conductor stopped gracefully.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_conductor_role_composition;
+
+    #[test]
+    fn selected_role_composition_is_complete_or_fails_before_startup() {
+        assert!(!validate_conductor_role_composition([false; 8]).unwrap());
+        assert!(validate_conductor_role_composition([
+            true, false, false, false, false, false, false, false,
+        ])
+        .is_err());
+        assert!(validate_conductor_role_composition([true; 8]).unwrap());
+
+        for missing in 0..8 {
+            let mut partial = [true; 8];
+            partial[missing] = false;
+            assert!(
+                validate_conductor_role_composition(partial).is_err(),
+                "missing admitted role dependency {missing} must fail before startup"
+            );
+        }
+    }
 }

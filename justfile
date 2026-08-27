@@ -267,6 +267,53 @@ test *args:
     source .envrc
     exec python3 scripts/run_nextest_lanes.py
 
+# Explicit live Tickr Lite MCP acceptance; routine test lanes use fake API only.
+mcp-live-lite:
+    cargo test --locked -p tickr --test mcp_stdio_test tickr_lite_mcp_tracer_proves_operational_read_and_targeted_control_core -- --ignored --exact --test-threads=1
+
+# Explicit live all-NATS MCP acceptance; unavailable prerequisites fail the recipe.
+mcp-live-all-nats:
+    docker info >/dev/null
+    cargo test --locked -p tickr --test mcp_stdio_test all_nats_mcp_tracer_matches_tickr_lite_protocol_and_fresh_state -- --ignored --exact --test-threads=1
+
+# Mandatory all-Redis MCP parity acceptance; unavailable prerequisites fail closed.
+mcp-live-all-redis:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    docker info >/dev/null
+    cargo test --locked -p tickr --test mcp_stdio_test curated_tool_protocol_maps_each_call_once_and_rejects_pre_http_failures -- --exact
+    cargo test --locked -p tickr --test mcp_stdio_test operational_tools_map_each_call_once_over_stdio -- --exact
+    cargo test --locked -p tickr --test mcp_stdio_test live_tracer_complete_recipe_cannot_reset_overall_deadline -- --exact
+    output="$(cargo test --locked -p tickr --test mcp_stdio_test all_redis_mcp_tracer_proves_native_restart_recovery_and_protocol_parity -- --ignored --exact --test-threads=1 2>&1)" || {
+        status=$?
+        printf '%s\n' "$output" >&2
+        exit "$status"
+    }
+    printf '%s\n' "$output"
+    [[ "$output" == *"1 passed; 0 failed; 0 ignored;"* ]] || {
+        echo "all-Redis MCP parity scenario did not execute exactly once" >&2
+        exit 1
+    }
+
+# Mandatory all-Redis API-to-Conductor no-NATS sentinel; zero executed tests is failure.
+all-redis-no-nats-sentinel:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    docker info >/dev/null
+    cargo test --locked -p tickr_conductor --lib app::tests::selected_role_composition_is_complete_or_fails_before_startup -- --exact
+    cargo test --locked -p tickr_conductor --lib api_commands_consumer::tests::selected_api_command_state_dispatches_without_a_nats_handle -- --exact
+    cargo test --locked -p tickr --lib redis_acl_admission::tests::conductor_readiness_requires_reconstruction_binding_and_all_fourteen_roles -- --exact
+    output="$(cargo test --locked -p tickr --test mcp_stdio_test all_redis_api_to_conductor_sentinel_proves_zero_nats_connections -- --ignored --exact --test-threads=1 2>&1)" || {
+        status=$?
+        printf '%s\n' "$output" >&2
+        exit "$status"
+    }
+    printf '%s\n' "$output"
+    [[ "$output" == *"1 passed; 0 failed; 0 ignored;"* ]] || {
+        echo "all-Redis no-NATS sentinel scenario did not execute exactly once" >&2
+        exit 1
+    }
+
 # Release-confidence fallback and compatibility path for focused Cargo filters.
 test-serial *args:
     docker info >/dev/null

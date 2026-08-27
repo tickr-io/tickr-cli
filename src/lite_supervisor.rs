@@ -22,11 +22,12 @@ use tickr_api::http::health::{
 use tickr_api::http::logs_resolver::{
     EndOfStreamMarker, LocalTaskLogStore, LogBatch, LogBatchPage, LogsError, LogsResolver, TaskLogs,
 };
-use tickr_conductor::api_commands_consumer::LiteApiCommandsState;
+use tickr_conductor::api_commands_consumer::SelectedApiCommandsState;
 use tickr_conductor::build_pipeline::{
     definition_build_notifications, start_local_definition_build_worker,
     LocalDefinitionBuildWorkerConfig, NixBuildExecutor,
 };
+use tickr_conductor::lifecycle_work::LifecycleWakeups;
 use tickr_conductor::patch_pipeline::{
     local::{patch_work_notifications, start_local_patch_worker, PatchReconcilerConfig},
     DefaultPatchRelaySender,
@@ -34,9 +35,8 @@ use tickr_conductor::patch_pipeline::{
 use tickr_conductor::relay::{run_streaming_lite, LiteRelayRoles};
 use tickr_conductor::replay_pipeline::{
     local::{replay_work_notifications, start_local_replay_worker, LocalReplayWorkerConfig},
-    ReplayRelaySender,
+    ScopeStoreReplayRelaySender,
 };
-use tickr_conductor::replay_rehydration::{local_rehydration_values, RehydrationPlan};
 use tickr_conductor::signal_applied_notifier::{
     signal_applied_notifications, LocalSignalAppliedNotifier, SignalAppliedNotificationRoles,
     SignalAppliedNotifier,
@@ -330,27 +330,29 @@ impl LiteSupervisor {
 
         let notification_capacity = NonZeroUsize::new(ROLE_NOTIFICATION_CAPACITY)
             .expect("notification capacity is non-zero");
-        let (_build_notifier, build_notifications) =
+        let (build_notifier, build_notifications) =
             definition_build_notifications(notification_capacity);
-        let (_submission_notifier, submission_notifications) =
+        let (submission_notifier, submission_notifications) =
             definition_submission_notifications(notification_capacity);
-        let (_patch_notifier, patch_notifications) =
-            patch_work_notifications(notification_capacity);
+        let (patch_notifier, patch_notifications) = patch_work_notifications(notification_capacity);
         let (_replay_notifier, replay_notifications) =
             replay_work_notifications(notification_capacity);
         let (signal_notifier, signal_notifications) =
             signal_applied_notifications(notification_capacity);
 
         let patch_sender = Arc::new(DefaultPatchRelaySender);
-        let replay_sender = Arc::new(LiteReplayRelaySender {
-            scope_store: scope_store.clone(),
-        });
-        let command_state = LiteApiCommandsState {
+        let replay_sender = Arc::new(ScopeStoreReplayRelaySender::new(scope_store.clone()));
+        let command_state = SelectedApiCommandsState {
             definition_repository: writer.clone(),
             trigger_scope_store: scope_store.clone(),
             relay_sender: Arc::new(DefaultRelaySender),
             patch_relay_sender: patch_sender.clone(),
             replay_relay_sender: replay_sender.clone(),
+            lifecycle_wakeups: LifecycleWakeups::new(
+                build_notifier,
+                patch_notifier,
+                submission_notifier,
+            ),
             signal_applied_notifications: SignalAppliedNotificationRoles::new(
                 signal_notifier.clone(),
                 signal_notifications,
@@ -1305,41 +1307,6 @@ async fn run_compaction_drain(
                 }
             }
         }
-    }
-}
-struct LiteReplayRelaySender {
-    scope_store: Arc<dyn ScopeStore>,
-}
-
-#[async_trait]
-impl ReplayRelaySender for LiteReplayRelaySender {
-    async fn send(&self, signal: &tickr_proto::signal::Signal) -> Result<()> {
-        tickr_conductor::relay::send_signal(signal).await
-    }
-
-    async fn rehydrate(&self, replay_run_id: Uuid, plan: &RehydrationPlan) -> Result<()> {
-        let values = local_rehydration_values(plan)?;
-        let inputs = values
-            .iter()
-            .map(|value| ScopeValueInput {
-                key: &value.name,
-                envelope: &value.bytes,
-            })
-            .collect::<Vec<_>>();
-        let run_id = replay_run_id.to_string();
-        let claim_id = Uuid::new_v5(&replay_run_id, b"tickr-lite-rehydration");
-        self.scope_store
-            .create_tickr_ctx_scope(CreateTickrCtxScopeInput {
-                scope_id: replay_run_id,
-                namespace: "replay",
-                run_id: &run_id,
-                claim_id,
-                values: &inputs,
-                now: Utc::now(),
-            })
-            .await
-            .map_err(|error| anyhow!("committing local replay rehydration: {error}"))?;
-        Ok(())
     }
 }
 

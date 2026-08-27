@@ -58,6 +58,9 @@ pub use tickr_migrations::replay_repository::{
     ReplayLifecycleRow as ReplayRow, STATUS_MATERIALIZING, STATUS_RELEASED,
     STATUS_VERSION_UNRESOLVABLE,
 };
+use tickr_migrations::scope_repository::{
+    CreateTickrCtxScopeInput, ScopeCreationOutcome, ScopeStore, ScopeValueInput,
+};
 use tickr_proto::signal as sp;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -66,9 +69,9 @@ use tickr_ctx::envelope::{Envelope, Producer, SignalSource};
 
 use crate::canonical_json;
 use crate::replay_rehydration::{
-    apply_rehydration_via_nats, parent_hydration_gate, plan_rehydration, release_signal,
-    ArchivedCtxEntry, ArchivedRun, ArchivedTaskInstanceRow, CarriedKey, RehydrationPlan,
-    RehydrationReject,
+    apply_rehydration_via_nats, local_rehydration_values, parent_hydration_gate, plan_rehydration,
+    release_signal, ArchivedCtxEntry, ArchivedRun, ArchivedTaskInstanceRow, CarriedKey,
+    RehydrationPlan, RehydrationReject,
 };
 use crate::replay_seed::{default_resume_from, mint_replay_seed_with_loop_regions, ReplayReject};
 
@@ -198,22 +201,19 @@ fn legacy_replay_instance_id(source_instance_id: Uuid, signal_id: Uuid) -> Uuid 
     Uuid::new_v5(&REPLAY_NAMESPACE, &name)
 }
 
-/// Outbound seam for driving a replay: relaying wire `Signal`s toward the
-/// server (the replay Trigger, and the release Resume) and executing a
-/// re-hydration plan against NATS. Trait-carried — like the patch pipeline's
-/// `PatchRelaySender` — so the row / idempotency / re-drive logic is testable
-/// without a live relay or NATS.
+/// Formation-neutral outbound seam for replay effects.
+///
+/// Implementations relay the wire `Signal` and rehydrate the replay's fresh
+/// tickr-ctx scope without exposing their substrate client to the pipeline.
 #[async_trait::async_trait]
 pub trait ReplayRelaySender: Send + Sync {
-    /// Relay one wire `Signal` toward the server.
+    /// Relay one wire `Signal` toward the Server.
     async fn send(&self, signal: &sp::Signal) -> Result<()>;
-    /// Execute a re-hydration plan against the replay's fresh ctx scope (writes
-    /// the carried keys and the hydration sentinel).
+    /// Commit the carried values and hydration sentinel before release.
     async fn rehydrate(&self, replay_run_id: Uuid, plan: &RehydrationPlan) -> Result<()>;
 }
 
-/// Default sender wired against the global conductor relay channel and a NATS
-/// client for the ctx-scope writes.
+/// Fresh all-NATS replay effect adapter.
 pub struct DefaultReplayRelaySender {
     pub nats: NatsClient,
 }
@@ -223,8 +223,78 @@ impl ReplayRelaySender for DefaultReplayRelaySender {
     async fn send(&self, signal: &sp::Signal) -> Result<()> {
         crate::relay::send_signal(signal).await
     }
+
     async fn rehydrate(&self, replay_run_id: Uuid, plan: &RehydrationPlan) -> Result<()> {
         apply_rehydration_via_nats(&self.nats, replay_run_id, plan).await
+    }
+}
+
+/// Replay effect adapter backed only by the admitted ScopeStore role and a
+/// backend-neutral capability admission fence.
+pub struct ScopeStoreReplayRelaySender {
+    scope_store: Arc<dyn ScopeStore>,
+    effect_admission: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl ScopeStoreReplayRelaySender {
+    pub fn new(scope_store: Arc<dyn ScopeStore>) -> Self {
+        Self::with_admission(scope_store, Arc::new(|| true))
+    }
+
+    pub fn with_admission(
+        scope_store: Arc<dyn ScopeStore>,
+        effect_admission: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Self {
+        Self {
+            scope_store,
+            effect_admission,
+        }
+    }
+
+    fn admit_effect(&self) -> Result<()> {
+        if (self.effect_admission)() {
+            Ok(())
+        } else {
+            anyhow::bail!("replay effect admission is closed during capability reconstruction")
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ReplayRelaySender for ScopeStoreReplayRelaySender {
+    async fn send(&self, signal: &sp::Signal) -> Result<()> {
+        self.admit_effect()?;
+        crate::relay::send_signal(signal).await
+    }
+
+    async fn rehydrate(&self, replay_run_id: Uuid, plan: &RehydrationPlan) -> Result<()> {
+        self.admit_effect()?;
+        let values = local_rehydration_values(plan)?;
+        let inputs = values
+            .iter()
+            .map(|value| ScopeValueInput {
+                key: &value.name,
+                envelope: &value.bytes,
+            })
+            .collect::<Vec<_>>();
+        let run_id = replay_run_id.to_string();
+        let claim_id = Uuid::new_v5(&replay_run_id, b"tickr-replay-rehydration-v1");
+        let outcome = self
+            .scope_store
+            .create_tickr_ctx_scope(CreateTickrCtxScopeInput {
+                scope_id: replay_run_id,
+                namespace: "replay",
+                run_id: &run_id,
+                claim_id,
+                values: &inputs,
+                now: Utc::now(),
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("committing replay rehydration: {error}"))?;
+        match outcome {
+            ScopeCreationOutcome::Created | ScopeCreationOutcome::Idempotent => Ok(()),
+            other => anyhow::bail!("replay rehydration ScopeStore rejected mutation: {other:?}"),
+        }
     }
 }
 
@@ -967,6 +1037,10 @@ pub async fn fetch_row(
 #[cfg(test)]
 mod identity_tests {
     use super::*;
+    use sqlx::sqlite::SqlitePoolOptions;
+    use tickr_migrations::backend::RepositoryFactory;
+    use tickr_migrations::{apply_sqlite, sqlite_writer_options, MigrationTarget};
+    use tickr_proto::config::DataPlaneSql;
 
     #[test]
     fn replay_identity_matches_cross_plane_known_vector_and_live_lookup_prefix() {
@@ -1026,5 +1100,32 @@ mod identity_tests {
         assert!(hydrated
             .iter()
             .all(|entry| !entry.key.starts_with(&trigger_id) && !entry.key.starts_with(&gate_id)));
+    }
+
+    #[tokio::test]
+    async fn selected_replay_sender_emits_no_effect_while_reconstruction_is_closed() {
+        let directory = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", directory.path().join("scope.db").display());
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(sqlite_writer_options(&url, true).unwrap())
+            .await
+            .unwrap();
+        apply_sqlite(MigrationTarget::Conductor, &pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        let writer = Arc::new(
+            RepositoryFactory::new(DataPlaneSql::Sqlite { url })
+                .open_writer()
+                .await
+                .unwrap(),
+        );
+        let sender = ScopeStoreReplayRelaySender::with_admission(writer, Arc::new(|| false));
+
+        let error = sender.send(&sp::Signal::default()).await.unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("replay effect admission is closed"));
     }
 }

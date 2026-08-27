@@ -589,23 +589,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/workflows/instances/{workflow_instance_id}/tasks/{task_instance_id}/events": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** List Task-instance Event history */
-        get: operations["list_task_instance_events_handler"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/workflows/instances/{instance}/loops/{name}/control": {
         parameters: {
             query?: never;
@@ -620,6 +603,23 @@ export interface paths {
          * @description Public API contract.
          */
         post: operations["loop_control_handler"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/workflows/instances/{workflow_instance_id}/tasks/{task_instance_id}/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Task-instance Event history */
+        get: operations["list_task_instance_events_handler"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -3665,65 +3665,6 @@ export interface operations {
             };
         };
     };
-    list_task_instance_events_handler: {
-        parameters: {
-            query?: {
-                occurred_after?: string;
-                occurred_before?: string;
-                category?: components["schemas"]["EventCategory"][];
-                event_type?: components["schemas"]["EventType"][];
-                attention?: components["schemas"]["EventAttention"][];
-                workflow_id?: string;
-                workflow_instance_id?: string;
-                task_instance_id?: string;
-                edge_id?: string;
-                signal_id?: string;
-                patch_id?: string;
-                cursor?: string;
-            };
-            header?: never;
-            path: {
-                /** @description Public API contract. */
-                workflow_instance_id: string;
-                /** @description Public API contract. */
-                task_instance_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Public API contract. */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["EventPage"];
-                };
-            };
-            /** @description Public API contract. */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Public API contract. */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Public API contract. */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-        };
-    };
     loop_control_handler: {
         parameters: {
             query?: never;
@@ -3797,6 +3738,65 @@ export interface operations {
             };
             /** @description Public API contract. */
             504: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    list_task_instance_events_handler: {
+        parameters: {
+            query?: {
+                occurred_after?: string;
+                occurred_before?: string;
+                category?: components["schemas"]["EventCategory"][];
+                event_type?: components["schemas"]["EventType"][];
+                attention?: components["schemas"]["EventAttention"][];
+                workflow_id?: string;
+                workflow_instance_id?: string;
+                task_instance_id?: string;
+                edge_id?: string;
+                signal_id?: string;
+                patch_id?: string;
+                cursor?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Public API contract. */
+                workflow_instance_id: string;
+                /** @description Public API contract. */
+                task_instance_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Public API contract. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EventPage"];
+                };
+            };
+            /** @description Public API contract. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Public API contract. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Public API contract. */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

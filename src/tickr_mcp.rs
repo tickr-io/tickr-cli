@@ -28,6 +28,9 @@ const TRIGGER_ROUTE_SUFFIX: &str = "trigger";
 const WORKFLOW_INSTANCES_ROUTE_SUFFIX: &str = "instances";
 const CANCEL_ROUTE_SUFFIX: &str = "cancel";
 const WORKFLOW_CALENDAR_ROUTE_SUFFIX: &str = "calendar";
+const WORKFLOW_ACTIVATE_ROUTE: &str = "/api/workflows/{workflow_id}/activate";
+const WORKFLOW_DEACTIVATE_ROUTE: &str = "/api/workflows/{workflow_id}/deactivate";
+const WORKFLOW_STATUS_RESPONSE_SCHEMA: &str = "#/components/schemas/WorkflowStatusResponse";
 const TERMINAL_WORKFLOW_INSTANCES_ROUTE: &str = "/api/runs";
 const SIGNAL_ROUTE: &str = "/api/signals/{signal_id}";
 const WORKFLOW_INSTANCE_CONTEXT_ROUTE: &str = "/api/workflows/instances/{id}/context";
@@ -201,6 +204,8 @@ enum InputValidator {
     GetPatchSource,
     ListCompactionQuarantine,
     RedriveCompactionQuarantine,
+    ActivateWorkflow,
+    DeactivateWorkflow,
 }
 
 #[derive(Clone, Copy)]
@@ -228,6 +233,8 @@ enum OperationDispatch {
     GetPatchSource,
     ListCompactionQuarantine,
     RedriveCompactionQuarantine,
+    ActivateWorkflow,
+    DeactivateWorkflow,
 }
 
 enum OperationArguments {
@@ -254,6 +261,8 @@ enum OperationArguments {
     GetPatchSource(GetPatchSourceArguments),
     ListCompactionQuarantine(ListCompactionQuarantineArguments),
     RedriveCompactionQuarantine(RedriveCompactionQuarantineArguments),
+    ActivateWorkflow(WorkflowStatusArguments),
+    DeactivateWorkflow(WorkflowStatusArguments),
 }
 
 impl InputValidator {
@@ -324,6 +333,14 @@ impl InputValidator {
             Self::RedriveCompactionQuarantine => {
                 validate_redrive_compaction_quarantine_arguments(request)
                     .map(OperationArguments::RedriveCompactionQuarantine)
+            }
+            Self::ActivateWorkflow => {
+                validate_workflow_status_arguments(request, "activate_workflow")
+                    .map(OperationArguments::ActivateWorkflow)
+            }
+            Self::DeactivateWorkflow => {
+                validate_workflow_status_arguments(request, "deactivate_workflow")
+                    .map(OperationArguments::DeactivateWorkflow)
             }
         }
     }
@@ -754,6 +771,44 @@ const OPERATION_CATALOG: &[OperationCatalogEntry] = &[
         dispatch: Some(OperationDispatch::RedriveCompactionQuarantine),
         success_validator: compaction_redrive_success_response_is_valid,
     },
+    OperationCatalogEntry {
+        name: "activate_workflow",
+        description: "Activates one Workflow through exactly one acknowledged API component status-version POST. This state-changing, non-destructive, idempotent tool sends no body or idempotency key and never retries, polls, or performs follow-up reads.",
+        annotations: OperationAnnotations {
+            read_only: false,
+            destructive: false,
+            idempotent: true,
+            open_world: true,
+        },
+        input_schema: workflow_status_input_schema,
+        input_validator: InputValidator::ActivateWorkflow,
+        compatibility: Some(CompatibilityRequirement {
+            path: WORKFLOW_ACTIVATE_ROUTE,
+            method: "post",
+            required_parameters: &[],
+        }),
+        dispatch: Some(OperationDispatch::ActivateWorkflow),
+        success_validator: activate_workflow_success_response_is_valid,
+    },
+    OperationCatalogEntry {
+        name: "deactivate_workflow",
+        description: "Deactivates one Workflow through exactly one acknowledged API component status-version POST. This state-changing, non-destructive, idempotent tool sends no body or idempotency key and never retries, polls, or performs follow-up reads; existing Workflow instances continue.",
+        annotations: OperationAnnotations {
+            read_only: false,
+            destructive: false,
+            idempotent: true,
+            open_world: true,
+        },
+        input_schema: workflow_status_input_schema,
+        input_validator: InputValidator::DeactivateWorkflow,
+        compatibility: Some(CompatibilityRequirement {
+            path: WORKFLOW_DEACTIVATE_ROUTE,
+            method: "post",
+            required_parameters: &[],
+        }),
+        dispatch: Some(OperationDispatch::DeactivateWorkflow),
+        success_validator: deactivate_workflow_success_response_is_valid,
+    },
 ];
 
 fn build_tool(operation: &OperationCatalogEntry) -> Tool {
@@ -1100,6 +1155,30 @@ impl McpFacade {
             ) => {
                 self.redrive_compaction_quarantine(arguments, operation.success_validator)
                     .await
+            }
+            (
+                OperationDispatch::ActivateWorkflow,
+                OperationArguments::ActivateWorkflow(arguments),
+            ) => {
+                self.set_workflow_status(
+                    arguments,
+                    "activate",
+                    "activation",
+                    operation.success_validator,
+                )
+                .await
+            }
+            (
+                OperationDispatch::DeactivateWorkflow,
+                OperationArguments::DeactivateWorkflow(arguments),
+            ) => {
+                self.set_workflow_status(
+                    arguments,
+                    "deactivate",
+                    "deactivation",
+                    operation.success_validator,
+                )
+                .await
             }
             _ => failure_observation(
                 None,
@@ -1832,6 +1911,78 @@ impl McpFacade {
                 Some(status),
                 "invalid_api_response",
                 "API component returned an invalid Compaction-quarantine redrive response",
+            );
+        }
+        success_observation(status, data)
+    }
+
+    async fn set_workflow_status(
+        &self,
+        arguments: WorkflowStatusArguments,
+        route_suffix: &str,
+        operation_label: &str,
+        success_validator: SuccessfulResponseValidator,
+    ) -> CallToolResult {
+        let route = format!("/api/workflows/{}/{}", arguments.workflow_id, route_suffix);
+        let status_url = match self.api_endpoint.join(&route) {
+            Ok(url) => url,
+            Err(_) => {
+                return failure_observation(
+                    None,
+                    "internal",
+                    "MCP facade could not form Workflow status route",
+                );
+            }
+        };
+        let mut request = self.client.post(status_url.clone());
+        if let Some(bearer_token) = &self.bearer_token {
+            request = request.bearer_auth(bearer_token.as_ref());
+        }
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(error) => {
+                let (code, message) =
+                    classify_workflow_status_transport_failure(&error, operation_label);
+                return failure_observation(None, code, &message);
+            }
+        };
+        let status = response.status();
+        let response_body = match response.bytes().await {
+            Ok(body) => body,
+            Err(error) => {
+                let (code, message) =
+                    classify_workflow_status_transport_failure(&error, operation_label);
+                return failure_observation(Some(status), code, &message);
+            }
+        };
+        if status != StatusCode::OK {
+            let (code, fallback_message) =
+                classify_workflow_status_http_failure(status, operation_label);
+            let sensitive_values = [
+                self.bearer_token.as_deref().unwrap_or_default(),
+                self.openapi_url.as_str(),
+                status_url.as_str(),
+            ];
+            let message = safe_api_error_message(&response_body, &sensitive_values)
+                .unwrap_or(fallback_message);
+            return failure_observation(Some(status), code, &message);
+        }
+
+        let data = match serde_json::from_slice::<Value>(&response_body) {
+            Ok(data) => data,
+            Err(_) => {
+                return failure_observation(
+                    Some(status),
+                    "invalid_api_response",
+                    "API component returned an invalid Workflow status response",
+                );
+            }
+        };
+        if !success_validator(status, &response_body, &data, Some(&arguments.workflow_id)) {
+            return failure_observation(
+                Some(status),
+                "invalid_api_response",
+                "API component returned an invalid Workflow status response",
             );
         }
         success_observation(status, data)
@@ -3037,7 +3188,7 @@ fn openapi_is_compatible(document: &Value, catalog: &[OperationCatalogEntry]) ->
         else {
             return false;
         };
-        requirement.required_parameters.iter().all(|expected| {
+        let parameters_are_compatible = requirement.required_parameters.iter().all(|expected| {
             operation
                 .get("parameters")
                 .and_then(Value::as_array)
@@ -3046,8 +3197,128 @@ fn openapi_is_compatible(document: &Value, catalog: &[OperationCatalogEntry]) ->
                         .iter()
                         .any(|parameter| openapi_parameter_is_compatible(parameter, *expected))
                 })
-        })
+        });
+        let success_schema_is_compatible = match requirement.path {
+            WORKFLOW_ACTIVATE_ROUTE | WORKFLOW_DEACTIVATE_ROUTE => {
+                workflow_status_openapi_is_compatible(document, operation)
+            }
+            _ => true,
+        };
+        parameters_are_compatible && success_schema_is_compatible
     })
+}
+
+fn workflow_status_openapi_is_compatible(document: &Value, operation: &Value) -> bool {
+    let required_fields = document
+        .pointer("/components/schemas/WorkflowStatusResponse/required")
+        .and_then(Value::as_array);
+    let required_fields_are_present = required_fields.is_some_and(|required| {
+        [
+            "application",
+            "created",
+            "effect_id",
+            "status",
+            "workflow_id",
+            "workflow_version",
+        ]
+        .iter()
+        .all(|field| required.iter().any(|value| value.as_str() == Some(field)))
+    });
+    let application_variants = document
+        .pointer("/components/schemas/WorkflowStatusApplication/oneOf")
+        .and_then(Value::as_array);
+    let application_variants_are_present = application_variants.is_some_and(|variants| {
+        ["Applied", "Superseded"].iter().all(|variant| {
+            variants.iter().any(|schema| {
+                schema
+                    .pointer("/properties/kind/enum")
+                    .and_then(Value::as_array)
+                    .is_some_and(|values| {
+                        values.iter().any(|value| value.as_str() == Some(variant))
+                    })
+            })
+        })
+    });
+    let application_shapes_are_compatible = application_variants.is_some_and(|variants| {
+        let variant = |kind: &str| {
+            variants.iter().find(|schema| {
+                schema
+                    .pointer("/properties/kind/enum")
+                    .and_then(Value::as_array)
+                    .is_some_and(|values| values.iter().any(|value| value.as_str() == Some(kind)))
+            })
+        };
+        let requires = |schema: &Value, field: &str| {
+            schema
+                .get("required")
+                .and_then(Value::as_array)
+                .is_some_and(|required| required.iter().any(|value| value.as_str() == Some(field)))
+        };
+        variant("Applied").is_some_and(|schema| requires(schema, "kind"))
+            && variant("Superseded").is_some_and(|schema| {
+                requires(schema, "kind")
+                    && requires(schema, "current_version")
+                    && schema
+                        .pointer("/properties/current_version/type")
+                        .and_then(Value::as_str)
+                        == Some("integer")
+            })
+    });
+    let status_variants = document
+        .pointer("/components/schemas/WorkflowDefinitionStatus/enum")
+        .and_then(Value::as_array);
+    let status_variants_are_present = status_variants.is_some_and(|variants| {
+        ["Active", "Inactive"]
+            .iter()
+            .all(|variant| variants.iter().any(|value| value.as_str() == Some(variant)))
+    });
+
+    operation
+        .pointer("/responses/200/content/application~1json/schema/$ref")
+        .and_then(Value::as_str)
+        == Some(WORKFLOW_STATUS_RESPONSE_SCHEMA)
+        && document
+            .pointer("/components/schemas/WorkflowStatusResponse/type")
+            .and_then(Value::as_str)
+            == Some("object")
+        && required_fields_are_present
+        && [
+            (
+                "/components/schemas/WorkflowStatusResponse/properties/created/type",
+                "boolean",
+            ),
+            (
+                "/components/schemas/WorkflowStatusResponse/properties/effect_id/type",
+                "string",
+            ),
+            (
+                "/components/schemas/WorkflowStatusResponse/properties/workflow_id/type",
+                "string",
+            ),
+            (
+                "/components/schemas/WorkflowStatusResponse/properties/workflow_version/type",
+                "integer",
+            ),
+        ]
+        .iter()
+        .all(|(pointer, expected_type)| {
+            document.pointer(pointer).and_then(Value::as_str) == Some(*expected_type)
+        })
+        && document
+            .pointer("/components/schemas/WorkflowStatusResponse/properties/application/$ref")
+            .and_then(Value::as_str)
+            == Some("#/components/schemas/WorkflowStatusApplication")
+        && document
+            .pointer("/components/schemas/WorkflowStatusResponse/properties/status/$ref")
+            .and_then(Value::as_str)
+            == Some("#/components/schemas/WorkflowDefinitionStatus")
+        && application_variants_are_present
+        && application_shapes_are_compatible
+        && document
+            .pointer("/components/schemas/WorkflowDefinitionStatus/type")
+            .and_then(Value::as_str)
+            == Some("string")
+        && status_variants_are_present
 }
 
 fn openapi_parameter_is_compatible(parameter: &Value, expected: CompatibilityParameter) -> bool {
@@ -3539,6 +3810,29 @@ fn validate_get_workflow_arguments(
             None,
             "invalid_input",
             "version must be a positive integer",
+        ));
+    }
+    Ok(arguments)
+}
+
+fn validate_workflow_status_arguments(
+    request: CallToolRequestParams,
+    tool_name: &str,
+) -> std::result::Result<WorkflowStatusArguments, CallToolResult> {
+    let arguments = request.arguments.unwrap_or_default();
+    let arguments = serde_json::from_value::<WorkflowStatusArguments>(Value::Object(arguments))
+        .map_err(|_| {
+            failure_observation(
+                None,
+                "invalid_input",
+                &format!("{tool_name} arguments do not match declared schema"),
+            )
+        })?;
+    if uuid::Uuid::parse_str(&arguments.workflow_id).is_err() {
+        return Err(failure_observation(
+            None,
+            "invalid_input",
+            "workflow_id must be a UUID",
         ));
     }
     Ok(arguments)
@@ -4232,6 +4526,12 @@ struct GetWorkflowArguments {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct WorkflowStatusArguments {
+    workflow_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct GetSignalArguments {
     signal_id: String,
 }
@@ -4651,6 +4951,24 @@ fn get_workflow_input_schema() -> JsonObject {
     })
     .as_object()
     .expect("Workflow detail tool schema is an object")
+    .clone()
+}
+
+fn workflow_status_input_schema() -> JsonObject {
+    json!({
+        "type": "object",
+        "properties": {
+            "workflow_id": {
+                "type": "string",
+                "format": "uuid",
+                "description": "Required Workflow identity."
+            }
+        },
+        "required": ["workflow_id"],
+        "additionalProperties": false
+    })
+    .as_object()
+    .expect("Workflow status tool schema is an object")
     .clone()
 }
 
@@ -5488,6 +5806,65 @@ fn compaction_redrive_success_response_is_valid(
                         .is_some_and(|state| COMPACTION_QUARANTINE_STATES.contains(&state))
             })
         })
+}
+
+fn activate_workflow_success_response_is_valid(
+    status: StatusCode,
+    _body: &[u8],
+    data: &Value,
+    expected_identity: Option<&str>,
+) -> bool {
+    workflow_status_response_is_valid(status, data, expected_identity, "Active")
+}
+
+fn deactivate_workflow_success_response_is_valid(
+    status: StatusCode,
+    _body: &[u8],
+    data: &Value,
+    expected_identity: Option<&str>,
+) -> bool {
+    workflow_status_response_is_valid(status, data, expected_identity, "Inactive")
+}
+
+fn workflow_status_response_is_valid(
+    status: StatusCode,
+    data: &Value,
+    expected_identity: Option<&str>,
+    expected_status: &str,
+) -> bool {
+    status == StatusCode::OK
+        && expected_identity.is_some_and(|expected_identity| {
+            data.as_object().is_some_and(|response| {
+                response
+                    .get("application")
+                    .is_some_and(workflow_status_application_is_valid)
+                    && response.get("created").is_some_and(Value::is_boolean)
+                    && response
+                        .get("effect_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|identity| !identity.is_empty())
+                    && response.get("status").and_then(Value::as_str) == Some(expected_status)
+                    && response.get("workflow_id").and_then(Value::as_str)
+                        == Some(expected_identity)
+                    && response
+                        .get("workflow_version")
+                        .and_then(Value::as_i64)
+                        .is_some_and(|version| version > 0)
+            })
+        })
+}
+
+fn workflow_status_application_is_valid(application: &Value) -> bool {
+    application.as_object().is_some_and(|application| {
+        match application.get("kind").and_then(Value::as_str) {
+            Some("Applied") => !application.contains_key("current_version"),
+            Some("Superseded") => application
+                .get("current_version")
+                .and_then(Value::as_i64)
+                .is_some_and(|version| version > 0),
+            _ => false,
+        }
+    })
 }
 
 fn nullable_non_negative_integer_is_valid(value: &Value) -> bool {
@@ -6939,6 +7316,57 @@ fn classify_compaction_redrive_http_failure(status: StatusCode) -> (&'static str
     }
 }
 
+fn classify_workflow_status_transport_failure(
+    error: &reqwest::Error,
+    operation_label: &str,
+) -> (&'static str, String) {
+    if error.is_timeout() {
+        (
+            "timeout",
+            format!("Workflow {operation_label} request timed out"),
+        )
+    } else {
+        (
+            "api_unavailable",
+            format!("API component unavailable during Workflow {operation_label}"),
+        )
+    }
+}
+
+fn classify_workflow_status_http_failure(
+    status: StatusCode,
+    operation_label: &str,
+) -> (&'static str, String) {
+    let (code, message) = match status {
+        StatusCode::BAD_REQUEST => (
+            "invalid_input",
+            "API component rejected Workflow status input",
+        ),
+        StatusCode::UNAUTHORIZED => ("unauthenticated", "API component authentication required"),
+        StatusCode::FORBIDDEN => ("forbidden", "API component denied Workflow status request"),
+        StatusCode::NOT_FOUND => ("not_found", "Workflow was not found"),
+        StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => {
+            ("timeout", "Workflow status request timed out")
+        }
+        StatusCode::CONFLICT => (
+            "conflict",
+            "API component reported Workflow status conflict",
+        ),
+        StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE => (
+            "api_unavailable",
+            "API component unavailable for Workflow status change",
+        ),
+        StatusCode::INTERNAL_SERVER_ERROR => {
+            ("internal", "API component failed Workflow status request")
+        }
+        _ => (
+            "invalid_api_response",
+            "API component returned an unexpected Workflow status",
+        ),
+    };
+    (code, format!("{message} during {operation_label}"))
+}
+
 fn classify_cancel_transport_failure(error: &reqwest::Error) -> (&'static str, &'static str) {
     if error.is_timeout() {
         ("timeout", "Cancel request timed out")
@@ -7021,7 +7449,7 @@ mod catalog_tests {
     #[test]
     fn shipped_catalog_is_complete() {
         validate_operation_catalog(OPERATION_CATALOG).expect("shipped catalog is valid");
-        assert_eq!(OPERATION_CATALOG.len(), 23);
+        assert_eq!(OPERATION_CATALOG.len(), 25);
     }
 
     #[test]
@@ -7054,5 +7482,161 @@ mod catalog_tests {
         catalog[0].compatibility = None;
 
         assert!(validate_operation_catalog(&catalog).is_err());
+    }
+    fn dispatch_name(dispatch: OperationDispatch) -> &'static str {
+        match dispatch {
+            OperationDispatch::RegisterWorkflow => "register_workflow",
+            OperationDispatch::ListWorkflows => "list_workflows",
+            OperationDispatch::TriggerWorkflow => "trigger_workflow",
+            OperationDispatch::ListWorkflowInstances => "list_workflow_instances",
+            OperationDispatch::GetWorkflowInstance => "get_workflow_instance",
+            OperationDispatch::ListTaskInstances => "list_task_instances",
+            OperationDispatch::GetTaskLogs => "get_task_logs",
+            OperationDispatch::CancelWorkflowInstance => "cancel_workflow_instance",
+            OperationDispatch::GetWorkflow => "get_workflow",
+            OperationDispatch::GetWorkflowCalendar => "get_workflow_calendar",
+            OperationDispatch::ListTerminalWorkflowInstances => "list_terminal_workflow_instances",
+            OperationDispatch::GetSignal => "get_signal",
+            OperationDispatch::GetWorkflowInstanceContext => "get_workflow_instance_context",
+            OperationDispatch::ListWorkflowInstanceEvents => "list_workflow_instance_events",
+            OperationDispatch::ListTaskInstanceEvents => "list_task_instance_events",
+            OperationDispatch::CancelTask => "cancel_task",
+            OperationDispatch::ReplayWorkflowInstance => "replay_workflow_instance",
+            OperationDispatch::ListWorkflowInstanceReplays => "list_workflow_instance_replays",
+            OperationDispatch::PatchWorkflowInstance => "patch_workflow_instance",
+            OperationDispatch::GetPatchStatus => "get_patch_status",
+            OperationDispatch::GetPatchSource => "get_patch_source",
+            OperationDispatch::ListCompactionQuarantine => "list_compaction_quarantine",
+            OperationDispatch::RedriveCompactionQuarantine => "redrive_compaction_quarantine",
+            OperationDispatch::ActivateWorkflow => "activate_workflow",
+            OperationDispatch::DeactivateWorkflow => "deactivate_workflow",
+        }
+    }
+
+    #[test]
+    fn operational_tool_inventory_matches_approved_golden() {
+        let golden: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/mcp_operational_tool_inventory_v1.json"
+        ))
+        .expect("approved operational tool inventory parses");
+        assert_eq!(golden["schema_version"], json!(1));
+        let approved_tools = golden["tools"]
+            .as_array()
+            .expect("approved operational tool entries");
+        assert_eq!(approved_tools.len(), OPERATION_CATALOG.len());
+
+        for (operation, approved) in OPERATION_CATALOG.iter().zip(approved_tools) {
+            let listed = serde_json::to_value(build_tool(operation))
+                .expect("tools/list catalog projection serializes");
+            assert_eq!(approved["name"], listed["name"], "tool name projection");
+            assert_eq!(
+                approved["classification"],
+                json!(if operation.annotations.read_only {
+                    "read-only"
+                } else {
+                    "state-changing"
+                }),
+                "{} classification",
+                operation.name
+            );
+            assert_eq!(
+                approved["annotations"], listed["annotations"],
+                "{} annotations",
+                operation.name
+            );
+            assert_eq!(
+                approved["input_schema"], listed["inputSchema"],
+                "{} input schema",
+                operation.name
+            );
+
+            let dispatch = operation
+                .dispatch
+                .expect("approved operation has catalog dispatch");
+            assert_eq!(
+                approved["dispatch"],
+                json!(dispatch_name(dispatch)),
+                "{} dispatch",
+                operation.name
+            );
+
+            let compatibility = operation
+                .compatibility
+                .expect("approved operation has compatibility requirement");
+            assert_eq!(
+                approved["compatibility"]["method"],
+                json!(compatibility.method),
+                "{} compatibility method",
+                operation.name
+            );
+            assert_eq!(
+                approved["compatibility"]["path"],
+                json!(compatibility.path),
+                "{} compatibility path",
+                operation.name
+            );
+            let parameters = compatibility
+                .required_parameters
+                .iter()
+                .map(|parameter| {
+                    json!({
+                        "name": parameter.name,
+                        "in": parameter.location,
+                        "required": parameter.required,
+                        "schema_type": parameter.schema_type,
+                        "min_length": parameter.min_length,
+                        "max_length": parameter.max_length,
+                    })
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                approved["compatibility"]["parameters"],
+                json!(parameters),
+                "{} compatibility parameters",
+                operation.name
+            );
+
+            let schema_properties = approved["input_schema"]["properties"]
+                .as_object()
+                .expect("approved input schema properties")
+                .keys()
+                .collect::<std::collections::BTreeSet<_>>();
+            let arguments = approved["arguments"]
+                .as_object()
+                .expect("approved HTTP argument locations");
+            let located_arguments = arguments.keys().collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(
+                schema_properties, located_arguments,
+                "{} must locate every MCP argument exactly once",
+                operation.name
+            );
+            for mapping in arguments.values() {
+                let location = mapping["in"].as_str().expect("argument location");
+                assert!(
+                    matches!(location, "path" | "query" | "header" | "body"),
+                    "{} has unsupported argument location {location}",
+                    operation.name
+                );
+                let name = mapping["name"].as_str().expect("canonical argument name");
+                if location == "path" {
+                    assert!(
+                        compatibility.path.contains(&format!("{{{name}}}")),
+                        "{} path argument {name} is absent from {}",
+                        operation.name,
+                        compatibility.path
+                    );
+                }
+            }
+            for parameter in &parameters {
+                assert!(
+                    arguments.values().any(|mapping| {
+                        mapping["in"] == parameter["in"] && mapping["name"] == parameter["name"]
+                    }),
+                    "{} compatibility parameter {} lacks an approved argument mapping",
+                    operation.name,
+                    parameter["name"]
+                );
+            }
+        }
     }
 }

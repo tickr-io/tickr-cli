@@ -2,7 +2,7 @@
 
 ## Scope and authority
 
-A Coordination role is one independently contracted Data-plane responsibility with its own acknowledgement, ordering, recovery, expiry, and loss law. The Resolved formation descriptor selects one versioned protocol identity for each of the thirteen roles below. Callers depend on the role law, not on NATS, Redis, SQLite, journal, key, stream, subject, command, or script types.
+A Coordination role is one independently contracted Data-plane responsibility with its own acknowledgement, ordering, recovery, expiry, and loss law. The Resolved formation descriptor selects one versioned protocol identity for each of the fourteen roles below. Callers depend on the role law, not on NATS, Redis, SQLite, journal, key, stream, subject, command, or script types.
 
 The contract set has no universal broker or repository interface. Role-specific implementations may share durability primitives internally, but they do not erase role boundaries or expose substrate clients to callers.
 
@@ -10,9 +10,9 @@ The contract set has no universal broker or repository interface. Role-specific 
 
 | Profile | Role applicability |
 | --- | --- |
-| `all-nats` | all thirteen roles are enabled through their profile-owned versioned NATS protocols |
-| `lite-local` | eleven local roles are enabled; `IngressIdempotencyStore` and `EventIngress` are explicitly disabled |
-| `all-redis` | all thirteen roles are enabled through their profile-owned versioned Redis protocols |
+| `all-nats` | all fourteen roles are enabled through their profile-owned versioned NATS protocols |
+| `lite-local` | twelve local roles are enabled, including the read-only `ScopeReader`; `IngressIdempotencyStore` and `EventIngress` are explicitly disabled |
+| `all-redis` | all fourteen roles are enabled through their profile-owned versioned Redis protocols |
 
 Every enabled role has a stable, secret-free protocol name and positive protocol version. Disabled roles retain explicit disabled identities rather than disappearing from the descriptor. Admission requires the complete role set and all three choreography proofs together; it cannot admit a partial or cross-profile combination.
 
@@ -24,22 +24,26 @@ This phase returns secret-free capability facts and no Redis client. Role constr
 
 ## all-Redis operation manifests
 
-Each Redis role adapter owns one operation manifest at the same protocol identity selected for that Coordination role. The manifest is not an ACL policy or a shared command registry: it is the adapter's versioned declaration of the exact commands, named script SHA-256 identities, key and channel patterns, required-operation canaries, and representative cross-role and administrative operations that admission must deny. Formation admission aggregates these declarations only after all thirteen adapters have supplied them.
+Each Redis role adapter owns one operation manifest at the same protocol identity selected for that Coordination role. The manifest is not an ACL policy or a shared command registry: it is the adapter's versioned declaration of the exact commands, named script SHA-256 identities, key and channel patterns, required-operation canaries, and representative cross-role and administrative operations that admission must deny. Formation admission aggregates these declarations only after all fourteen adapters have supplied them.
 
 Commands, scripts, namespace patterns, and canary references are exact normalized sets. Required canaries may reference only an operation and key or channel pattern registered by that manifest. A cross-role denial probe uses one registered role operation against another Coordination role, while an administrative denial probe names an operation absent from the role's allowed set. Both denial classes are mandatory.
 
 Every key and channel pattern begins with `tickr:{namespace}:<coordination-role>:`. The placeholder is not a concrete namespace or endpoint. Manifest types carry no endpoint, username, password, credential, trust root, certificate content, or other secret/location field, and sensitive or location-bearing values are malformed.
 
-The manifest identity is a SHA-256 digest of its schema, Coordination role, role protocol, commands, script identities, patterns, canaries, and forbidden probes in canonical order. Entry order does not change it; changing any command, script digest, or namespace pattern does. The complete set is ordered by the canonical thirteen-role list and contributes its identities to the formation capability fingerprint.
+The manifest identity is a SHA-256 digest of its schema, Coordination role, role protocol, commands, script identities, patterns, canaries, and forbidden probes in canonical order. Entry order does not change it; changing any command, script digest, or namespace pattern does. The complete set is ordered by the canonical fourteen-role list and contributes its identities to the formation capability fingerprint.
 
 Missing, duplicate, malformed, cross-role, protocol-mismatched, or incomplete manifest sets fail before namespace inspection, Redis capability or ACL probes, client construction, or any runtime role construction. <!-- enforced-by: tickr-cli/src/redis_operation_manifest.rs::tests; tickr-cli/src/redis_formation_identity.rs::tests -->
+
+The capability monitor registers exactly fourteen reconstruction callbacks. `ScopeReader` contributes its own read-only protocol probe and reconstruction callback; it cannot borrow `ScopeStore` readiness. The generation fence and formation readiness remain closed until all fourteen callbacks succeed, and recovery opens a new generation only after the same complete callback set succeeds again.
+
+An all-Redis `ScopeReader` read checks the open generation before issuing Redis work and checks the same generation again before returning. A closed or changed fence yields the canonical unavailable live-state result rather than `Missing`, an empty scope, or a partial projection.
 
 
 ## all-NATS protocol versioning
 
-The thirteen `all-nats` role identities are one atomic version-`2` protocol set under the `tickr.all-nats.*` name family. Their subjects, streams, durable consumers, and KV buckets use only the `tickr.all_nats.v2`, `TICKR_ALL_NATS_V2`, and `tickr-all-nats-v2` resource families. A role cannot retain a version-`1` identity or an unqualified resource name while another role advances.
+The fourteen `all-nats` role identities are one atomic version-`2` protocol set under the `tickr.all-nats.*` name family. Their subjects, streams, durable consumers, and KV buckets use only the `tickr.all_nats.v2`, `TICKR_ALL_NATS_V2`, and `tickr-all-nats-v2` resource families. A role cannot retain a version-`1` identity or an unqualified resource name while another role advances.
 
-Formation admission installs or verifies the protocol-set identity before provisioning the exact static resources for `TaskDispatch`, `TaskEvents`, both `TaskCancellation` legs, `CompactionStaging`, `LogStaging`, `EventIngress`, the admitted `ScopeStore`, `IngressIdempotencyStore`, `LivenessWatchdog`, and `ExecutorFleetStatus`. Core-NATS `CommandBus`, `LifecycleWork`, and `SignalAppliedNotifier` subjects are namespace-qualified but require no persisted resource.
+Formation admission installs or verifies the protocol-set identity before provisioning the exact static resources for `TaskDispatch`, `TaskEvents`, both `TaskCancellation` legs, `CompactionStaging`, `LogStaging`, `EventIngress`, the admitted `ScopeStore`, the read-only `ScopeReader`, `IngressIdempotencyStore`, `LivenessWatchdog`, and `ExecutorFleetStatus`. Core-NATS `CommandBus`, `LifecycleWork`, and `SignalAppliedNotifier` subjects are namespace-qualified but require no persisted resource.
 
 No role adapter exposes an operation that accepts an arbitrary stream, consumer, bucket, or subject for formation setup. Legacy discovery, enumeration, migration, dual readers, compatibility consumers, and existing-deployment utilities are outside this contract.
 
@@ -58,6 +62,7 @@ No role adapter exposes an operation that accepts an arbitrary stream, consumer,
 11. **`SignalAppliedNotifier`.** Provides only a bounded advisory hint for ByTag cancellation-materialization feedback. Loss, duplication, delay, or closure cannot acknowledge delivery, alter durable Signal state, or become an audit fact; bounded reconciliation remains authoritative.
 12. **`ExecutorFleetStatus`.** Publishes expiring observational capacity metadata. Freshness, configured slots, and observed in-flight counts are diagnostic facts only; a fresh, stale, missing, duplicated, or contradictory observation cannot reserve capacity, authorize or acknowledge Task dispatch, select work, or alter queue semantics.
 13. **`EventIngress`.** Separates transport delivery identity from producer idempotency. Delivery is acknowledged only after deterministic effects, Event-variable results, and a recoverable Conductor-relay intent are durable, or after a durable permanent rejection. Transient failure, saturation, or quota pressure preserves redelivery.
+14. **`ScopeReader`.** Reads one tickr-ctx scope without exposing create, write, delete, seal, archive, or cleanup authority. All-NATS uses `tickr.all-nats.scope-reader.jetstream-kv/2`, Tickr Lite uses `tickr.scope-reader.sqlite-query-only/1`, and all-Redis uses `tickr.scope-reader.redis-read-only/1`. Its independent applicability, protocol identity, capability probe, and reconstruction callback must succeed before readiness.
 
 ## ExecutorFleetStatus law
 

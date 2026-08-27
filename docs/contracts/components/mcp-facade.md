@@ -6,7 +6,7 @@
 
 The MCP facade receives only the root process shutdown signal, stdio streams, immutable API endpoint configuration, and one HTTP client. It receives no repository, Command bus, NATS, Redis, relay, API component, or `tickr-ctx` handle and cannot read or mutate Tickr state except through the API component.
 
-The curated operation catalog exposes exactly twenty-three MCP tools, in order:
+The curated operation catalog exposes exactly twenty-five MCP tools, in order:
 
 1. `register_workflow`
 2. `list_workflows`
@@ -31,10 +31,12 @@ The curated operation catalog exposes exactly twenty-three MCP tools, in order:
 21. `get_patch_source`
 22. `list_compaction_quarantine`
 23. `redrive_compaction_quarantine`
+24. `activate_workflow`
+25. `deactivate_workflow`
 
 ## Stdio lifecycle
 
-The MCP facade supports protocol version `2025-11-25`. Initialization reports implementation name `tickr-cli` release artifact's package version. Once initialized, `tools/list` returns the twenty-three-tool curated catalog; the process does not claim any unregistered operation is available.
+The MCP facade supports protocol version `2025-11-25`. Initialization reports implementation name `tickr-cli` and the release artifact's package version. Once initialized, `tools/list` returns the twenty-five-tool curated catalog; the process does not claim any unregistered operation is available.
 
 Each stdio input line is one JSON-RPC protocol frame. Stdout is reserved exclusively for JSON-RPC output frames. Runtime and protocol diagnostics are emitted through tracing to stderr and never share stdout framing.
 
@@ -46,7 +48,9 @@ One closed operation catalog is the registration point for every MCP tool's name
 
 The catalog is valid only when every entry has a dispatch and compatibility requirement and no two entries share a tool name or canonical method/path pair. The MCP process refuses an invalid catalog. An unknown tool returns the JSON-RPC method-not-found error before input validation, OpenAPI compatibility HTTP, or operation HTTP.
 
-Before the first accepted tool call, the compatibility gate fetches `GET /api-docs/openapi.json` and requires API major/minor version `0.2`, all twenty-three catalog method/path operations, and every facade-relied-upon parameter. These include calendar `year` and `tz`; terminal-page `workflow_id`, `state`, `scheduled_from`, `scheduled_to`, `cursor`, and `limit`; canonical `limit` on three earlier bounded list operations; Workflow-detail `version`; Workflow-instance context; both scoped Server event route filters; optional string `Idempotency-Key` on Task Cancel; both replay operations; Patch submission, status, and retained-source operations; Compaction-quarantine `state`, `cursor`, and `limit`; and required string `Idempotency-Key` on Compaction redrive with `minLength: 1` and `maxLength: 200`. A missing parameter, wrong location, wrong requiredness, wrong schema type, or wrong required Compaction-redrive bound makes the document incompatible.
+Before the first accepted tool call, the compatibility gate fetches `GET /api-docs/openapi.json` and requires API major/minor version `0.2`, all twenty-five catalog method/path operations, and every facade-relied-upon parameter. These include calendar `year` and `tz`; terminal-page `workflow_id`, `state`, `scheduled_from`, `scheduled_to`, `cursor`, and `limit`; canonical `limit` on three earlier bounded list operations; Workflow-detail `version`; Workflow-instance context; both scoped Server event route filters; optional string `Idempotency-Key` on Task Cancel; both replay operations; Patch submission, status, and retained-source operations; Compaction-quarantine `state`, `cursor`, and `limit`; and required string `Idempotency-Key` on Compaction redrive with `minLength: 1` and `maxLength: 200`. A missing parameter, wrong location, wrong requiredness, wrong schema type, or wrong required Compaction-redrive bound makes the document incompatible.
+
+Compatibility additionally requires both Workflow-status POST operations to declare HTTP 200 `application/json` as the canonical `WorkflowStatusResponse`, including the `WorkflowStatusApplication` (`Applied` or `Superseded`) and `WorkflowDefinitionStatus` (`Active` or `Inactive`) schemas. A missing path, response reference, required response field, or canonical variant makes the API incompatible before any operation HTTP.
 
 An incompatible document fails accepted tool calls as `incompatible_api` before operation HTTP. An unavailable OpenAPI document fails as `api_unavailable`. Input validation precedes the compatibility gate, so invalid arguments issue neither compatibility nor operation HTTP.
 
@@ -168,6 +172,14 @@ Each accepted call sends exactly one fresh `GET /api/compaction/quarantine`, for
 
 The facade receives no Compaction-quarantine repository, Command-bus, relay, or formation-staging handle and cannot transition quarantine lifecycle directly. The API component maps redrive through the canonical `Command`; Conductor remains the sole lifecycle writer and re-stages retained bytes only through the formation-selected Compaction adapter.
 
+## Workflow status mutations
+
+`activate_workflow` and `deactivate_workflow` each require one valid Workflow identity and no other argument. Invalid identities, nulls, and additional arguments fail before compatibility or operation HTTP. Both tools are state-changing, non-destructive, and idempotent.
+
+After compatibility is proved, activation sends exactly one bodyless `POST /api/workflows/{workflow_id}/activate`; deactivation sends exactly one bodyless `POST /api/workflows/{workflow_id}/deactivate`. Neither sends an `Idempotency-Key`, performs a status preflight, retries automatically, polls, or performs a follow-up read. Deactivation prevents later Workflow-instance admission without cancelling existing Workflow instances.
+
+HTTP 200 requires the complete canonical acknowledged status-version response. The application acknowledgement is `Applied` or `Superseded` with a positive `current_version`; `created` is boolean; effect identity and Workflow identity are valid; target status is respectively `Active` or `Inactive`; Workflow version is positive. The common envelope preserves the complete response and future public fields unchanged under `data`. Invalid identity, not-found, conflict, timeout, unavailable, malformed-success, and safe transport-failure outcomes remain distinct without exposing endpoint details.
+
 ## Workflow trigger mutation
 
 `trigger_workflow` requires a valid Workflow identity and a non-empty caller-supplied idempotency key. It optionally accepts an RFC 3339 `scheduled_at` timestamp, a JSON-object `inputs` value, and a display `name` of at most 200 characters. Invalid types, identities, header values, timestamps, names, bounds, nulls, or additional arguments fail before compatibility or operation HTTP.
@@ -222,9 +234,9 @@ An encoded operation envelope of at most 524,288 bytes is returned intact. A lar
 
 ## Verification scenarios
 
-A real `tickr-cli mcp` child process negotiates initialization, reports release protocol versions, lists all twenty-three curated tools in deterministic order, and rejects an unknown tool before any HTTP.
+A real `tickr-cli mcp` child process negotiates initialization, reports release protocol versions, lists all twenty-five curated tools in deterministic order, and rejects an unknown tool before any HTTP.
 
-Stdio fake-API scenarios cover all twenty-three schemas, annotations, pre-HTTP validation, compatibility retention, canonical method/path/query/header/body mapping, exactly one operation request, response preservation, common envelopes, encoded-result and public-message bounds, stable errors, endpoint safety, bearer forwarding, secret-safe failures, redirect rejection, and one-shot ambiguous mutation outcomes without automatic retry. Workflow-detail scenarios additionally prove Default-version selection by the API component, explicit version selection, not-found, malformed, unavailable, incompatible-contract, and atomic oversized outcomes while preserving exact Nickel source and future public fields. Workflow-calendar and terminal-page scenarios add canonical filters and opaque continuation.
+Stdio fake-API scenarios cover all twenty-five schemas, annotations, pre-HTTP validation, compatibility retention, canonical method/path/query/header/body mapping, exactly one operation request, response preservation, common envelopes, encoded-result and public-message bounds, stable errors, endpoint safety, bearer forwarding, secret-safe failures, redirect rejection, and one-shot ambiguous mutation outcomes without automatic retry. Workflow-detail scenarios additionally prove Default-version selection by the API component, explicit version selection, not-found, malformed, unavailable, incompatible-contract, and atomic oversized outcomes while preserving exact Nickel source and future public fields. Workflow-calendar and terminal-page scenarios add canonical filters and opaque continuation.
 
 Signal-status scenarios prove Trigger `pending`, `materialized`, and `terminal`, Wakeup `materialized`, and Cancel `materialized` response preservation; invalid Signal identity and closed-schema rejection before HTTP; canonical compatibility; one fresh GET without follow-up operation reads; not-found, malformed, unavailable, exact-limit, and over-limit common-envelope outcomes.
 
@@ -237,5 +249,7 @@ Replay scenarios prove closed schemas reject replay seed, archived tickr-ctx sco
 Patch scenarios prove the authored-source UTF-8 bound, closed schema without idempotency input, destructive non-idempotent annotation, exact one-POST body mapping, no automatic retry after ambiguous transport, bounded `conflict` mapping, accepted Patch identity and Patch key, one fresh complete status and source read, not-found and malformed outcomes, required compatibility operations, future-field preservation, and atomic oversized-source refusal without partial source.
 
 Compaction-quarantine scenarios prove lifecycle filtering, page bounds, default limit, opaque continuation, complete failure/redrive evidence without retained envelope bytes, required bounded header compatibility, exact header-only redrive mapping, same-key requested/deduplicated convergence, competing-key conflict, one-POST ambiguous failure without automatic retry, not-found, unavailable, malformed, and atomic oversized-page outcomes.
+
+Workflow-status scenarios prove both closed identity-only schemas and annotations; both canonical response schemas are required by compatibility; `Applied` and `Superseded` acknowledgements are preserved; activation and deactivation each issue one bodyless POST with no idempotency key, preflight, retry, poll, or follow-up; malformed application, target status, version, Workflow identity, and effect identity are rejected; invalid identity, not-found, conflict, unavailable, and ambiguous transport failures retain closed safe envelopes.
 
 Catalog unit scenarios reject duplicate tool names, duplicate canonical method/path mappings, missing dispatch, and missing compatibility requirements.

@@ -345,12 +345,25 @@ async fn run_all_redis_conductor(
     let signal_applied = bundle
         .signal_applied_roles()
         .context("all-Redis Conductor requires SignalAppliedNotifier")?;
-    let lifecycle_work = bundle
-        .lifecycle_work()
-        .context("all-Redis Conductor requires LifecycleWork")?;
+    let replay_effect_admission = bundle.readiness_probe();
     let sweeper = bundle
         .conductor_liveness_sweeper()
         .context("all-Redis Conductor requires LivenessWatchdog")?;
+    bundle
+        .bind_command_bus_consumer()
+        .await
+        .context("binding the all-Redis Command-bus consumer")?;
+    let readiness_marker = bundle
+        .conductor_readiness_marker()
+        .context("all-Redis Conductor readiness requires fourteen reconstructed roles and a bound Command bus")?;
+    println!(
+        "{}",
+        serde_json::to_string(&readiness_marker)
+            .context("serializing all-Redis Conductor readiness marker")?
+    );
+    let lifecycle_work = bundle
+        .lifecycle_work()
+        .context("all-Redis Conductor requires LifecycleWork")?;
 
     let monitor = bundle.start_capability_monitor(Duration::from_secs(5), shutdown.clone());
     let sweeper_shutdown = shutdown.clone();
@@ -387,6 +400,7 @@ async fn run_all_redis_conductor(
             ingress,
             signal_applied,
             lifecycle_work,
+            replay_effect_admission,
             liveness_deadlines,
         ),
     )

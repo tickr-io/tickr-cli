@@ -85,6 +85,18 @@ pub struct LifecycleWakeups {
 }
 
 impl LifecycleWakeups {
+    pub fn new(
+        definition_build: DefinitionBuildNotifier,
+        patch: PatchWorkNotifier,
+        submission: DefinitionSubmissionNotifier,
+    ) -> Self {
+        Self {
+            definition_build,
+            patch,
+            submission,
+        }
+    }
+
     pub fn notify(&self, pipeline: LifecyclePipeline) -> bool {
         match pipeline {
             LifecyclePipeline::DefinitionBuild => self.definition_build.notify(),
