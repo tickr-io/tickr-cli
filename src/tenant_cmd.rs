@@ -9,6 +9,8 @@ use tickr_proto::TenantId;
 use uuid::Uuid;
 
 const TENANT_ADMINISTRATION_URL: &str = "http://127.0.0.1:7000/v1/tenants";
+#[cfg(debug_assertions)]
+const TEST_TENANT_ADMINISTRATION_URL_ENV: &str = "TICKR_TEST_TENANT_ADMINISTRATION_URL";
 
 #[derive(Subcommand)]
 pub enum TenantCommand {
@@ -136,6 +138,32 @@ pub async fn run(command: TenantCommand) -> Result<()> {
     }
 }
 
+fn tenant_administration_url() -> Result<String> {
+    #[cfg(debug_assertions)]
+    let candidate = std::env::var(TEST_TENANT_ADMINISTRATION_URL_ENV)
+        .unwrap_or_else(|_| TENANT_ADMINISTRATION_URL.to_owned());
+    #[cfg(not(debug_assertions))]
+    let candidate = TENANT_ADMINISTRATION_URL.to_owned();
+
+    let url = reqwest::Url::parse(&candidate)
+        .map_err(|_| anyhow!("Private Tenant administration API URL is invalid"))?;
+    let loopback = url
+        .host_str()
+        .and_then(|host| host.parse::<std::net::IpAddr>().ok())
+        .is_some_and(|address| address.is_loopback());
+    if url.scheme() != "http"
+        || !loopback
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/v1/tenants"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        bail!("Private Tenant administration API URL must be loopback HTTP at /v1/tenants");
+    }
+    Ok(url.as_str().trim_end_matches('/').to_owned())
+}
+
 async fn register(slug: String, display_name: String, expires_at: String) -> Result<()> {
     let tenant_slug = slug.trim();
     if tenant_slug.is_empty() {
@@ -147,8 +175,9 @@ async fn register(slug: String, display_name: String, expires_at: String) -> Res
     validate_expiry(&expires_at)?;
 
     let client = administration_client()?;
+    let administration_url = tenant_administration_url()?;
     let response = client
-        .post(TENANT_ADMINISTRATION_URL)
+        .post(administration_url)
         .json(&RegisterTenantRequest {
             tenant_slug,
             display_name: &display_name,
@@ -170,8 +199,9 @@ async fn register(slug: String, display_name: String, expires_at: String) -> Res
 }
 
 async fn list() -> Result<()> {
+    let administration_url = tenant_administration_url()?;
     let response = administration_client()?
-        .get(TENANT_ADMINISTRATION_URL)
+        .get(administration_url)
         .send()
         .await
         .map_err(|_| anyhow!("Private Tenant administration API request failed"))?;
@@ -194,8 +224,9 @@ async fn show(slug: String) -> Result<()> {
     }
 
     let tenant_id = TenantId::from_slug(tenant_slug);
+    let administration_url = tenant_administration_url()?;
     let response = administration_client()?
-        .get(format!("{TENANT_ADMINISTRATION_URL}/{tenant_id}"))
+        .get(format!("{administration_url}/{tenant_id}"))
         .send()
         .await
         .map_err(|_| anyhow!("Private Tenant administration API request failed"))?;
@@ -219,7 +250,8 @@ async fn issue(slug: String, expires_at: String) -> Result<()> {
     validate_expiry(&expires_at)?;
 
     let tenant_id = TenantId::from_slug(tenant_slug);
-    let url = format!("{TENANT_ADMINISTRATION_URL}/{tenant_id}/credentials");
+    let administration_url = tenant_administration_url()?;
+    let url = format!("{administration_url}/{tenant_id}/credentials");
     let response = administration_client()?
         .post(url)
         .json(&IssueCredentialRequest {
@@ -247,7 +279,8 @@ async fn revoke(slug: String, credential_id: Uuid) -> Result<()> {
     }
 
     let tenant_id = TenantId::from_slug(tenant_slug);
-    let url = format!("{TENANT_ADMINISTRATION_URL}/{tenant_id}/credentials/{credential_id}/revoke");
+    let administration_url = tenant_administration_url()?;
+    let url = format!("{administration_url}/{tenant_id}/credentials/{credential_id}/revoke");
     let response = administration_client()?
         .post(url)
         .send()

@@ -6,9 +6,9 @@ Formation selection admits exactly three complete named profiles:
 
 | Profile | Topology | SQL | final-Log store | writer topology | Executors | HTTP Commands | External Event ingress | Coordination roles | Choreography |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `all-nats` | distributed | Postgres | S3-compatible object store | distributed | distributed fleet | enabled | enabled | all thirteen use their versioned NATS protocols | all three proofs |
+| `all-nats` | distributed | Postgres | S3-compatible object store | distributed | distributed fleet | enabled | enabled | all fourteen use their versioned NATS protocols | all three proofs |
 | `lite-local` | single node | SQLite | local files | Conductor-owned | exactly one | enabled | disabled | role-specific local protocols | all three proofs |
-| `all-redis` | distributed | Postgres | S3-compatible object store | distributed | distributed fleet | enabled | enabled | all thirteen use their versioned Redis protocols | all three proofs |
+| `all-redis` | distributed | Postgres | S3-compatible object store | distributed | distributed fleet | enabled | enabled | all fourteen use their versioned Redis protocols | all three proofs |
 
 An omitted profile resolves to `all-nats`. Redis coordination is selected only by explicit `all-redis`; the presence of a Redis endpoint, credential, or role override cannot select it.
 
@@ -16,7 +16,7 @@ Resolution compares the complete candidate descriptor with the selected profile 
 
 Each role protocol identity is a stable name and positive version. It contains no endpoint, username, credential, certificate, or other secret or location data. The Resolved formation descriptor is immutable runtime authority; callers do not infer a coordination implementation from environment state after admission.
 
-No profile represents automatic NATS/Redis fallback, dual reads or writes, state migration, shadow traffic, Redis Cluster, Redis Sentinel, multiple writable primaries, Redis-managed high availability, or a generic coordination-substrate switch. Profile resolution selects thirteen role-specific protocols; it does not introduce a universal broker interface.
+No profile represents automatic NATS/Redis fallback, dual reads or writes, state migration, shadow traffic, Redis Cluster, Redis Sentinel, multiple writable primaries, Redis-managed high availability, or a generic coordination-substrate switch. Profile resolution selects fourteen role-specific protocols; it does not introduce a universal broker interface.
 
 ## Hardened all-NATS namespace admission
 
@@ -40,7 +40,7 @@ The admission result contains only the admitted version, single-primary topology
 
 ## Redis operation-manifest admission
 
-Every all-Redis role adapter supplies one versioned Redis operation manifest. The complete admission candidate accepts exactly one manifest for each of the thirteen Coordination roles; it never invents commands, scripts, or namespace patterns on an adapter's behalf. Each manifest binds its role and the exact protocol identity selected by the Resolved formation descriptor to its command set, named script SHA-256 identities, role-owned key and channel patterns, required-operation canaries, and representative cross-role and administrative denial probes.
+Every all-Redis role adapter supplies one versioned Redis operation manifest. The complete admission candidate accepts exactly one manifest for each of the fourteen Coordination roles; it never invents commands, scripts, or namespace patterns on an adapter's behalf. Each manifest binds its role and the exact protocol identity selected by the Resolved formation descriptor to its command set, named script SHA-256 identities, role-owned key and channel patterns, required-operation canaries, and representative cross-role and administrative denial probes.
 
 Manifest normalization is deterministic and independent of entry or role order. The manifest identity covers the role protocol, commands, scripts, patterns, required canaries, and forbidden probes. Changing a command, script digest, key pattern, or channel pattern therefore changes both the manifest identity and the formation capability fingerprint.
 
@@ -52,23 +52,27 @@ Manifest values are operational declarations only. They have no field for an end
 
 The all-Redis candidate declares one finite byte limit for every Coordination role. Omission, duplication, arithmetic overflow, or a value outside that role's calibrated minimum and maximum rejects the candidate. The normalized limits and the calibration inputs are fingerprinted; an override may narrow a role only within those measured bounds and cannot create an unbounded role.
 
-Each calibration is pinned from the Redis OSS 7.4.x TLS and ACL fixture using the adapter's protocol records and pending-delivery metadata. It separately reserves measured script memory, AOF progress headroom, and restart-reconstruction headroom. A calibration also names the adapter's accounted objects and terminal cleanup boundary. Defaults are admitted only when all thirteen completed adapters have a real-object pressure scenario that reaches soft pressure and the hard limit without losing an accepted identity.
+Each calibration is pinned from the Redis OSS 7.4.x TLS and ACL fixture using the adapter's protocol records and pending-delivery metadata. It separately reserves measured script memory, AOF progress headroom, and restart-reconstruction headroom. A calibration also names the adapter's accounted objects and terminal cleanup boundary. Defaults are admitted only when all fourteen completed adapters have a real-object pressure scenario that reaches soft pressure and the hard limit without losing an accepted identity.
 
 The configured Redis `maxmemory` must be nonzero, exactly match the admitted capacity, and use `maxmemory-policy noeviction`. The admitted role-limit sum plus the greater of eight mebibytes or five percent of configured capacity is the formation reserve. Runtime validation additionally includes current Redis memory before admitting the role-limit sum and reserve. A missing limit, an out-of-bound override, or a sum that consumes the reserve fails before runtime role construction.
 
 Every role accounts acceptance atomically with its stable identity. Replaying the same identity and units is idempotent; conflicting units fail. Soft pressure is diagnostic, while the hard limit fences the next acceptance before mutating accepted protocol state or acknowledging its source. Capacity is released only at the role's declared terminally safe cleanup boundary. Missing accepted identity, counter/cardinality disagreement, an unexpected accepted-state trim, Redis `OOM`, a read-only primary, or an unavailable accounting operation is capability loss: readiness clears and no durability acknowledgement crosses the closed formation fence.
 
-The runtime projection reports configured and used memory, required reserve, the admitted role-limit sum, and all thirteen normalized role limits. Each role row includes protocol identity, accounted objects, terminal cleanup boundary, admitted maximum, calibrated bounds, and the five measured capacity components. It contains no endpoint, credential, certificate, or ACL secret.
+The runtime projection reports configured and used memory, required reserve, the admitted role-limit sum, and all fourteen normalized role limits. Each role row includes protocol identity, accounted objects, terminal cleanup boundary, admitted maximum, calibrated bounds, and the five measured capacity components. It contains no endpoint, credential, certificate, or ACL secret.
 
 ## Distributed all-Redis composition and readiness
 
 Each distributed component process receives the same immutable admitted descriptor. `all-redis` admission completes descriptor parsing, TLS/topology/version and server-time probes, formation identity and namespace inspection, complete per-role ACL canaries and denials, durability proof, and capacity proof before Postgres, object storage, a runtime Coordination client, a listener, a consumer, a claim, a relay loop, or a producer is constructed. Probe credentials and connections are dropped at the admission boundary.
 
-Successful admission constructs exactly one role-authenticated runtime client for each of the thirteen Coordination roles. The process composer keeps those clients substrate-private and supplies the API component, Conductor, and distributed Executor only their role-specific interfaces. The descriptor continues to select Postgres, the S3-compatible final-Log store, the distributed Executor fleet, HTTP Commands, and External Event ingress. The composer neither opens a NATS client nor creates, verifies, or consumes a NATS resource for `all-redis`.
+Successful admission constructs exactly one role-authenticated runtime client for each of the fourteen Coordination roles. The process composer keeps those clients substrate-private and supplies the API component, Conductor, and distributed Executor only their role-specific interfaces. The descriptor continues to select Postgres, the S3-compatible final-Log store, the distributed Executor fleet, HTTP Commands, and External Event ingress. The composer neither opens a NATS client nor creates, verifies, or consumes a NATS resource for `all-redis`.
+
+`ScopeReader` is a distinct read-only role for API lookup, not an alias for `ScopeStore`. Its all-Redis protocol is the descriptor-selected `tickr.scope-reader.redis-read-only/1`; the API receives only the read capability, while Conductor and Executor retain the separate `ScopeStore` mutation and lifecycle boundary.
+
+Every all-Redis `ScopeReader` operation is fenced at admission and again after its Redis read against the same capability generation. A closed or changed generation maps to the canonical unavailable live-state outcome; the API and MCP facade never serve a partial Redis scope projection during reconstruction.
 
 The all-Redis Executor exposes `tickr-ctx` through a process-private Unix-domain endpoint backed by the admitted `ScopeStore` role. It binds only after role reconstruction, has mode `0600`, and grants each launched Task one ephemeral task/namespace/run/scope credential. Task processes receive the endpoint and grant rather than a NATS URL or any Redis endpoint, credential, command, or key surface. The endpoint and its bounded scope writer are critical Executor children; their exit cancels the component and closes formation readiness.
 
-The runtime capability monitor registers the complete role set while readiness remains closed. Its first capability pass reconstructs every role's pending Redis work before it opens the generation fence, publishes readiness, or starts a consumer, listener, claim, relay loop, or producer. Capability loss closes readiness and the generation fence before an operation can acknowledge durability. Recovery repeats the complete capability and reconstruction pass; only a successful pass opens a new generation. A callback set missing any role cannot publish readiness.
+The runtime capability monitor registers all fourteen roles while readiness remains closed. Its first capability pass executes exactly fourteen reconstruction callbacks, including `ScopeReader`, before it opens the generation fence, publishes readiness, or starts a consumer, listener, claim, relay loop, or producer. Capability loss closes readiness and the generation fence before an operation can acknowledge durability. Recovery repeats all fourteen capability and reconstruction callbacks; only a successful complete pass opens a new generation. A missing callback cannot publish readiness.
 
 Shutdown closes readiness and the work-admission fence before cancelling runtime consumers. Component children settle while the immutable descriptor, capability monitor, role clients, Postgres repositories, and final-Log operator remain owned; role clients and the monitor are released only after those children join.
 

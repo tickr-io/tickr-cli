@@ -394,15 +394,23 @@ async fn persist_compaction_quarantine(
         .context("persist exact Compaction quarantine evidence")
 }
 
+fn compaction_redrive_claims_always_open() -> bool {
+    true
+}
+
 async fn redrive_requested_compactions(
     repositories: &WriterRepositoryBundle,
     tenant_id: tickr_proto::TenantId,
     staging: &dyn CompactionStaging,
+    claim_admission: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<usize> {
     let requested = repositories
         .requested_compaction_redrives(tenant_id, 8)
         .await
         .context("read requested Compaction redrives")?;
+    if !claim_admission() {
+        return Ok(0);
+    }
     let mut recovered = 0;
     for record in requested {
         let redrive_id = record
@@ -1464,6 +1472,31 @@ async fn drain_selected_one(
                 &selected_seal.scope,
             )
             .await?;
+            let cleaner = crate::signal_captures_cleanup::ScopeStoreSignalCaptureScopeCleaner::new(
+                scope_store.clone(),
+            );
+            match crate::signal_captures_cleanup::on_workflow_terminal(
+                repositories,
+                &cleaner,
+                workflow_instance_id,
+            )
+            .await
+            {
+                Ok(touched) if !touched.is_empty() => {
+                    println!(
+                        "signal_captures cleanup: marked {} row(s) terminal for run {}",
+                        touched.len(),
+                        workflow_instance_id
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    eprintln!(
+                        "signal_captures cleanup: failed for run {}: {} (sweep will retry)",
+                        workflow_instance_id, error
+                    );
+                }
+            }
             let bytes =
                 serde_json::to_vec(&archive).context("encode final-Log archive identity")?;
             delivery
@@ -1580,6 +1613,7 @@ pub async fn run_selected_compaction_drain(
     staging: Arc<dyn CompactionStaging>,
     log_streams: Arc<dyn CompactionLogStaging>,
     scope_store: Arc<dyn ScopeStore>,
+    redrive_claim_admission: Arc<dyn Fn() -> bool + Send + Sync>,
     repositories: Arc<WriterRepositoryBundle>,
     log_storage: Operator,
     shutdown_token: CancellationToken,
@@ -1595,6 +1629,7 @@ pub async fn run_selected_compaction_drain(
             staging.clone(),
             log_streams.clone(),
             scope_store.clone(),
+            redrive_claim_admission.clone(),
             repositories.clone(),
             log_storage.clone(),
             shutdown_token.clone(),
@@ -1609,13 +1644,20 @@ async fn run_selected_compaction_worker(
     staging: Arc<dyn CompactionStaging>,
     log_streams: Arc<dyn CompactionLogStaging>,
     scope_store: Arc<dyn ScopeStore>,
+    redrive_claim_admission: Arc<dyn Fn() -> bool + Send + Sync>,
     repositories: Arc<WriterRepositoryBundle>,
     log_storage: Operator,
     shutdown_token: CancellationToken,
     tenant_id: tickr_proto::TenantId,
 ) -> Result<()> {
     loop {
-        redrive_requested_compactions(&repositories, tenant_id, staging.as_ref()).await?;
+        redrive_requested_compactions(
+            &repositories,
+            tenant_id,
+            staging.as_ref(),
+            redrive_claim_admission.as_ref(),
+        )
+        .await?;
         let delivery = tokio::select! {
             _ = shutdown_token.cancelled() => break,
             _ = tokio::time::sleep(Duration::from_millis(100)) => continue,
@@ -1888,7 +1930,13 @@ async fn run_all_nats_compaction_worker(
         .context("opening compaction drain message stream")?;
 
     loop {
-        redrive_requested_compactions(&repositories, tenant_id, &redrive_staging).await?;
+        redrive_requested_compactions(
+            &repositories,
+            tenant_id,
+            &redrive_staging,
+            &compaction_redrive_claims_always_open,
+        )
+        .await?;
         tokio::select! {
             _ = shutdown_token.cancelled() => {
                 println!("compaction_drain: shutdown signal received");
@@ -2873,7 +2921,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn requested_redrive_republishes_exact_quarantined_bytes_once() -> Result<()> {
+    async fn reconstruction_gate_preserves_pending_compaction_redrive_identity_and_bytes(
+    ) -> Result<()> {
         let directory = tempfile::tempdir()?;
         let url = format!("sqlite://{}", directory.path().join("tickr.db").display());
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
@@ -2907,10 +2956,36 @@ mod tests {
             payloads: Mutex::new(Vec::new()),
             failure: None,
         };
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let claims_open = AtomicBool::new(false);
+        let admission = || claims_open.load(Ordering::SeqCst);
+        assert_eq!(
+            redrive_requested_compactions(&repositories, tenant_id, &staging, &admission).await?,
+            0
+        );
+        assert!(staging
+            .payloads
+            .lock()
+            .map_err(|_| anyhow!("recording staging mutex poisoned"))?
+            .is_empty());
+        let pending = repositories
+            .compaction_quarantine(tenant_id, quarantined.id)
+            .await?
+            .expect("redrive remains pending while reconstruction is closed");
+        assert_eq!(
+            pending.state,
+            tickr_migrations::compaction_quarantine_repository::CompactionQuarantineState::RedrivePending
+        );
+        let redrive_id = pending
+            .redrive_id
+            .expect("pending redrive retains its same-key identity");
+
+        claims_open.store(true, Ordering::SeqCst);
 
         let (first, second) = tokio::join!(
-            redrive_requested_compactions(&repositories, tenant_id, &staging),
-            redrive_requested_compactions(&repositories, tenant_id, &staging),
+            redrive_requested_compactions(&repositories, tenant_id, &staging, &admission),
+            redrive_requested_compactions(&repositories, tenant_id, &staging, &admission),
         );
         assert_eq!(first? + second?, 1);
         let recorded = staging
@@ -2920,7 +2995,7 @@ mod tests {
         assert_eq!(recorded.as_slice(), &[payload.to_vec()]);
         drop(recorded);
         assert_eq!(
-            redrive_requested_compactions(&repositories, tenant_id, &staging).await?,
+            redrive_requested_compactions(&repositories, tenant_id, &staging, &admission).await?,
             0
         );
         let recovered = repositories
@@ -2931,6 +3006,7 @@ mod tests {
             recovered.state,
             tickr_migrations::compaction_quarantine_repository::CompactionQuarantineState::Recovered
         );
+        assert_eq!(recovered.redrive_id, Some(redrive_id));
         assert_eq!(
             repositories
                 .compaction_quarantine_history(tenant_id, quarantined.id)
@@ -2985,7 +3061,13 @@ mod tests {
             failure: Some("staging remains unavailable"),
         };
         assert_eq!(
-            redrive_requested_compactions(&repositories, tenant_id, &failing).await?,
+            redrive_requested_compactions(
+                &repositories,
+                tenant_id,
+                &failing,
+                &compaction_redrive_claims_always_open,
+            )
+            .await?,
             0
         );
         let failed = repositories
@@ -3006,7 +3088,13 @@ mod tests {
             failure: None,
         };
         assert_eq!(
-            redrive_requested_compactions(&repositories, tenant_id, &recovered).await?,
+            redrive_requested_compactions(
+                &repositories,
+                tenant_id,
+                &recovered,
+                &compaction_redrive_claims_always_open,
+            )
+            .await?,
             1
         );
         assert_eq!(

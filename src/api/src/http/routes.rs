@@ -3020,6 +3020,7 @@ enum PatchAcceptedStatus {
 #[derive(Serialize, ToSchema)]
 struct PatchAcceptedResponse {
     patch_id: String,
+    patch_key: String,
     status: PatchAcceptedStatus,
 }
 
@@ -3058,6 +3059,7 @@ struct PatchStatusResponse {
     #[schema(required = true)]
     outcome: Option<String>,
     patch_id: Uuid,
+    patch_key: Uuid,
     #[schema(required = true)]
     reason: Option<String>,
     #[schema(value_type = PatchLifecycleStatus)]
@@ -3070,8 +3072,8 @@ struct PatchStatusResponse {
 /// `POST /api/workflows/instances/{id}/patch` — submit an externally-authored
 /// Patch at one running instance (operator story 4). Forwards the raw document
 /// on the command bus; the conductor owns the parser and the durable lifecycle
-/// row. The reply only **acknowledges ingress** (202 with a `patch_id` to poll,
-/// or 409 when another Patch for the instance is still unsettled) — the apply
+/// row. reply only **acknowledges ingress** (202 with `patch_id` and
+/// durable `patch_key`; 409
 /// happens asynchronously and is read off the row, never held across build
 /// wall-clock.
 #[utoipa::path(summary = "API operation", description = "Public HTTP operation.", post, path = "/api/workflows/instances/{id}/patch", responses((status = 202, body = PatchAcceptedResponse), (status = 400), (status = 408), (status = 409, body = PatchRejectedResponse), (status = 500)))]
@@ -3131,6 +3133,7 @@ async fn get_patch_status_handler(
                 applied_version: row.applied_version,
                 outcome: row.outcome,
                 patch_id: row.patch_id,
+                patch_key: row.patch_key,
                 reason: row.reason,
                 status: row.status.as_str().to_owned(),
                 updated_at: row.updated_at.to_rfc3339(),
@@ -3243,12 +3246,67 @@ struct ReplayBody {
     idempotency_key: Option<String>,
 }
 
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+enum ReplayAcceptedStatus {
+    Accepted,
+}
+
+#[derive(Serialize, ToSchema)]
+struct ReplayAcceptedResponse {
+    replay_instance_id: String,
+    replay_instance_code: String,
+    status: ReplayAcceptedStatus,
+    doomed: Vec<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+enum ReplayDeduplicatedStatus {
+    Deduplicated,
+}
+
+#[derive(Serialize, ToSchema)]
+struct ReplayDeduplicatedResponse {
+    replay_instance_id: String,
+    replay_instance_code: String,
+    status: ReplayDeduplicatedStatus,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+enum ReplayVersionUnresolvableStatus {
+    VersionUnresolvable,
+}
+
+#[derive(Serialize, ToSchema)]
+struct ReplayVersionUnresolvableResponse {
+    replay_instance_id: String,
+    replay_instance_code: String,
+    status: ReplayVersionUnresolvableStatus,
+    error: String,
+}
+
 /// `POST /api/workflows/instances/{id}/replay` — replay a terminal source run
 /// from its archive. The conductor mints the seed conductor-side, materialises
 /// a born-Stalled instance under the deterministic id, re-hydrates its ctx
 /// scope, and releases the Stall. The reply carries the `replay_instance_id`
 /// the operator opens the replay's instance-detail page by.
-#[utoipa::path(summary = "API operation", description = "Public HTTP operation.", post, path = "/api/workflows/instances/{id}/replay", responses((status = 200, body = super::openapi::ReplayResultDoc), (status = 202), (status = 400), (status = 404), (status = 408), (status = 409), (status = 500)))]
+#[utoipa::path(
+    summary = "API operation",
+    description = "Public HTTP operation.",
+    post,
+    path = "/api/workflows/instances/{id}/replay",
+    responses(
+        (status = 200, body = ReplayDeduplicatedResponse),
+        (status = 202, body = ReplayAcceptedResponse),
+        (status = 400),
+        (status = 404, body = ReplayVersionUnresolvableResponse),
+        (status = 408),
+        (status = 409),
+        (status = 500)
+    )
+)]
 async fn replay_instance_handler(
     State(state): State<Arc<AppState>>,
     Path(instance_id): Path<String>,
@@ -3373,33 +3431,33 @@ fn render_replay(resp: api::ApiCommandResponse) -> Response {
         StatusCode::from_u16(resp.status_code as u16).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     match resp.payload {
         Some(Payload::Replay(rp)) => match rp.outcome {
-            Some(Outcome::Accepted(a)) => (
+            Some(Outcome::Accepted(accepted)) => (
                 status,
-                Json(serde_json::json!({
-                    "replay_instance_code": typed_code_str("WI", &a.replay_instance_id),
-                    "replay_instance_id": a.replay_instance_id,
-                    "status": "accepted",
-                    "doomed": a.doomed,
-                })),
+                Json(ReplayAcceptedResponse {
+                    replay_instance_code: typed_code_str("WI", &accepted.replay_instance_id),
+                    replay_instance_id: accepted.replay_instance_id,
+                    status: ReplayAcceptedStatus::Accepted,
+                    doomed: accepted.doomed,
+                }),
             )
                 .into_response(),
-            Some(Outcome::Deduplicated(d)) => (
+            Some(Outcome::Deduplicated(deduplicated)) => (
                 status,
-                Json(serde_json::json!({
-                    "replay_instance_code": typed_code_str("WI", &d.replay_instance_id),
-                    "replay_instance_id": d.replay_instance_id,
-                    "status": "deduplicated",
-                })),
+                Json(ReplayDeduplicatedResponse {
+                    replay_instance_code: typed_code_str("WI", &deduplicated.replay_instance_id),
+                    replay_instance_id: deduplicated.replay_instance_id,
+                    status: ReplayDeduplicatedStatus::Deduplicated,
+                }),
             )
                 .into_response(),
-            Some(Outcome::VersionUnresolvable(v)) => (
+            Some(Outcome::VersionUnresolvable(unresolvable)) => (
                 status,
-                Json(serde_json::json!({
-                    "replay_instance_code": typed_code_str("WI", &v.replay_instance_id),
-                    "replay_instance_id": v.replay_instance_id,
-                    "status": "version_unresolvable",
-                    "error": "source run's archived blob is absent — nothing to replay",
-                })),
+                Json(ReplayVersionUnresolvableResponse {
+                    replay_instance_code: typed_code_str("WI", &unresolvable.replay_instance_id),
+                    replay_instance_id: unresolvable.replay_instance_id,
+                    status: ReplayVersionUnresolvableStatus::VersionUnresolvable,
+                    error: "source run's archived blob absent — nothing to replay".to_owned(),
+                }),
             )
                 .into_response(),
             None => bus_error_response(BusError::Malformed),
@@ -3428,6 +3486,7 @@ fn render_patch(resp: api::ApiCommandResponse) -> Response {
                 status,
                 Json(PatchAcceptedResponse {
                     patch_id: a.patch_id,
+                    patch_key: a.patch_key,
                     status: PatchAcceptedStatus::Accepted,
                 }),
             )
@@ -3654,7 +3713,25 @@ async fn cancel_workflow_instance_handler(
 
 /// `POST /api/workflows/instances/{id}/tasks/{task_id}/cancel` (sugar) — the
 /// URL narrows the Instance target to one node.
-#[utoipa::path(summary = "API operation", description = "Public HTTP operation.", post, path = "/api/workflows/instances/{id}/tasks/{task_id}/cancel", responses((status = 200, body = CancelResponse), (status = 202), (status = 400), (status = 408), (status = 409), (status = 500)))]
+#[utoipa::path(
+    summary = "API operation",
+    description = "Public HTTP operation.",
+    post,
+    path = "/api/workflows/instances/{id}/tasks/{task_id}/cancel",
+    params((
+        "Idempotency-Key" = String,
+        Header,
+        description = "Optional caller-supplied Task Cancel idempotency key"
+    )),
+    responses(
+        (status = 200, body = CancelResponse),
+        (status = 202),
+        (status = 400),
+        (status = 408),
+        (status = 409),
+        (status = 500)
+    )
+)]
 async fn cancel_task_handler(
     Path((workflow_instance_id, task_id)): Path<(String, String)>,
     State(state): State<Arc<AppState>>,
@@ -5117,13 +5194,32 @@ async fn list_workflow_instance_events_handler(
     event_history_response(&state, parsed, "list_workflow_instance_events_handler").await
 }
 
-#[utoipa::path(summary = "List Task-instance Event history", get, path = "/api/workflows/instances/{id}/tasks/{task_id}/events", params(EventsQuery), responses((status = 200, body = super::dto::EventPageResponse), (status = 400), (status = 503), (status = 500)))]
+#[utoipa::path(
+    summary = "List Task-instance Event history",
+    get,
+    path = "/api/workflows/instances/{workflow_instance_id}/tasks/{task_instance_id}/events",
+    params(
+        EventsQuery,
+        ("workflow_instance_id" = Uuid, Path, description = "Workflow instance UUID"),
+        ("task_instance_id" = Uuid, Path, description = "Task instance UUID")
+    ),
+    responses(
+        (status = 200, body = super::dto::EventPageResponse),
+        (status = 400),
+        (status = 503),
+        (status = 500)
+    )
+)]
 async fn list_task_instance_events_handler(
-    Path((_instance_id, task_id)): Path<(String, String)>,
+    Path((workflow_instance_id, task_instance_id)): Path<(String, String)>,
     RawQuery(raw): RawQuery,
     State(state): State<Arc<AppState>>,
 ) -> Response {
-    let task_id = match Uuid::parse_str(&task_id) {
+    let workflow_instance_id = match Uuid::parse_str(&workflow_instance_id) {
+        Ok(id) => id,
+        Err(_) => return invalid_events_query("invalid workflow instance id"),
+    };
+    let task_instance_id = match Uuid::parse_str(&task_instance_id) {
         Ok(id) => id,
         Err(_) => return invalid_events_query("invalid task instance id"),
     };
@@ -5131,7 +5227,9 @@ async fn list_task_instance_events_handler(
         Ok(parsed) => parsed,
         Err(error) => return invalid_events_query(&error),
     };
-    parsed.filter.task_instance_id = Some(task_id);
+    // Parent scope is authoritative: the repository applies both exact identities with AND semantics.
+    parsed.filter.workflow_instance_id = Some(workflow_instance_id);
+    parsed.filter.task_instance_id = Some(task_instance_id);
     event_history_response(&state, parsed, "list_task_instance_events_handler").await
 }
 #[utoipa::path(
@@ -5376,7 +5474,16 @@ async fn list_compaction_quarantine_handler(
     summary = "Idempotently request redrive of one quarantined Compaction delivery",
     post,
     path = "/api/compaction/quarantine/{id}/redrive",
-    params(("id" = String, Path, description = "Compaction quarantine UUID")),
+    params(
+        ("id" = String, Path, description = "Compaction quarantine UUID"),
+        (
+            "Idempotency-Key" = String,
+            Header,
+            description = "Required caller-supplied Compaction redrive idempotency key",
+            min_length = 1,
+            max_length = 200
+        )
+    ),
     responses(
         (status = 200, body = CompactionRedriveResponse),
         (status = 202, body = CompactionRedriveResponse),
@@ -5548,6 +5655,22 @@ fn customize_openapi(mut openapi: utoipa::openapi::OpenApi) -> utoipa::openapi::
         Some("HTTP contract generated from the API component's registered routes.".to_string());
     openapi.info.contact = None;
     openapi.info.license = None;
+    // Utoipa infers optionality from `Option<T>` but also makes the header
+    // nullable. HTTP headers are omitted or string-valued, never JSON null.
+    if let Some(parameter) = openapi
+        .paths
+        .paths
+        .get_mut("/api/workflows/instances/{id}/tasks/{task_id}/cancel")
+        .and_then(|path| path.post.as_mut())
+        .and_then(|operation| operation.parameters.as_mut())
+        .and_then(|parameters| {
+            parameters
+                .iter_mut()
+                .find(|parameter| parameter.name == "Idempotency-Key")
+        })
+    {
+        parameter.required = utoipa::openapi::Required::False;
+    }
     let components = openapi.components.get_or_insert_with(Default::default);
     components.schemas.insert(
         super::dto::EventCategory::name().into_owned(),
@@ -6412,6 +6535,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn patch_acceptance_exposes_durable_source_key() {
+        let patch_id = Uuid::new_v4();
+        let patch_key = Uuid::new_v4();
+        let response = super::render_patch(api::ApiCommandResponse {
+            status_code: 202,
+            payload: Some(api::api_command_response::Payload::Patch(
+                api::PatchPayload {
+                    outcome: Some(api::patch_payload::Outcome::Accepted(
+                        api::patch_payload::Accepted {
+                            patch_id: patch_id.to_string(),
+                            patch_key: patch_key.to_string(),
+                        },
+                    )),
+                },
+            )),
+        });
+
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["patch_id"], patch_id.to_string());
+        assert_eq!(body["patch_key"], patch_key.to_string());
+        assert_eq!(body["status"], "accepted");
+    }
+
+    #[tokio::test]
     async fn public_http_errors_redact_5xx_and_preserve_4xx_detail() {
         let secret = "postgres://user:secret@host/db";
         let server = public_http_error(StatusCode::INTERNAL_SERVER_ERROR, secret);
@@ -6512,11 +6661,12 @@ mod tests {
     fn patch_outcome_and_status_dtos_preserve_exact_json_bytes() {
         let accepted = PatchAcceptedResponse {
             patch_id: "patch-1".to_string(),
+            patch_key: "key-1".to_string(),
             status: PatchAcceptedStatus::Accepted,
         };
         assert_eq!(
             serde_json::to_string(&accepted).expect("serialize accepted"),
-            r#"{"patch_id":"patch-1","status":"accepted"}"#
+            r#"{"patch_id":"patch-1","patch_key":"key-1","status":"accepted"}"#
         );
 
         let rejected = PatchRejectedResponse {
@@ -6534,6 +6684,8 @@ mod tests {
             outcome: Some("awaiting build".to_string()),
             patch_id: uuid::Uuid::parse_str("11111111-1111-4111-8111-111111111111")
                 .expect("patch uuid"),
+            patch_key: uuid::Uuid::parse_str("33333333-3333-4333-8333-333333333333")
+                .expect("patch key uuid"),
             reason: None,
             status: "Building".to_string(),
             updated_at: "2026-01-02T03:04:05+00:00".to_string(),
@@ -6543,7 +6695,7 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_string(&status).expect("serialize patch status"),
-            r#"{"applied_version":null,"outcome":"awaiting build","patch_id":"11111111-1111-4111-8111-111111111111","reason":null,"status":"Building","updated_at":"2026-01-02T03:04:05+00:00","workflow_instance_id":"22222222-2222-4222-8222-222222222222","workflow_instance_code":"WI-Z5HYGB"}"#
+            r#"{"applied_version":null,"outcome":"awaiting build","patch_id":"11111111-1111-4111-8111-111111111111","patch_key":"33333333-3333-4333-8333-333333333333","reason":null,"status":"Building","updated_at":"2026-01-02T03:04:05+00:00","workflow_instance_id":"22222222-2222-4222-8222-222222222222","workflow_instance_code":"WI-Z5HYGB"}"#
         );
     }
 

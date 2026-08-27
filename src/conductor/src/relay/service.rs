@@ -1,6 +1,7 @@
 //! Implementation of relay service for conductor
 
 use crate::config::ControlPlaneRelayConfig;
+use crate::lifecycle_work::{LifecyclePipeline, LifecycleWakeups};
 use crate::proto::conductor_relay_service_client::ConductorRelayServiceClient;
 use crate::proto::{
     relay_domain_result, ConductorRelayMessage, EntityType, GuestAdmission, RelayAccepted,
@@ -25,6 +26,7 @@ use std::error::Error as StdError;
 use std::future::Future;
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::Duration;
+use tickr_migrations::scope_repository::ScopeStore;
 use tickr_proto::codec::compaction::decode_envelope;
 use tickr_proto::coord::all_nats::{
     ElectionDecision, TaskPickupRecord, FORMATION_IDENTITY_BUCKET,
@@ -1638,24 +1640,59 @@ pub trait TaskEventProjector: Send + Sync {
 }
 
 #[derive(Clone)]
-pub struct NatsTaskEventProjector {
-    definition_repository: Arc<tickr_migrations::backend::WriterRepositoryBundle>,
-    nats: async_nats::Client,
+enum TaskOutputRole {
+    Nats(async_nats::Client),
+    Selected(Arc<dyn ScopeStore>),
 }
 
-impl NatsTaskEventProjector {
-    pub fn new(
+#[derive(Clone)]
+enum PatchBuildWakeupRole {
+    Nats(async_nats::Client),
+    Selected(LifecycleWakeups),
+}
+
+#[derive(Clone)]
+pub struct RoleTaskEventProjector {
+    definition_repository: Arc<tickr_migrations::backend::WriterRepositoryBundle>,
+    outputs: TaskOutputRole,
+    patch_build_wakeup: PatchBuildWakeupRole,
+}
+
+impl RoleTaskEventProjector {
+    pub fn all_nats(
         definition_repository: Arc<tickr_migrations::backend::WriterRepositoryBundle>,
         nats: async_nats::Client,
     ) -> Self {
         Self {
             definition_repository,
-            nats,
+            outputs: TaskOutputRole::Nats(nats.clone()),
+            patch_build_wakeup: PatchBuildWakeupRole::Nats(nats),
+        }
+    }
+
+    pub fn selected(
+        definition_repository: Arc<tickr_migrations::backend::WriterRepositoryBundle>,
+        scope_store: Arc<dyn ScopeStore>,
+        lifecycle_wakeups: LifecycleWakeups,
+    ) -> Self {
+        Self {
+            definition_repository,
+            outputs: TaskOutputRole::Selected(scope_store),
+            patch_build_wakeup: PatchBuildWakeupRole::Selected(lifecycle_wakeups),
+        }
+    }
+
+    fn output_source(&self) -> crate::routing_enrichment::TaskOutputSource<'_> {
+        match &self.outputs {
+            TaskOutputRole::Nats(nats) => crate::routing_enrichment::TaskOutputSource::Nats(nats),
+            TaskOutputRole::Selected(scope_store) => {
+                crate::routing_enrichment::TaskOutputSource::ScopeStore(scope_store.as_ref())
+            }
         }
     }
 }
 
-impl TaskEventProjector for NatsTaskEventProjector {
+impl TaskEventProjector for RoleTaskEventProjector {
     fn project<'a>(
         &'a self,
         task_event: &'a mut tc::TaskEvent,
@@ -1663,7 +1700,7 @@ impl TaskEventProjector for NatsTaskEventProjector {
         Box::pin(async move {
             match crate::routing_enrichment::enrich_completed_task_event(
                 self.definition_repository.as_ref(),
-                &self.nats,
+                self.output_source(),
                 task_event,
             )
             .await
@@ -1710,7 +1747,7 @@ impl TaskEventProjector for NatsTaskEventProjector {
                     Uuid::parse_str(&task_event.task_instance_id).expect("validated TaskEvent");
                 let task_id = Uuid::parse_str(&task_event.task_id).expect("validated TaskEvent");
                 if let Some(doc) = crate::routing_enrichment::read_self_patch_output(
-                    &self.nats,
+                    &self.output_source(),
                     workflow_instance_id,
                     task_instance_id,
                 )
@@ -1748,11 +1785,11 @@ impl TaskEventProjector for NatsTaskEventProjector {
         patch: crate::patch_pipeline::ParsedPatch,
     ) -> TaskEventFuture<'static, ()> {
         let definition_repository = Arc::clone(&self.definition_repository);
-        let nats = self.nats.clone();
+        let patch_build_wakeup = self.patch_build_wakeup.clone();
         Box::pin(async move {
             fork_self_patch(
                 definition_repository.as_ref(),
-                &nats,
+                &patch_build_wakeup,
                 workflow_instance_id,
                 task_id,
                 patch,
@@ -2236,7 +2273,10 @@ pub async fn drain_task_events(
     nats: async_nats::Client,
     token: CancellationToken,
 ) {
-    let projector = Arc::new(NatsTaskEventProjector::new(definition_repository, nats));
+    let projector = Arc::new(RoleTaskEventProjector::all_nats(
+        definition_repository,
+        nats,
+    ));
     drain_task_event_source(
         Arc::new(NatsTaskEventConsumer::new(consumer)),
         relay_tx,
@@ -2253,7 +2293,7 @@ pub async fn drain_task_events(
 /// which already forwarded and acked.
 async fn fork_self_patch(
     repositories: &tickr_migrations::backend::WriterRepositoryBundle,
-    nats: &async_nats::Client,
+    patch_build_wakeup: &PatchBuildWakeupRole,
     workflow_instance_id: Uuid,
     task_id: Uuid,
     parsed: crate::patch_pipeline::ParsedPatch,
@@ -2284,14 +2324,27 @@ async fn fork_self_patch(
                 build_jobs.len()
             );
             if !build_jobs.is_empty() {
-                if let Err(e) =
-                    crate::patch_pipeline::publish_patch_build_jobs(nats, &build_jobs).await
-                {
-                    eprintln!(
-                        "self-patch {} build-job publish failed: {} \
-                         (row stays Building; stall-TTL backstop releases the instance)",
-                        patch_key, e
-                    );
+                match patch_build_wakeup {
+                    PatchBuildWakeupRole::Nats(nats) => {
+                        if let Err(e) =
+                            crate::patch_pipeline::publish_patch_build_jobs(nats, &build_jobs).await
+                        {
+                            eprintln!(
+                                "self-patch {} build-job publish failed: {} \
+                                 (row stays Building; stall-TTL backstop releases the instance)",
+                                patch_key, e
+                            );
+                        }
+                    }
+                    PatchBuildWakeupRole::Selected(wakeups) => {
+                        if !wakeups.notify(LifecyclePipeline::PatchBuild) {
+                            eprintln!(
+                                "self-patch {} Patch-build wakeup receiver closed \
+                                 (SQL reconciler remains the durable backstop)",
+                                patch_key
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -3310,6 +3363,8 @@ pub async fn run_streaming(
         TaskDispatchRole::AllNats,
         TaskCancellationRoles::AllNats,
         CompactionStagingRole::AllNats,
+        None,
+        None,
     )
     .await
 }
@@ -3340,6 +3395,8 @@ pub async fn run_streaming_with_task_events(
         TaskDispatchRole::AllNats,
         TaskCancellationRoles::AllNats,
         CompactionStagingRole::AllNats,
+        None,
+        None,
     )
     .await
 }
@@ -3353,6 +3410,8 @@ pub async fn run_streaming_with_roles(
     task_cancellation: Arc<dyn TaskCancellationPublisher>,
     cancellation_acknowledgements: Arc<dyn TaskCancellationAckConsumer>,
     compaction_staging: Arc<dyn CompactionStaging>,
+    scope_store: Arc<dyn ScopeStore>,
+    lifecycle_wakeups: LifecycleWakeups,
     signal_applied_notifier: Arc<dyn SignalAppliedNotifier>,
     gate_snapshot_client: DispatchGatesClient,
     tenant: TenantId,
@@ -3376,6 +3435,8 @@ pub async fn run_streaming_with_roles(
             acknowledgements: cancellation_acknowledgements,
         },
         CompactionStagingRole::Selected(compaction_staging),
+        Some(scope_store),
+        Some(lifecycle_wakeups),
     )
     .await
 }
@@ -3441,6 +3502,8 @@ async fn run_streaming_with_role_selection(
     task_dispatch: TaskDispatchRole,
     task_cancellation: TaskCancellationRoles,
     compaction_staging: CompactionStagingRole,
+    scope_store: Option<Arc<dyn ScopeStore>>,
+    lifecycle_wakeups: Option<LifecycleWakeups>,
 ) -> Result<()> {
     use std::time::{Duration, Instant};
 
@@ -3480,6 +3543,8 @@ async fn run_streaming_with_role_selection(
             task_dispatch.clone(),
             task_cancellation.clone(),
             compaction_staging.clone(),
+            scope_store.clone(),
+            lifecycle_wakeups.clone(),
         )
         .await
         {
@@ -3523,44 +3588,70 @@ async fn try_run_streaming(
     task_dispatch: TaskDispatchRole,
     task_cancellation: TaskCancellationRoles,
     compaction_staging: CompactionStagingRole,
+    scope_store: Option<Arc<dyn ScopeStore>>,
+    lifecycle_wakeups: Option<LifecycleWakeups>,
 ) -> Result<()> {
     clear_relay_settlements();
     let _settlement_cycle = RelaySettlementCycleGuard;
-    // Connect to NATS
-    let nats = async_nats::connect(tickr_proto::config::nats_url()).await?;
+    let selected_roles = scope_store.is_some();
+    if selected_roles != lifecycle_wakeups.is_some() {
+        return Err(anyhow::anyhow!(
+            "selected relay scope and lifecycle roles must be supplied together"
+        ));
+    }
+    let nats = if selected_roles {
+        None
+    } else {
+        Some(async_nats::connect(tickr_proto::config::nats_url()).await?)
+    };
     let (task_event_consumer, task_event_writer): (
         Arc<dyn TaskEventConsumer>,
         Arc<dyn TaskEventWriter>,
     ) = match task_events {
-        TaskEventRoles::AllNats => (
-            Arc::new(NatsTaskEventConsumer::new(
-                task_event_consumer(&nats).await?,
-            )),
-            Arc::new(NatsTaskEventWriter::new(&nats)),
-        ),
+        TaskEventRoles::AllNats => {
+            let nats = nats
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("all-NATS TaskEvent roles require NATS"))?;
+            (
+                Arc::new(NatsTaskEventConsumer::new(task_event_consumer(nats).await?)),
+                Arc::new(NatsTaskEventWriter::new(nats)),
+            )
+        }
         TaskEventRoles::Selected { consumer, writer } => (consumer, writer),
     };
     let task_dispatch: Arc<dyn TaskDispatchPublisher> = match task_dispatch {
-        TaskDispatchRole::AllNats => Arc::new(NatsTaskDispatchPublisher::new(&nats)),
+        TaskDispatchRole::AllNats => Arc::new(NatsTaskDispatchPublisher::new(
+            nats.as_ref()
+                .ok_or_else(|| anyhow::anyhow!("all-NATS TaskDispatch role requires NATS"))?,
+        )),
         TaskDispatchRole::Selected(publisher) => publisher,
     };
     let (task_cancellation, cancellation_acknowledgements): (
         Arc<dyn TaskCancellationPublisher>,
         Arc<dyn TaskCancellationAckConsumer>,
     ) = match task_cancellation {
-        TaskCancellationRoles::AllNats => (
-            Arc::new(NatsTaskCancellationPublisher::new(&nats)),
-            Arc::new(NatsTaskCancellationAckConsumer::new(
-                cancel_ack_consumer(&nats).await?,
-            )),
-        ),
+        TaskCancellationRoles::AllNats => {
+            let nats = nats
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("all-NATS cancellation roles require NATS"))?;
+            (
+                Arc::new(NatsTaskCancellationPublisher::new(nats)),
+                Arc::new(NatsTaskCancellationAckConsumer::new(
+                    cancel_ack_consumer(nats).await?,
+                )),
+            )
+        }
         TaskCancellationRoles::Selected {
             publisher,
             acknowledgements,
         } => (publisher, acknowledgements),
     };
     let compaction_staging: Arc<dyn CompactionStaging> = match compaction_staging {
-        CompactionStagingRole::AllNats => Arc::new(AllNatsCompactionStaging::new(nats.clone())),
+        CompactionStagingRole::AllNats => Arc::new(AllNatsCompactionStaging::new(
+            nats.as_ref()
+                .ok_or_else(|| anyhow::anyhow!("all-NATS Compaction role requires NATS"))?
+                .clone(),
+        )),
         CompactionStagingRole::Selected(staging) => staging,
     };
     compaction_staging
@@ -3591,11 +3682,25 @@ async fn try_run_streaming(
         *tx_guard = Some(tx.clone());
     }
 
-    let tx_for_nats = tx_for_updates.clone();
-    let projector = Arc::new(NatsTaskEventProjector::new(
-        Arc::clone(&definition_repository),
-        nats.clone(),
-    ));
+    let tx_for_task_events = tx_for_updates.clone();
+    let projector: Arc<dyn TaskEventProjector> = match (&scope_store, &lifecycle_wakeups, &nats) {
+        (Some(scope_store), Some(lifecycle_wakeups), None) => {
+            Arc::new(RoleTaskEventProjector::selected(
+                Arc::clone(&definition_repository),
+                Arc::clone(scope_store),
+                lifecycle_wakeups.clone(),
+            ))
+        }
+        (None, None, Some(nats)) => Arc::new(RoleTaskEventProjector::all_nats(
+            Arc::clone(&definition_repository),
+            nats.clone(),
+        )),
+        _ => {
+            return Err(anyhow::anyhow!(
+                "relay TaskEvent projection roles do not match formation selection"
+            ));
+        }
+    };
 
     // Per-cycle token: cancelled when this attempt ends so the forwarder task
     // doesn't outlive its mpsc receiver across reconnects.
@@ -3605,7 +3710,7 @@ async fn try_run_streaming(
 
     let _forwarder_handle = tokio::spawn(drain_task_event_source(
         task_event_consumer,
-        tx_for_nats,
+        tx_for_task_events,
         projector,
         forwarder_token,
     ));
@@ -3613,7 +3718,10 @@ async fn try_run_streaming(
     let deadline_token = cycle_token.clone();
     let mut deadline_handle = match liveness_deadlines {
         LivenessDeadlineSelection::AllNatsPickupDeadlines => {
-            let deadline_nats = nats.clone();
+            let deadline_nats = nats
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("all-NATS pickup deadlines require NATS"))?
+                .clone();
             let deadline_events = Arc::clone(&task_event_writer);
             Some(tokio::spawn(run_all_nats_pickup_deadlines(
                 deadline_nats,
@@ -3645,8 +3753,8 @@ async fn try_run_streaming(
             yield msg;
         }
     };
-
     let mut inbound = establish_relay_stream(&mut client, outbound, relay_config).await?;
+
     let nats_clone = nats.clone();
     let task_dispatch_clone = task_dispatch.clone();
     let compaction_staging_clone = compaction_staging.clone();
@@ -3673,29 +3781,32 @@ async fn try_run_streaming(
                                 if let Ok(task_queue_item) = tc::TaskDispatch::decode(&msg.payload[..]) {
                                     println!("Received TaskQueueItem: task_id={}", task_queue_item.task_instance_id);
 
-                                    // 1a. For trigger-originated tasks, reconcile the (signal_id
-                                    //     → run_id) linkage and rehydrate any missing NATS
-                                    //     capture keys from the SQL repository BEFORE forwarding
-                                    //     to the task queue. This guarantees the executor sees the
-                                    //     captures by the time it pulls the task — a conductor
-                                    //     crash after ingress can leave the NATS cache empty even
-                                    //     though the durable Event variables remain available.
+                                    // 1a. Reconcile trigger-to-run linkage before
+                                    // forwarding. The all-NATS cache is rehydrated
+                                    // from SQL after a crash; selected durable
+                                    // ScopeStore roles retain their own values.
                                     if let Some(signal_id) = task_queue_item.originating_signal_id.as_deref()
                                         .and_then(|id| Uuid::parse_str(id).ok()) {
                                         if let Ok(wi_id) = Uuid::parse_str(&task_queue_item.workflow_instance_id) {
-                                        if let Err(e) = crate::instance_creation_linkage::link_and_rehydrate(
-                                            definition_repository.as_ref(),
-                                            &nats_clone,
-                                            signal_id,
-                                            wi_id,
-                                        )
-                                        .await
-                                        {
-                                            eprintln!(
-                                                "instance-creation linkage failed for signal {} / run {}: {} (forwarding the task anyway; rehydration will retry on subsequent TaskQueueItems for this run)",
-                                                signal_id, wi_id, e
-                                            );
-                                        }
+                                            let linkage = match &nats_clone {
+                                                Some(nats) => crate::instance_creation_linkage::link_and_rehydrate(
+                                                    definition_repository.as_ref(),
+                                                    nats,
+                                                    signal_id,
+                                                    wi_id,
+                                                ).await,
+                                                None => crate::instance_creation_linkage::link_without_rehydrate(
+                                                    definition_repository.as_ref(),
+                                                    signal_id,
+                                                    wi_id,
+                                                ).await,
+                                            };
+                                            if let Err(e) = linkage {
+                                                eprintln!(
+                                                    "instance-creation linkage failed for signal {} / run {}: {} (forwarding the task anyway; linkage will retry on subsequent TaskQueueItems for this run)",
+                                                    signal_id, wi_id, e
+                                                );
+                                            }
                                         }
                                     }
 
@@ -3710,23 +3821,23 @@ async fn try_run_streaming(
                                     //     alike. Best-effort: a failure only
                                     //     leaves the advisory mirror absent, it
                                     //     never blocks dispatch.
-                                    {
+                                    if let Some(nats) = &nats_clone {
                                         let run_id = Uuid::parse_str(&task_queue_item.workflow_instance_id);
                                         let workflow_id = Uuid::parse_str(&task_queue_item.workflow_id);
                                         if let (Ok(run_id), Ok(workflow_id)) = (run_id, workflow_id) {
-                                        if let Err(e) = crate::ctx_graph_mirror::mirror_ctx_graph(
-                                            definition_repository.as_ref(),
-                                            &nats_clone,
-                                            run_id,
-                                            workflow_id,
-                                        )
-                                        .await
-                                        {
-                                            eprintln!(
-                                                "ctx graph mirror failed for run {} (workflow {}): {} (dispatch continues; the mirror is advisory)",
-                                                run_id, workflow_id, e
-                                            );
-                                        }
+                                            if let Err(e) = crate::ctx_graph_mirror::mirror_ctx_graph(
+                                                definition_repository.as_ref(),
+                                                nats,
+                                                run_id,
+                                                workflow_id,
+                                            )
+                                            .await
+                                            {
+                                                eprintln!(
+                                                    "ctx graph mirror failed for run {} (workflow {}): {} (dispatch continues; the mirror is advisory)",
+                                                    run_id, workflow_id, e
+                                                );
+                                            }
                                         }
                                     }
 
@@ -3881,14 +3992,15 @@ async fn try_run_streaming(
                                                 .and_then(|outcome| outcome.kind.as_ref()),
                                             Some(pp::patch_outcome_kind::Kind::Applied(_))
                                         );
-                                        if let (true, Some(graph_json), Ok(run_id)) = (
+                                        if let (true, Some(graph_json), Ok(run_id), Some(nats)) = (
                                             applied,
                                             &outcome.reshaped_graph_json,
                                             Uuid::parse_str(&outcome.workflow_instance_id),
+                                            nats_clone.as_ref(),
                                         ) {
                                             if let Err(error) =
                                                 crate::ctx_graph_mirror::mirror_reshaped_ctx_graph(
-                                                    &nats_clone,
+                                                    nats,
                                                     run_id,
                                                     graph_json,
                                                 )

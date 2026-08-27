@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -78,6 +79,43 @@ impl ReplayRelaySender for CountingSender {
 
     async fn rehydrate(&self, _replay_run_id: Uuid, _plan: &RehydrationPlan) -> Result<()> {
         *self.0.lock().await += 1;
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct ReconstructionGatedSender {
+    open: AtomicBool,
+    attempts: AtomicUsize,
+    effects: Mutex<Vec<String>>,
+}
+
+impl ReconstructionGatedSender {
+    fn open(&self) {
+        self.open.store(true, Ordering::SeqCst);
+    }
+}
+
+#[async_trait::async_trait]
+impl ReplayRelaySender for ReconstructionGatedSender {
+    async fn send(&self, signal: &sp::Signal) -> Result<()> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        if !self.open.load(Ordering::SeqCst) {
+            anyhow::bail!("replay effect admission is closed during capability reconstruction");
+        }
+        self.effects.lock().await.push(signal.signal_id.clone());
+        Ok(())
+    }
+
+    async fn rehydrate(&self, replay_run_id: Uuid, _plan: &RehydrationPlan) -> Result<()> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        if !self.open.load(Ordering::SeqCst) {
+            anyhow::bail!("replay effect admission is closed during capability reconstruction");
+        }
+        self.effects
+            .lock()
+            .await
+            .push(format!("scope:{replay_run_id}"));
         Ok(())
     }
 }
@@ -326,6 +364,73 @@ async fn run_one_startup_scan(
         cancel,
     )
     .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn all_redis_replay_recovery_discovers_sql_while_closed_then_releases_original_effects() {
+    let (_directory, url, fixture) = prepare().await;
+    let factory = RepositoryFactory::new(DataPlaneSql::Sqlite { url });
+    let writer = factory.open_writer().await.unwrap();
+    let sender = Arc::new(ReconstructionGatedSender::default());
+    let replay_id = accepted_id(
+        process_replay(
+            &writer,
+            sender.as_ref(),
+            request(fixture.source_id, Some("reconstruction-gated-replay")),
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(sender.attempts.load(Ordering::SeqCst), 1);
+    assert!(sender.effects.lock().await.is_empty());
+    writer.close().await;
+
+    let reopened = factory.open_writer().await.unwrap();
+    assert_eq!(
+        redrive_unsettled(&reopened, sender.as_ref(), Duration::ZERO)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(sender.attempts.load(Ordering::SeqCst), 2);
+    assert!(sender.effects.lock().await.is_empty());
+    assert_eq!(
+        reopened
+            .replay_lifecycle(replay_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        STATUS_MATERIALIZING
+    );
+    reopened.close().await;
+
+    sender.open();
+    let recovered = factory.open_writer().await.unwrap();
+    assert_eq!(
+        redrive_unsettled(&recovered, sender.as_ref(), Duration::ZERO)
+            .await
+            .unwrap(),
+        1
+    );
+    let effects = sender.effects.lock().await;
+    assert_eq!(effects.len(), 3);
+    assert_eq!(
+        effects.iter().collect::<HashSet<_>>().len(),
+        effects.len(),
+        "recovery emits each stable replay effect identity once"
+    );
+    drop(effects);
+    assert_eq!(
+        recovered
+            .replay_lifecycle(replay_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        STATUS_RELEASED
+    );
+    recovered.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

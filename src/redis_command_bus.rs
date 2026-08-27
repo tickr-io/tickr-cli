@@ -3,7 +3,7 @@ use std::{
     future::Future,
     num::NonZeroUsize,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
     time::Duration,
@@ -504,6 +504,7 @@ pub struct RedisCommandBus {
     capability: Arc<dyn RedisCommandCapability>,
     expired_reply: Arc<Vec<u8>>,
     expired_reply_digest: Arc<String>,
+    consumer_bound: Arc<AtomicBool>,
 }
 
 /// Post-admission Command-bus role used to register capability probes and
@@ -691,6 +692,7 @@ impl RedisCommandBus {
             capability,
             expired_reply: Arc::new(expired_reply),
             expired_reply_digest: Arc::new(expired_reply_digest),
+            consumer_bound: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -702,6 +704,18 @@ impl RedisCommandBus {
         self.config.max_records
     }
 
+    /// Bind the selected consumer lease before component readiness is emitted.
+    pub async fn bind_consumer(&self) -> Result<(), RedisCommandBusError> {
+        self.ensure_group().await?;
+        self.heartbeat().await?;
+        self.consumer_bound.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub fn is_consumer_bound(&self) -> bool {
+        self.consumer_bound.load(Ordering::Acquire)
+    }
+
     pub async fn serve_with_handler<F, Fut>(
         &self,
         shutdown: CancellationToken,
@@ -711,8 +725,7 @@ impl RedisCommandBus {
         F: Fn(Vec<u8>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Vec<u8>> + Send,
     {
-        self.ensure_group().await?;
-        self.heartbeat().await?;
+        self.bind_consumer().await?;
         let mut heartbeat_at = tokio::time::Instant::now() + self.config.consumer_lease / 3;
         let mut reclaim_cursor = "0-0".to_owned();
 
@@ -936,7 +949,9 @@ impl RedisCommandBus {
                 consumer_id: self.config.consumer_id.clone(),
             },
         );
-        self.commit_mutation(&mutation).await.map(|_| ())
+        self.commit_mutation(&mutation).await?;
+        self.consumer_bound.store(false, Ordering::Release);
+        Ok(())
     }
 
     fn admission_mutation(

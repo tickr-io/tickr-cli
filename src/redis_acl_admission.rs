@@ -1546,6 +1546,50 @@ impl ReadyRedisFormation {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct ConductorReadinessRole {
+    pub role: &'static str,
+    pub protocol: &'static str,
+    pub version: u16,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct ConductorReadinessMarker {
+    pub event: &'static str,
+    pub formation: &'static str,
+    pub capability_generation: u64,
+    pub admitted_roles: Vec<ConductorReadinessRole>,
+}
+
+fn build_conductor_readiness_marker(
+    descriptor: &crate::formation::ResolvedFormationDescriptor,
+    capability_ready: bool,
+    capability_generation: u64,
+    command_bus_bound: bool,
+    role_inventory: &[CoordinationRole],
+) -> Option<ConductorReadinessMarker> {
+    if !capability_ready
+        || !command_bus_bound
+        || role_inventory != ALL_COORDINATION_ROLES.as_slice()
+    {
+        return None;
+    }
+    Some(ConductorReadinessMarker {
+        event: "conductor_readiness",
+        formation: "all-redis",
+        capability_generation,
+        admitted_roles: descriptor
+            .roles
+            .iter()
+            .map(|resolved| ConductorReadinessRole {
+                role: role_name(resolved.role),
+                protocol: resolved.protocol.name,
+                version: resolved.protocol.version,
+            })
+            .collect(),
+    })
+}
+
 /// Substrate-neutral component boundary produced only after reconstruction.
 pub struct DistributedCoordinationBundle {
     admitted_descriptor: RedisFormationAdmissionCandidate,
@@ -1597,8 +1641,8 @@ impl DistributedCoordinationBundle {
                     || (*role == CoordinationRole::LogStaging && self.log_streams.is_some())
                     || (*role == CoordinationRole::ScopeStore && self.scope_store.is_some())
                     || (*role == CoordinationRole::IngressIdempotencyStore
-                        || (*role == CoordinationRole::ScopeReader && self.scope_reader.is_some())
-                            && self.ingress_idempotency.is_some())
+                        && self.ingress_idempotency.is_some())
+                    || (*role == CoordinationRole::ScopeReader && self.scope_reader.is_some())
                     || (*role == CoordinationRole::SignalAppliedNotifier
                         && self.signal_applied.is_some())
                     || (*role == CoordinationRole::ExecutorFleetStatus
@@ -1619,6 +1663,29 @@ impl DistributedCoordinationBundle {
         self.command_bus
             .as_ref()
             .map(|bus| bus.clone() as Arc<dyn CommandBusConsumer>)
+    }
+
+    /// Establish the selected Command-bus consumer lease before readiness.
+    pub async fn bind_command_bus_consumer(&self) -> Result<(), RedisCommandBusError> {
+        let command_bus = self
+            .command_bus
+            .as_ref()
+            .ok_or(RedisCommandBusError::Unavailable)?;
+        command_bus.bind_consumer().await
+    }
+
+    /// Build the secret-free marker only from a complete reconstructed
+    /// generation whose Command-bus consumer lease is already live.
+    pub fn conductor_readiness_marker(&self) -> Option<ConductorReadinessMarker> {
+        let snapshot = self.monitor.fence().snapshot();
+        let role_inventory = self.role_inventory();
+        build_conductor_readiness_marker(
+            self.descriptor(),
+            snapshot.ready,
+            snapshot.generation,
+            self.command_bus.as_ref()?.is_consumer_bound(),
+            &role_inventory,
+        )
     }
 
     pub fn task_dispatch_publisher(&self) -> Option<Arc<dyn TaskDispatchPublisher>> {
@@ -2832,5 +2899,49 @@ mod tests {
             RedisAclAdmissionFailure::DuplicateAclSecret
         );
         assert!(!format!("{error:?} {error}").contains("secret-0"));
+    }
+
+    #[test]
+    fn conductor_readiness_requires_reconstruction_binding_and_all_fourteen_roles() {
+        let candidate = candidate();
+        let descriptor = candidate.descriptor();
+        assert!(build_conductor_readiness_marker(
+            descriptor,
+            false,
+            7,
+            true,
+            &ALL_COORDINATION_ROLES,
+        )
+        .is_none());
+        assert!(build_conductor_readiness_marker(
+            descriptor,
+            true,
+            7,
+            false,
+            &ALL_COORDINATION_ROLES,
+        )
+        .is_none());
+        assert!(build_conductor_readiness_marker(
+            descriptor,
+            true,
+            7,
+            true,
+            &ALL_COORDINATION_ROLES[..13],
+        )
+        .is_none());
+
+        let marker =
+            build_conductor_readiness_marker(descriptor, true, 7, true, &ALL_COORDINATION_ROLES)
+                .expect("complete reconstructed and bound formation emits readiness");
+        assert_eq!(marker.formation, "all-redis");
+        assert_eq!(marker.capability_generation, 7);
+        assert_eq!(marker.admitted_roles.len(), ALL_COORDINATION_ROLES.len());
+        for (marker_role, resolved) in marker.admitted_roles.iter().zip(descriptor.roles.iter()) {
+            assert_eq!(marker_role.role, role_name(resolved.role));
+            assert_eq!(marker_role.protocol, resolved.protocol.name);
+            assert_eq!(marker_role.version, resolved.protocol.version);
+        }
+        let encoded = serde_json::to_string(&marker).unwrap();
+        assert!(!encoded.contains("secret"));
     }
 }

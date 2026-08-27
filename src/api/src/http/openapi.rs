@@ -227,15 +227,6 @@ pub(crate) struct PatchSourceDoc {
 }
 
 #[derive(ToSchema)]
-#[schema(as = ReplayResult)]
-pub(crate) struct ReplayResultDoc {
-    replay_instance_id: String,
-    replay_instance_code: String,
-    deduplicated: Option<bool>,
-    doomed: Vec<String>,
-}
-
-#[derive(ToSchema)]
 #[serde(untagged)]
 pub(crate) enum TaskLogsDocument {
     Full(super::dto::TaskLogResponse),

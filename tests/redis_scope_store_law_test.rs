@@ -30,6 +30,7 @@ use tickr_migrations::scope_repository::{
     ScopeDeleteOutcome, ScopeMutationRejection, ScopeReadOutcome, ScopeSnapshotOutcome,
     ScopeValueInput, ScopeWriteOutcome, WriteTickrCtxScopeInput, MAX_SCOPE_VALUE_BYTES,
 };
+use tickr_migrations::scope_repository::{ScopeReader as ScopeReadRole, ScopeReaderErrorKind};
 use uuid::Uuid;
 
 const REDIS_IMAGE: &str = "redis:7.4.2";
@@ -47,6 +48,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[derive(Default)]
 struct ToggleCapability {
+    admission_open: AtomicBool,
     acknowledgement_open: AtomicBool,
     failures: Mutex<Vec<RedisRoleCapabilityFailure>>,
     quotas: Mutex<Vec<RedisScopeStoreQuotaState>>,
@@ -55,9 +57,17 @@ struct ToggleCapability {
 impl ToggleCapability {
     fn open() -> Self {
         Self {
+            admission_open: AtomicBool::new(true),
             acknowledgement_open: AtomicBool::new(true),
             ..Self::default()
         }
+    }
+    fn close_admission(&self) {
+        self.admission_open.store(false, Ordering::SeqCst);
+    }
+
+    fn restore_admission(&self) {
+        self.admission_open.store(true, Ordering::SeqCst);
     }
 
     fn lose_replies(&self) {
@@ -71,7 +81,10 @@ impl ToggleCapability {
 
 impl RedisScopeStoreCapability for ToggleCapability {
     fn guard_admission(&self) -> Result<u64, RedisScopeStoreError> {
-        Ok(1)
+        self.admission_open
+            .load(Ordering::SeqCst)
+            .then_some(1)
+            .ok_or(RedisScopeStoreError::Unavailable)
     }
 
     fn guard_acknowledgement(&self, generation: u64) -> Result<(), RedisScopeStoreError> {
@@ -355,6 +368,16 @@ async fn real_redis_scope_laws_cover_bytes_atomicity_limits_restart_seal_corrupt
         exact_values(&store, scope_id).await,
         vec![("result".to_owned(), INITIAL.to_vec())]
     );
+    capability.close_admission();
+    let error = ScopeReadRole::read_tickr_ctx_scope(&store, scope_id, Utc::now())
+        .await
+        .expect_err("ScopeReader stays unavailable while reconstruction is closed");
+    assert_eq!(error.kind(), ScopeReaderErrorKind::Unavailable);
+    capability.restore_admission();
+    assert_eq!(
+        exact_values(&store, scope_id).await,
+        vec![("result".to_owned(), INITIAL.to_vec())]
+    );
     let active_quota = store.quota_state().await?;
     assert_eq!(active_quota.namespace_records, 1);
     assert_eq!(active_quota.scope_values, 1);
@@ -447,6 +470,19 @@ async fn real_redis_scope_laws_cover_bytes_atomicity_limits_restart_seal_corrupt
             .await?,
         ScopeWriteOutcome::Rejected(ScopeMutationRejection::Bound(_))
     ));
+    assert_eq!(
+        exact_values(&store, scope_id).await,
+        vec![("result".to_owned(), REPLACEMENT.to_vec())]
+    );
+    drop(store);
+    fixture.restart().await;
+    store = open_store(fixture.client(), config.clone(), Arc::clone(&capability)).await?;
+    capability.close_admission();
+    let error = ScopeReadRole::read_tickr_ctx_scope(&store, scope_id, Utc::now())
+        .await
+        .expect_err("restarted ScopeReader stays unavailable until reconstruction reopens");
+    assert_eq!(error.kind(), ScopeReaderErrorKind::Unavailable);
+    capability.restore_admission();
     assert_eq!(
         exact_values(&store, scope_id).await,
         vec![("result".to_owned(), REPLACEMENT.to_vec())]

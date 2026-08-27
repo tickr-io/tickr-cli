@@ -8,7 +8,7 @@
 
 The Patch pipeline owns an accepted Patch document from durable ingress through optional per-Task builds, validate-and-apply relay, and terminal outcome correlation. Patch identity and published request and response shapes do not vary by formation.
 
-The distributed formation publishes the existing per-Task pointers through the `conductor_patch_build_queue` NATS queue group only to request an earlier scan. Tickr Lite uses a bounded in-process hint. Both formations select and settle committed Patch build and lifecycle rows through the selected SQL repository; neither notification transport owns work.
+Every formation discovers, leases, and settles committed Patch build and lifecycle rows through the selected SQL repository. Fresh all-NATS pointers, Tickr Lite bounded in-process hints, and all-Redis LifecycleWork tickets may request an earlier scan; none owns Patch work, a claim, executable input, or settlement.
 
 ## Durable identity and lifecycle
 
@@ -22,15 +22,31 @@ A Patch follows the existing lifecycle:
 
 `Applied`, `Rejected`, and `BuildFailed` are terminal. A duplicate ingress returns the existing row. A late or duplicate outcome cannot reopen a terminal row.
 
+## Authored source and public identity projection
+
+Every externally accepted Patch retains the exact authored Nickel source and `nickel` source format on its durable lifecycle row. Self-Patch ingress retains the exact canonical JSON source and `json` source format. Source text is never normalized or reconstructed from lowered operations.
+
+The successful API submission acknowledgement exposes both conductor-minted `patch_id` and durable `patch_key`. The status projection selected by `patch_id` exposes the same `patch_key` beside Workflow-instance identity and code, lifecycle, applied version, outcome, reason, and update time. The source projection selected by `patch_key` exposes that key, Workflow-instance identity and code, applied version, exact retained source, and source format. Callers therefore address retained source using a returned durable key rather than reconstructing the UUIDv5 identity formula.
+
+Patch ingress remains asynchronous and non-idempotent at the external HTTP boundary. A fresh submission mints a fresh Patch identity. A 409 recorded rejection remains a failure response and does not become a successful structured Patch result.
+
 ## Formation-neutral selection and notifications
 
-Every Patch reconciler runs one startup scan before its steady-state loop and repeats bounded timer-led scans. NATS pointers or a bounded in-process notification may request an immediate scan after ingress commits, but loss, duplication, delay, reordering, a malformed or stale payload, a full or closed channel, and process exit affect only scan latency.
+Every Patch reconciler runs one startup scan before its steady-state loop and repeats bounded timer-led scans. Fresh all-NATS pointers, Tickr Lite notifications, and all-Redis LifecycleWork tickets may request an immediate scan after ingress commits, but loss, duplication, delay, reordering, a malformed or stale hint, local pressure, and process or Redis restart affect only scan latency.
 
 Build work is eligible when the per-Task row is `pending`, the parent Patch is `Building`, and its previous lease is absent or expired. Selection orders by `pending_since`, Patch identity, and Task identity.
 
 Lifecycle work is eligible when the Patch is `Validating` or `Submitted`, its backoff age is satisfied, and its previous lifecycle lease is absent or expired. Selection orders by `updated_at` and Patch identity. Startup and notification-led reconciliation use zero minimum age; steady-state scans apply the configured bounded backoff.
 
 Every selection has a fixed batch limit. Selection and lease acquisition commit an owner, opaque token, and expiry before a build executor or relay sender runs. Postgres competitors use locked skip-locked selection; Tickr Lite serializes the same law through its sole SQLite writer.
+
+## all-Redis LifecycleWork and claim admission
+
+All-Redis LifecycleWork is advisory Redis Pub/Sub under its admitted role protocol. The Patch parent and per-Task rows, ordered discovery, expiring owner-and-token leases, conditional settlement, and parent finalizers remain SQL-authoritative. A Redis ticket carries no Patch payload, lease, receipt, or settlement authority.
+
+Both SQL lease acquisition paths consult the shared generation-fenced `LifecycleClaimAdmission` after bounded read-only discovery: Patch-build checks it before `lease_patch_build_tasks`, and Patch-lifecycle checks it before `lease_patch_lifecycle`. A closed or reconstructing fence therefore leaves pending rows discoverable but prevents Nix realization, validate-and-apply relay, and every later effect that requires either lease.
+
+Startup and capability recovery reconstruct Patch work from the authoritative SQL rows before formation readiness opens. Only a complete fourteen-role reconstruction opens a new claim generation. Capability loss closes claim admission; lease expiry and the stable `patch_key` then let restart recovery converge without a duplicate winning claim or terminal regression.
 
 ## Build lease and finalizer law
 

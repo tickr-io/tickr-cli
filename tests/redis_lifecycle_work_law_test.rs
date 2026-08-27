@@ -34,7 +34,7 @@ use tickr_conductor::{
         local::{start_local_patch_worker_with_claim_admission, PatchReconcilerConfig},
         process_patch, ParsedPatch, PatchIngress, PatchProvenance, PatchRelaySender, PatchSource,
     },
-    proto::{ConductorRelayMessage, EntityType},
+    proto::{ConductorRelayMessage, EntityType, RelayDelivery},
     relay::init_relay_tx,
     submission_consumer::{
         start_local_definition_submission_worker_with_claim_admission,
@@ -45,9 +45,8 @@ use tickr_migrations::{
     apply_sqlite,
     backend::{RepositoryFactory, WriterRepositoryBundle},
     definition_repository::{
-        DefinitionBuildSettlementOutcome, DefinitionLifecycleStatus, DefinitionRegistrationInput,
-        DefinitionRegistrationOutcome, DefinitionSubmissionPointer,
-        DefinitionSubmissionReconciliationOutcome, DefinitionTaskBuildResult,
+        DefinitionBuildSettlementOutcome, DefinitionRegistrationInput,
+        DefinitionRegistrationOutcome, DefinitionTaskBuildResult,
     },
     sqlite_writer_options, MigrationTarget,
 };
@@ -231,6 +230,7 @@ async fn wait_for_port(name: &str, port: u16) {
 struct ToggleClaims {
     open: AtomicBool,
     calls: Mutex<Vec<LifecyclePipeline>>,
+    calls_changed: tokio::sync::Notify,
 }
 
 impl ToggleClaims {
@@ -241,11 +241,31 @@ impl ToggleClaims {
     fn calls(&self) -> Vec<LifecyclePipeline> {
         lock(&self.calls).clone()
     }
+
+    async fn wait_for_calls(&self, pipeline: LifecyclePipeline, expected: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if self
+                    .calls()
+                    .iter()
+                    .filter(|observed| **observed == pipeline)
+                    .count()
+                    >= expected
+                {
+                    return;
+                }
+                self.calls_changed.notified().await;
+            }
+        })
+        .await
+        .expect("lifecycle claim admission was not consulted");
+    }
 }
 
 impl LifecycleClaimAdmission for ToggleClaims {
     fn claims_open(&self, pipeline: LifecyclePipeline) -> bool {
         lock(&self.calls).push(pipeline);
+        self.calls_changed.notify_waiters();
         self.open.load(Ordering::SeqCst)
     }
 }
@@ -281,12 +301,35 @@ impl SuccessExecutor {
 }
 
 #[derive(Default)]
-struct CountingPatchSender(Mutex<Vec<pp::PatchEnvelope>>);
+struct CountingPatchSender {
+    envelopes: Mutex<Vec<pp::PatchEnvelope>>,
+    changed: Notify,
+}
+
+impl CountingPatchSender {
+    fn envelopes(&self) -> Vec<pp::PatchEnvelope> {
+        lock(&self.envelopes).clone()
+    }
+
+    async fn wait_for(&self, expected: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if lock(&self.envelopes).len() >= expected {
+                    return;
+                }
+                self.changed.notified().await;
+            }
+        })
+        .await
+        .expect("Patch apply intents were not recovered");
+    }
+}
 
 #[async_trait]
 impl PatchRelaySender for CountingPatchSender {
     async fn send(&self, envelope: &pp::PatchEnvelope) -> Result<()> {
-        lock(&self.0).push(envelope.clone());
+        lock(&self.envelopes).push(envelope.clone());
+        self.changed.notify_waiters();
         Ok(())
     }
 }
@@ -506,10 +549,13 @@ async fn real_redis_lifecycle_laws_bound_hints_and_recover_all_sql_pipelines() {
         ),
     );
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    gate.wait_for_calls(LifecyclePipeline::DefinitionBuild, 1)
+        .await;
+    gate.wait_for_calls(LifecyclePipeline::PatchBuild, 2).await;
+    gate.wait_for_calls(LifecyclePipeline::Submission, 1).await;
     assert_eq!(definition_executor.builds.load(Ordering::SeqCst), 0);
     assert_eq!(patch_executor.builds.load(Ordering::SeqCst), 0);
-    assert!(lock(&patch_sender.0).is_empty());
+    assert!(patch_sender.envelopes().is_empty());
     assert!(relay_rx.try_recv().is_err());
     let now = chrono::Utc::now();
     assert!(writer.has_reclaimable_definition_build(now).await.unwrap());
@@ -542,27 +588,32 @@ async fn real_redis_lifecycle_laws_bound_hints_and_recover_all_sql_pipelines() {
             .await
             .expect("submission was not relayed")
             .expect("relay channel closed");
-        assert_eq!(message.entity_type, EntityType::SubmitWorkflow as i32);
+        assert_eq!(message.entity_type, EntityType::RelayDelivery as i32);
+        let delivery =
+            <RelayDelivery as prost::Message>::decode(message.payload.as_slice()).unwrap();
+        assert_eq!(delivery.effect_kind, EntityType::SubmitWorkflow as i32);
         let definition =
-            <wf::WorkflowDefinition as prost::Message>::decode(message.payload.as_slice()).unwrap();
+            <wf::WorkflowDefinition as prost::Message>::decode(delivery.payload.as_slice())
+                .unwrap();
         relayed.push(Uuid::parse_str(&definition.id).unwrap());
     }
     relayed.sort_unstable();
     let mut expected = vec![build_workflow, submission_workflow];
     expected.sort_unstable();
     assert_eq!(relayed, expected);
-    wait_until_submitted(writer.as_ref(), build_workflow).await;
-    wait_until_submitted(writer.as_ref(), submission_workflow).await;
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if !lock(&patch_sender.0).is_empty() {
-                return;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("Patch apply intent was not recovered");
+    patch_sender.wait_for(2).await;
+    let mut patch_keys = patch_sender
+        .envelopes()
+        .into_iter()
+        .map(|envelope| envelope.patch_key)
+        .collect::<Vec<_>>();
+    patch_keys.sort_unstable();
+    patch_keys.dedup();
+    assert_eq!(
+        patch_keys.len(),
+        2,
+        "Patch-build and Patch-lifecycle each recover one stable apply effect"
+    );
 
     cancel.cancel();
     build_worker.await.unwrap().unwrap();
@@ -640,29 +691,6 @@ fn parsed_patch_without_task() -> ParsedPatch {
         stall_ttl: None,
         source: PatchSource::json("{}"),
     }
-}
-
-async fn wait_until_submitted(writer: &WriterRepositoryBundle, workflow_id: Uuid) {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if writer
-                .definition_submission_reconciliation_outcome(DefinitionSubmissionPointer {
-                    workflow_id,
-                    workflow_version: 1,
-                })
-                .await
-                .unwrap()
-                == DefinitionSubmissionReconciliationOutcome::NotReady(
-                    DefinitionLifecycleStatus::Submitted,
-                )
-            {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("definition did not settle as Submitted");
 }
 
 fn generate_tls(path: &PathBuf) -> String {

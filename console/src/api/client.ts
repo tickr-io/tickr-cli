@@ -45,7 +45,9 @@ export type EventHistoryQuery =
   NonNullable<paths['/api/events']['get']['parameters']['query']>;
 export type TriggerProvenanceView = components['schemas']['TriggerProvenanceView'];
 export type IdentityRef = components['schemas']['IdentityRef'];
-export type ReplayResult = components['schemas']['ReplayResult'];
+export type ReplayResult =
+  | components['schemas']['ReplayAcceptedResponse']
+  | components['schemas']['ReplayDeduplicatedResponse'];
 export type ReplayRow = components['schemas']['ReplayRow'];
 export type TenantInfo = components['schemas']['TenantInfo'];
 export type ActivityEvent = components['schemas']['ActivityEventResponse'];

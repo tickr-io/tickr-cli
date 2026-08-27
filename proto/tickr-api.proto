@@ -375,6 +375,8 @@ message PatchPayload {
   // outcome — the submitter never holds a connection across apply wall-clock.
   message Accepted {
     string patch_id = 1;
+    // Durable key for retained authored-source reads.
+    string patch_key = 2;
   }
 
   // 409: recorded-and-rejected at ingress — another Patch for the same

@@ -113,15 +113,15 @@ pub struct ApiCommandsState {
     pub gate_index: GateIndex,
 }
 
-/// Tickr Lite's command dependencies. The API still exchanges the production
-/// Command envelopes; only the selected role implementations differ.
+/// Command dependencies supplied through admitted role interfaces.
 #[derive(Clone)]
-pub struct LiteApiCommandsState {
+pub struct SelectedApiCommandsState {
     pub definition_repository: Arc<tickr_migrations::backend::WriterRepositoryBundle>,
     pub trigger_scope_store: Arc<dyn tickr_migrations::scope_repository::ScopeStore>,
     pub relay_sender: Arc<dyn WakeupRelaySender>,
     pub patch_relay_sender: Arc<dyn crate::patch_pipeline::PatchRelaySender>,
     pub replay_relay_sender: Arc<dyn crate::replay_pipeline::ReplayRelaySender>,
+    pub lifecycle_wakeups: crate::lifecycle_work::LifecycleWakeups,
     pub signal_applied_notifications:
         crate::signal_applied_notifier::SharedSignalAppliedReconciliationStream,
     pub gate_index: GateIndex,
@@ -135,6 +135,9 @@ pub trait ApiCommandDispatchState {
     fn relay_sender(&self) -> &Arc<dyn WakeupRelaySender>;
     fn patch_relay_sender(&self) -> &Arc<dyn crate::patch_pipeline::PatchRelaySender>;
     fn replay_relay_sender(&self) -> Option<&Arc<dyn crate::replay_pipeline::ReplayRelaySender>>;
+    fn lifecycle_wakeups(&self) -> Option<&crate::lifecycle_work::LifecycleWakeups> {
+        None
+    }
     fn signal_applied_notifications(
         &self,
     ) -> &crate::signal_applied_notifier::SharedSignalAppliedReconciliationStream;
@@ -149,6 +152,7 @@ impl ApiCommandDispatchState for ApiCommandsState {
     fn nats(&self) -> Option<&NatsClient> {
         Some(&self.nats)
     }
+
     fn trigger_scope_store(&self) -> Option<&dyn tickr_migrations::scope_repository::ScopeStore> {
         self.trigger_scope_store.as_deref()
     }
@@ -176,7 +180,7 @@ impl ApiCommandDispatchState for ApiCommandsState {
     }
 }
 
-impl ApiCommandDispatchState for LiteApiCommandsState {
+impl ApiCommandDispatchState for SelectedApiCommandsState {
     fn repositories(&self) -> &Arc<tickr_migrations::backend::WriterRepositoryBundle> {
         &self.definition_repository
     }
@@ -184,6 +188,7 @@ impl ApiCommandDispatchState for LiteApiCommandsState {
     fn nats(&self) -> Option<&NatsClient> {
         None
     }
+
     fn trigger_scope_store(&self) -> Option<&dyn tickr_migrations::scope_repository::ScopeStore> {
         Some(self.trigger_scope_store.as_ref())
     }
@@ -200,6 +205,10 @@ impl ApiCommandDispatchState for LiteApiCommandsState {
         Some(&self.replay_relay_sender)
     }
 
+    fn lifecycle_wakeups(&self) -> Option<&crate::lifecycle_work::LifecycleWakeups> {
+        Some(&self.lifecycle_wakeups)
+    }
+
     fn signal_applied_notifications(
         &self,
     ) -> &crate::signal_applied_notifier::SharedSignalAppliedReconciliationStream {
@@ -213,6 +222,13 @@ impl ApiCommandDispatchState for LiteApiCommandsState {
 
 #[async_trait]
 impl CommandBusHandler for ApiCommandsState {
+    async fn handle(&self, payload: Vec<u8>) -> Vec<u8> {
+        handle_local_request(self, &payload).await
+    }
+}
+
+#[async_trait]
+impl CommandBusHandler for SelectedApiCommandsState {
     async fn handle(&self, payload: Vec<u8>) -> Vec<u8> {
         handle_local_request(self, &payload).await
     }
@@ -544,8 +560,8 @@ fn is_mutating_request(body: &Option<api::api_command_request::Body>) -> bool {
 }
 
 /// Dispatch one encoded production Command envelope without selecting a
-/// transport. Tickr Lite's sole local writer calls this entry point; the
-/// distributed subscriber above calls the same path before publishing to NATS.
+/// transport. Tickr Lite and admitted distributed consumers call the same
+/// path before returning through their selected Command-bus implementation.
 pub async fn handle_local_request(state: &impl ApiCommandDispatchState, payload: &[u8]) -> Vec<u8> {
     handle(state, payload).await.encode_to_vec()
 }
@@ -765,20 +781,25 @@ async fn dispatch_patch(
             // publish failure leaves the row at `Building` — loud and
             // pollable — while the server's stall-TTL backstop bounds the
             // instance's wait.
-            if let (Some(nats), false) = (state.nats(), build_jobs.is_empty()) {
-                if let Err(e) =
-                    crate::patch_pipeline::publish_patch_build_jobs(nats, &build_jobs).await
-                {
-                    eprintln!(
-                        "patch {} build-job publish failed: {} (row stays Building)",
-                        patch_key, e
-                    );
+            if !build_jobs.is_empty() {
+                if let Some(nats) = state.nats() {
+                    if let Err(e) =
+                        crate::patch_pipeline::publish_patch_build_jobs(nats, &build_jobs).await
+                    {
+                        eprintln!(
+                            "patch {} build-job publish failed: {} (row stays Building)",
+                            patch_key, e
+                        );
+                    }
+                } else if let Some(wakeups) = state.lifecycle_wakeups() {
+                    let _ = wakeups.notify(crate::lifecycle_work::LifecyclePipeline::PatchBuild);
                 }
             }
             patch_response(
                 202,
                 api::patch_payload::Outcome::Accepted(api::patch_payload::Accepted {
                     patch_id: patch_id.to_string(),
+                    patch_key: patch_key.to_string(),
                 }),
             )
         }
@@ -797,6 +818,7 @@ async fn dispatch_patch(
             202,
             api::patch_payload::Outcome::Accepted(api::patch_payload::Accepted {
                 patch_id: row.patch_id.to_string(),
+                patch_key: row.patch_key.to_string(),
             }),
         ),
         Err(e @ PatchError::Parse(_)) => {
@@ -996,6 +1018,19 @@ async fn dispatch_set_workflow_status(
     };
 
     let application = if version.application == DefinitionApplicationResult::Pending {
+        // The committed SQL row is authoritative; the formation hint only requests an earlier scan.
+        if let Some(nats) = state.nats() {
+            let _ = crate::submission_consumer::publish_submission(
+                nats,
+                &crate::submission_consumer::SubmissionMessage {
+                    workflow_id,
+                    workflow_version: version.workflow_version,
+                },
+            )
+            .await;
+        } else if let Some(wakeups) = state.lifecycle_wakeups() {
+            let _ = wakeups.notify(crate::lifecycle_work::LifecyclePipeline::Submission);
+        }
         let repositories = Arc::clone(state.repositories());
         let wait = async {
             loop {
@@ -1088,6 +1123,14 @@ async fn dispatch_register(
     } else {
         process_register_local(state.repositories().as_ref(), pipeline_req).await
     };
+    if matches!(
+        &result,
+        Ok(RegisterOutcome::Inserted { .. } | RegisterOutcome::BuildRequeued { .. })
+    ) {
+        if let Some(wakeups) = state.lifecycle_wakeups() {
+            let _ = wakeups.notify(crate::lifecycle_work::LifecyclePipeline::DefinitionBuild);
+        }
+    }
     match result {
         Ok(RegisterOutcome::Inserted {
             workflow_id,
@@ -1515,7 +1558,9 @@ async fn dispatch_wakeup(
     state: &impl ApiCommandDispatchState,
     req: api::WakeupRequest,
 ) -> api::ApiCommandResponse {
-    use crate::wakeup_translator::{process_wakeup, WakeupOutcome, WakeupRequest as PReq};
+    use crate::wakeup_translator::{
+        process_wakeup, process_wakeup_with_scope_store, WakeupOutcome, WakeupRequest as PReq,
+    };
 
     let payload = match req.payload.as_deref() {
         Some(bytes) => match serde_json::from_slice::<Value>(bytes) {
@@ -1537,7 +1582,16 @@ async fn dispatch_wakeup(
         idempotency_key: req.idempotency_key,
     };
 
-    let result = if let Some(nats) = state.nats() {
+    let result = if let Some(scope_store) = state.trigger_scope_store() {
+        process_wakeup_with_scope_store(
+            state.repositories().as_ref(),
+            scope_store,
+            state.relay_sender().as_ref(),
+            state.gate_index(),
+            pipeline_req,
+        )
+        .await
+    } else if let Some(nats) = state.nats() {
         process_wakeup(
             state.repositories().as_ref(),
             nats,
@@ -1852,6 +1906,11 @@ fn unsupported_response() -> api::ApiCommandResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sqlx::sqlite::SqlitePoolOptions;
+    use std::num::NonZeroUsize;
+    use tickr_migrations::backend::RepositoryFactory;
+    use tickr_migrations::{apply_sqlite, sqlite_writer_options, MigrationTarget};
+    use tickr_proto::config::DataPlaneSql;
 
     fn valid_loop_control_request() -> api::LoopControlRequest {
         api::LoopControlRequest {
@@ -1935,6 +1994,71 @@ mod tests {
                     outcome: Some(api::loop_control_payload::Outcome::Invalid(_)),
                 }
             ))
+        ));
+    }
+
+    #[tokio::test]
+    async fn selected_api_command_state_dispatches_without_a_nats_handle() {
+        let directory = tempfile::tempdir().unwrap();
+        let url = format!(
+            "sqlite://{}",
+            directory.path().join("commands.db").display()
+        );
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(sqlite_writer_options(&url, true).unwrap())
+            .await
+            .unwrap();
+        apply_sqlite(MigrationTarget::Conductor, &pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        let writer = Arc::new(
+            RepositoryFactory::new(DataPlaneSql::Sqlite { url })
+                .open_writer()
+                .await
+                .unwrap(),
+        );
+        let capacity = NonZeroUsize::new(4).unwrap();
+        let (build, _) = crate::build_pipeline::definition_build_notifications(capacity);
+        let (patch, _) = crate::patch_pipeline::local::patch_work_notifications(capacity);
+        let (submission, _) =
+            crate::submission_consumer::local::definition_submission_notifications(capacity);
+        let (signal_notifier, signal_notifications) =
+            crate::signal_applied_notifier::signal_applied_notifications(capacity);
+        let state = SelectedApiCommandsState {
+            definition_repository: writer.clone(),
+            trigger_scope_store: writer.clone(),
+            relay_sender: Arc::new(crate::wakeup_translator::DefaultRelaySender),
+            patch_relay_sender: Arc::new(crate::patch_pipeline::DefaultPatchRelaySender),
+            replay_relay_sender: Arc::new(
+                crate::replay_pipeline::ScopeStoreReplayRelaySender::new(writer),
+            ),
+            lifecycle_wakeups: crate::lifecycle_work::LifecycleWakeups::new(
+                build, patch, submission,
+            ),
+            signal_applied_notifications:
+                crate::signal_applied_notifier::SignalAppliedNotificationRoles::new(
+                    signal_notifier,
+                    signal_notifications,
+                )
+                .reconciliation(),
+            gate_index: crate::gate_index_lifecycle::gate_index(),
+        };
+        assert!(state.nats().is_none());
+        let request = api::ApiCommandRequest {
+            body: Some(api::api_command_request::Body::Ping(Default::default())),
+        };
+        let response = api::ApiCommandResponse::decode(
+            handle_local_request(&state, &request.encode_to_vec())
+                .await
+                .as_slice(),
+        )
+        .unwrap();
+        assert_eq!(response.status_code, 200);
+        assert!(matches!(
+            response.payload,
+            Some(api::api_command_response::Payload::Ping(_))
         ));
     }
 }

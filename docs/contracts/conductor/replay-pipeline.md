@@ -2,7 +2,7 @@
 
 **Status:** Current.
 
-**Code:** `src/conductor/src/replay_pipeline.rs`, `src/conductor/src/replay_pipeline/local.rs`, `src/conductor/src/replay_rehydration.rs`, and `src/migrations/src/replay_repository.rs`.
+**Code:** `src/conductor/src/app.rs`, `src/conductor/src/replay_pipeline.rs`, `src/conductor/src/replay_pipeline/local.rs`, `src/conductor/src/replay_rehydration.rs`, and `src/migrations/src/replay_repository.rs`.
 
 ## What this component is
 
@@ -24,6 +24,14 @@ Replay drive order remains:
 4. conditionally settle the durable row as `Released`.
 
 The relay sender returning success retains the existing ack-on-forward boundary. It does not assert Control-plane application acknowledgement.
+
+## Formation-selected effect boundary
+
+Replay boot reconciliation and steady-state re-drive remain independent SQL-authoritative work. A scan may discover and lease a committed `Materializing` row while formation capability reconstruction is incomplete; replay is never represented as `LifecycleWork`.
+
+Fresh all-NATS implements `ReplayRelaySender` with its admitted relay and tickr-ctx scope adapter. Tickr Lite and all-Redis use the selected `ScopeStore` for rehydration and the backend-neutral Conductor relay channel for Trigger and Resume effects. The all-Redis adapter receives no NATS client and opens no NATS connection.
+
+The all-Redis sender also receives the complete fourteen-role capability-generation admission fence. While the fence is closed or reconstructing, Trigger forwarding, replay-scope rehydration, and Resume forwarding fail before emitting an effect, and the SQL row remains `Materializing` for the next bounded re-drive. A successful reconstruction opens one new generation; capability loss closes admission before another replay effect begins.
 
 ## Tickr Lite selection and notifications
 

@@ -413,6 +413,38 @@ async fn event_routes_enforce_snapshot_filter_scope_and_backfill_contract() {
         BTreeSet::from(["TaskDelivered", "TaskInstanceCreated"])
     );
 
+    let mismatched_parent_path =
+        format!("/api/workflows/instances/{workflow_instance_b}/tasks/{task_instance_a}/events");
+    let (status, mismatched_parent_page) = get_json(&api.app, &mismatched_parent_path).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_event_page_shape(&mismatched_parent_page);
+    assert_eq!(mismatched_parent_page["matching_count"], 0);
+    assert_eq!(mismatched_parent_page["items"], json!([]));
+    assert_eq!(
+        mismatched_parent_page["snapshot_high_water"],
+        task_page["snapshot_high_water"]
+    );
+    assert!(mismatched_parent_page["older_cursor"].is_null());
+    assert!(mismatched_parent_page["newer_cursor"].is_null());
+    assert_eq!(mismatched_parent_page["at_live_head"], true);
+
+    let empty_task_path = format!(
+        "/api/workflows/instances/{workflow_instance_a}/tasks/{}/events",
+        Uuid::new_v4()
+    );
+    let (status, empty_task_page) = get_json(&api.app, &empty_task_path).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_event_page_shape(&empty_task_page);
+    assert_eq!(empty_task_page["matching_count"], 0);
+    assert_eq!(empty_task_page["items"], json!([]));
+    assert_eq!(
+        empty_task_page["snapshot_high_water"],
+        task_page["snapshot_high_water"]
+    );
+    assert!(empty_task_page["older_cursor"].is_null());
+    assert!(empty_task_page["newer_cursor"].is_null());
+    assert_eq!(empty_task_page["at_live_head"], true);
+
     // A pending migrated-history context backfill fails closed on every Event
     // history surface, rather than serving an incomplete scope.
     sqlx::query(
@@ -423,6 +455,23 @@ async fn event_routes_enforce_snapshot_filter_scope_and_backfill_contract() {
     .execute(&api.pool)
     .await
     .expect("mark context backfill pending");
+
+    // Invalid path identities must fail before touching the unavailable
+    // Server event projection.
+    for (path, expected_error) in [
+        (
+            format!("/api/workflows/instances/not-a-uuid/tasks/{task_instance_a}/events"),
+            "invalid events query: invalid workflow instance id",
+        ),
+        (
+            format!("/api/workflows/instances/{workflow_instance_a}/tasks/not-a-uuid/events"),
+            "invalid events query: invalid task instance id",
+        ),
+    ] {
+        let (status, body) = get_json(&api.app, &path).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body, json!({"error": expected_error}));
+    }
     for path in ["/api/events".to_owned(), workflow_path, task_path] {
         let (status, body) = get_json(&api.app, &path).await;
         assert_eq!(

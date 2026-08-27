@@ -29,19 +29,15 @@ class Lane:
     deferred: bool = False
 
 
-LIVE_TRACERS = (
-    "binary_id(=tickr::mcp_stdio_test) & "
-    "test(/^(tickr_lite|all_nats)_mcp_tracer/)"
-)
 ALL_NATS_FORMATION = "binary_id(=tickr_conductor::all_nats_formation_test)"
-FORMATION = f"({LIVE_TRACERS}) | ({ALL_NATS_FORMATION})"
+FORMATION = ALL_NATS_FORMATION
 NIX_DSL = "binary_id(=tickr_conductor::dsl_workflows_via_nickel_eval)"
 COMPACTION_CRASH = (
     "package(tickr_conductor) & "
     "test(=system_tasks::compaction_drain::tests::real_process_crashes_at_every_compaction_boundary_converge)"
 )
 API_COMMAND_BUS = "binary_id(=tickr_api::api_command_bus_failure_modes_test)"
-ROOT_INTEGRATION = f"package(tickr) & kind(test) & not ({LIVE_TRACERS})"
+ROOT_INTEGRATION = "package(tickr) & kind(test)"
 API_INTEGRATION = f"package(tickr_api) & kind(test) & not ({API_COMMAND_BUS})"
 CONDUCTOR_INTEGRATION = (
     "((package(tickr_conductor) | package(tickr_migrations)) & kind(test)) "
