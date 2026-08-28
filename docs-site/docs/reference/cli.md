@@ -16,7 +16,6 @@ Usage: tickr-cli [OPTIONS] <COMMAND>
 | --- | --- |
 | `tickr-cli setup` | Configure a private Tickr Lite installation |
 | `tickr-cli examples run <EXAMPLES>...` | Run packaged examples and enter the interactive example session |
-| `tickr-cli tenant` | Administer Tenants through the loopback Control-plane API |
 | `tickr-cli conductor` | Run the distributed Conductor component |
 | `tickr-cli api` | Run the distributed API component |
 | `tickr-cli executor` | Run a distributed Executor component |

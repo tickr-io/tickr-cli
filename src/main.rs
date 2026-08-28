@@ -1,7 +1,6 @@
 mod compaction_cmd;
 mod examples_cmd;
 mod runs_cmd;
-mod tenant_cmd;
 mod workflow_cmd;
 use tickr::{auth_cmd, setup_cmd};
 
@@ -112,11 +111,6 @@ enum Commands {
     Conductor,
     Api,
     Executor,
-    /// Administer Tenants through the loopback-only Frontend API.
-    Tenant {
-        #[command(subcommand)]
-        command: tenant_cmd::TenantCommand,
-    },
     /// Operate the Data-plane Compaction lifecycle through its local API.
     Compaction {
         #[command(subcommand)]
@@ -613,7 +607,6 @@ async fn main() -> Result<()> {
         )),
         Commands::Api => Box::pin(run_api(shutdown.clone())),
         Commands::Executor => Box::pin(run_executor()),
-        Commands::Tenant { command } => Box::pin(tenant_cmd::run(command)),
         Commands::Compaction { command } => Box::pin(compaction_cmd::run(command)),
         Commands::Runs { command } => Box::pin(runs_cmd::run(command)),
         Commands::Workflow { command } => Box::pin(workflow_cmd::run(command)),
@@ -656,6 +649,7 @@ mod tests {
         project_liveness_deadlines, select_distributed_formation, Cli, Commands,
         DistributedFormation,
     };
+    use clap::error::ErrorKind;
     use clap::Parser as _;
     use tickr::formation::{resolve_formation, FormationSelection};
     use tickr_conductor::relay::LivenessDeadlineSelection;
@@ -684,6 +678,14 @@ mod tests {
             cli.distributed_formation.unwrap_or_default(),
             DistributedFormation::AllNats
         );
+    }
+
+    #[test]
+    fn stale_tenant_command_is_rejected() {
+        let error = Cli::try_parse_from(["tickr-cli", "tenant"])
+            .err()
+            .expect("tenant administration is not a public CLI command");
+        assert_eq!(error.kind(), ErrorKind::InvalidSubcommand);
     }
 
     #[test]
