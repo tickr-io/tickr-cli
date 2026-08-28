@@ -9,18 +9,15 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use tickr_proto::installation::installation_bootstrap::Variant;
 use tickr_proto::installation::{
-    is_safe_tenant_slug, AuthenticationMode, FormationProfile, InstallationBootstrap, TenantTier,
-    FORMATION_PROFILE_ENV, GUEST_DRAIN_DEADLINE_ENV, GUEST_EXPIRY_OPERATION_ID_ENV,
-    GUEST_LEASE_DEADLINE_ENV, GUEST_LEASE_ID_ENV,
+    is_safe_tenant_slug, BootstrapAccessMode, InstallationBootstrap, GUEST_DRAIN_DEADLINE_ENV,
+    GUEST_EXPIRY_OPERATION_ID_ENV, GUEST_LEASE_DEADLINE_ENV, GUEST_LEASE_ID_ENV,
 };
 use tickr_proto::TenantId;
 use uuid::{Uuid, Variant as UuidVariant, Version as UuidVersion};
 
-use crate::formation::{FormationProfile as RuntimeFormationProfile, FormationSelection};
+use reqwest::Url;
 
-const INSTALLATION_CONFIG_SCHEMA_VERSION: u32 = 1;
 const DEFAULT_INSTALLATION_FILE: &str = "default-installation";
 const TOKEN_ENV: &str = "TICKR_CONTROL_PLANE_BEARER_TOKEN";
 const PENDING_GUEST_BOOTSTRAP_RECEIPT_FILE: &str = "pending-guest-bootstrap-receipt";
@@ -51,16 +48,12 @@ impl InstallationAuthenticationMode {
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 struct StoredCredential {
-    credential_id: String,
     credential: String,
-    created_at: String,
-    expires_at: String,
 }
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 struct StoredGuestLease {
     lease_id: String,
-    created_at: String,
     expires_at: String,
     drain_deadline: String,
     expiry_operation_id: String,
@@ -72,14 +65,9 @@ struct StoredGuestLease {
 /// one-time credential after setup persists it for authenticated clients.
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Installation {
-    schema_version: u32,
     tenant_slug: String,
-    tenant_id: String,
-    tenant_tier: String,
     control_plane_http_url: String,
     control_plane_relay_url: String,
-    formation_profile: String,
-    authentication: String,
     credential: Option<StoredCredential>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     guest_lease: Option<StoredGuestLease>,
@@ -91,72 +79,34 @@ impl Installation {
             .validate_at(now)
             .context("validating InstallationBootstrap")?;
 
-        let tier =
-            TenantTier::try_from(bootstrap.tenant_tier).context("reading validated Tenant tier")?;
-        let formation = FormationProfile::try_from(bootstrap.formation_profile)
-            .context("reading validated Formation profile")?;
-        let authentication = AuthenticationMode::try_from(bootstrap.authentication)
-            .context("reading validated Installation authentication mode")?;
-        let (credential, guest_lease) = match bootstrap
-            .variant
-            .context("validated InstallationBootstrap missing variant")?
-        {
-            Variant::Authenticated(authenticated) => {
-                let credential = authenticated
-                    .credential
-                    .context("validated authenticated InstallationBootstrap missing credential")?;
-                (
-                    Some(StoredCredential {
-                        credential_id: credential.credential_id,
-                        credential: credential.credential,
-                        created_at: credential.created_at,
-                        expires_at: credential.expires_at,
-                    }),
-                    None,
-                )
-            }
-            Variant::Guest(guest) => {
-                let credential = guest
-                    .credential
-                    .context("validated Guest InstallationBootstrap missing credential")?;
-                let lease = guest
-                    .lease
-                    .context("validated Guest InstallationBootstrap missing lease")?;
-                (
-                    Some(StoredCredential {
-                        credential_id: credential.credential_id,
-                        credential: credential.credential,
-                        created_at: credential.created_at,
-                        expires_at: credential.expires_at,
-                    }),
-                    Some(StoredGuestLease {
-                        lease_id: lease.lease_id,
-                        created_at: lease.created_at,
-                        expires_at: lease.expires_at,
-                        drain_deadline: lease.drain_deadline,
-                        expiry_operation_id: lease.expiry_operation_id,
-                    }),
-                )
-            }
-            Variant::Disabled(_) => (None, None),
-        };
-        let endpoints = bootstrap
-            .control_plane
-            .context("validated InstallationBootstrap missing Control-plane endpoints")?;
-
+        let mode = bootstrap.access_mode();
+        let credential = bootstrap
+            .credential
+            .map(|credential| StoredCredential { credential });
+        let guest_lease = bootstrap.guest_lease.map(|lease| StoredGuestLease {
+            lease_id: lease.lease_id,
+            expires_at: lease.expires_at,
+            drain_deadline: lease.drain_deadline,
+            expiry_operation_id: lease.expiry_operation_id,
+        });
         let installation = Self {
-            schema_version: INSTALLATION_CONFIG_SCHEMA_VERSION,
             tenant_slug: bootstrap.tenant_slug,
-            tenant_id: bootstrap.tenant_id,
-            tenant_tier: tenant_tier_name(tier).to_owned(),
-            control_plane_http_url: endpoints.http,
-            control_plane_relay_url: endpoints.relay,
-            formation_profile: formation_profile_name(formation).to_owned(),
-            authentication: authentication_mode_name(authentication).to_owned(),
+            control_plane_http_url: bootstrap.control_plane_http_endpoint,
+            control_plane_relay_url: bootstrap.control_plane_relay_endpoint,
             credential,
             guest_lease,
         };
         installation.validate()?;
+        if installation.authentication_mode()
+            != match mode {
+                BootstrapAccessMode::Required | BootstrapAccessMode::Guest => {
+                    InstallationAuthenticationMode::Required
+                }
+                BootstrapAccessMode::Disabled => InstallationAuthenticationMode::Disabled,
+            }
+        {
+            bail!("InstallationBootstrap access mode is inconsistent");
+        }
         Ok(installation)
     }
 
@@ -164,30 +114,22 @@ impl Installation {
         &self.tenant_slug
     }
 
-    pub fn tenant_id(&self) -> &str {
-        &self.tenant_id
-    }
-
-    pub fn tenant_tier(&self) -> &str {
-        &self.tenant_tier
-    }
-
-    pub fn formation_profile(&self) -> &str {
-        &self.formation_profile
+    pub fn tenant_id(&self) -> TenantId {
+        TenantId::from_slug(&self.tenant_slug)
     }
 
     pub fn authentication_mode(&self) -> InstallationAuthenticationMode {
-        match self.authentication.as_str() {
-            "required" => InstallationAuthenticationMode::Required,
-            "none" => InstallationAuthenticationMode::Disabled,
-            _ => unreachable!("validated Installation authentication mode"),
+        if self.credential.is_some() {
+            InstallationAuthenticationMode::Required
+        } else {
+            InstallationAuthenticationMode::Disabled
         }
     }
 
-    pub fn credential_id(&self) -> Option<&str> {
+    pub fn credential(&self) -> Option<&str> {
         self.credential
             .as_ref()
-            .map(|credential| credential.credential_id.as_str())
+            .map(|credential| credential.credential.as_str())
     }
 
     pub fn guest_lease_deadline(&self) -> Option<&str> {
@@ -218,80 +160,37 @@ impl Installation {
         if self.authentication_mode() != InstallationAuthenticationMode::Required {
             bail!("authentication-disabled Installations cannot rotate credentials");
         }
-        if self.schema_version != replacement.schema_version
-            || self.tenant_slug != replacement.tenant_slug
-            || self.tenant_id != replacement.tenant_id
-            || self.tenant_tier != replacement.tenant_tier
+        if self.tenant_slug != replacement.tenant_slug
             || self.control_plane_http_url != replacement.control_plane_http_url
             || self.control_plane_relay_url != replacement.control_plane_relay_url
-            || self.formation_profile != replacement.formation_profile
-            || self.authentication != replacement.authentication
+            || self.guest_lease.is_some()
+            || replacement.guest_lease.is_some()
         {
             bail!("replacement InstallationBootstrap metadata does not match the selected Installation");
         }
         let current = self
-            .credential
-            .as_ref()
+            .credential()
             .context("selected required Installation has no credential")?;
         let next = replacement
-            .credential
-            .as_ref()
+            .credential()
             .context("replacement InstallationBootstrap has no credential")?;
-        if next.credential_id == current.credential_id {
-            bail!("replacement InstallationBootstrap reused the predecessor credential identity");
+        if next == current {
+            bail!("replacement InstallationBootstrap reused the predecessor credential");
         }
         Ok(replacement)
     }
 
-    pub fn compatibility_requirement<'a>(bootstrap: &'a InstallationBootstrap) -> Result<&'a str> {
-        bootstrap
-            .compatibility
-            .as_ref()
-            .map(|compatibility| compatibility.version_requirement.as_str())
-            .context("InstallationBootstrap is missing Tickr Lite compatibility")
-    }
-
     fn validate(&self) -> Result<()> {
-        if self.schema_version != INSTALLATION_CONFIG_SCHEMA_VERSION {
-            bail!(
-                "unsupported Installation configuration schema {}",
-                self.schema_version
-            );
-        }
         if !is_safe_tenant_slug(&self.tenant_slug) {
             bail!("Installation has unsafe Tenant slug");
         }
-        let tenant_id = self
-            .tenant_id
-            .parse::<TenantId>()
-            .context("Installation has malformed TenantId")?;
-        if tenant_id != TenantId::from_slug(&self.tenant_slug) {
-            bail!("Installation Tenant slug and TenantId are inconsistent");
+        match (self.credential.as_ref(), self.guest_lease.as_ref()) {
+            (Some(_), None) | (None, None) => {}
+            (Some(_), Some(lease)) => validate_stored_guest_lease(lease)?,
+            (None, Some(_)) => bail!("Guest Installation has no credential"),
         }
-        match (
-            self.tenant_tier.as_str(),
-            self.authentication.as_str(),
-            self.credential.as_ref(),
-            self.guest_lease.as_ref(),
-        ) {
-            ("solo" | "enterprise", "required", Some(_), None)
-            | ("development", "none", None, None) => {}
-            ("guest", "required", Some(credential), Some(lease)) => {
-                validate_stored_guest_lease(credential, lease)?;
-            }
-            _ => bail!("Installation invalid Tenant tier or authentication mode"),
-        }
-        if !matches!(
-            self.formation_profile.as_str(),
-            "lite-local" | "all-nats" | "all-redis"
-        ) {
-            bail!("Installation has invalid Formation profile");
-        }
-        if self.control_plane_http_url.trim().is_empty()
-            || self.control_plane_relay_url.trim().is_empty()
-        {
-            bail!("Installation is missing Control-plane endpoints");
-        }
+        validate_control_plane_endpoint(&self.control_plane_http_url, "HTTP")?;
+        validate_control_plane_endpoint(&self.control_plane_relay_url, "relay")?;
         Ok(())
     }
 
@@ -299,9 +198,7 @@ impl Installation {
         self.validate()?;
         for (name, value) in [
             ("TICKR_TENANT_SLUG", self.tenant_slug.clone()),
-            ("TICKR_TENANT_ID", self.tenant_id.clone()),
-            ("TICKR_TENANT_TIER", self.tenant_tier.clone()),
-            (FORMATION_PROFILE_ENV, self.formation_profile.clone()),
+            ("TICKR_TENANT_ID", self.tenant_id().to_string()),
             ("TICKR_CTRL_HTTP_URL", self.control_plane_http_url.clone()),
             ("TICKR_CTRL_RELAY_URL", self.control_plane_relay_url.clone()),
         ] {
@@ -312,8 +209,8 @@ impl Installation {
         // secret-bearing variable. Disabled Installations remove inherited
         // caller state rather than projecting an empty bearer.
         env::remove_var(TOKEN_ENV);
-        if let Some(credential) = self.credential.as_ref() {
-            env::set_var(TOKEN_ENV, &credential.credential);
+        if let Some(credential) = self.credential() {
+            env::set_var(TOKEN_ENV, credential);
         }
         Ok(())
     }
@@ -392,21 +289,12 @@ impl Installation {
     }
 }
 
-fn validate_stored_guest_lease(
-    credential: &StoredCredential,
-    lease: &StoredGuestLease,
-) -> Result<()> {
-    if lease.lease_id.trim().is_empty() || lease.expiry_operation_id.trim().is_empty() {
+fn validate_stored_guest_lease(lease: &StoredGuestLease) -> Result<()> {
+    if Uuid::parse_str(&lease.lease_id).is_err()
+        || Uuid::parse_str(&lease.expiry_operation_id).is_err()
+    {
         bail!("Installation has invalid Guest lifecycle identity");
     }
-    if credential.created_at != lease.created_at || credential.expires_at != lease.expires_at {
-        bail!("Installation Guest credential and lease lifecycle differ");
-    }
-
-    let created_at = lease
-        .created_at
-        .parse::<DateTime<Utc>>()
-        .context("Installation has invalid Guest lease issuance time")?;
     let lease_deadline = lease
         .expires_at
         .parse::<DateTime<Utc>>()
@@ -415,10 +303,17 @@ fn validate_stored_guest_lease(
         .drain_deadline
         .parse::<DateTime<Utc>>()
         .context("Installation has invalid Guest drain deadline")?;
-    if lease_deadline - created_at != chrono::Duration::hours(3)
-        || drain_deadline - lease_deadline != chrono::Duration::minutes(5)
-    {
+    if drain_deadline - lease_deadline != chrono::Duration::minutes(5) {
         bail!("Installation has invalid Guest lifecycle ordering");
+    }
+    Ok(())
+}
+
+fn validate_control_plane_endpoint(value: &str, kind: &str) -> Result<()> {
+    let endpoint = Url::parse(value)
+        .with_context(|| format!("Installation has malformed Control-plane {kind} endpoint"))?;
+    if !matches!(endpoint.scheme(), "http" | "https") || endpoint.host_str().is_none() {
+        bail!("Installation has malformed Control-plane {kind} endpoint");
     }
     Ok(())
 }
@@ -440,32 +335,6 @@ impl ResolvedInstallation {
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
-    }
-
-    /// Makes the Installation's authoritative Formation profile mandatory.
-    pub fn constrain_formation(
-        &self,
-        selection: &FormationSelection,
-    ) -> Result<FormationSelection> {
-        let required = match self.installation.formation_profile() {
-            "lite-local" => RuntimeFormationProfile::LiteLocal,
-            "all-nats" => RuntimeFormationProfile::AllNats,
-            "all-redis" => RuntimeFormationProfile::AllRedis,
-            _ => bail!("resolved Installation has an invalid Formation profile"),
-        };
-        if let Some(selected) = selection.profile {
-            if selected != required {
-                bail!(
-                    "Formation profile `{}` conflicts with Installation `{}` profile `{}`",
-                    selected.name(),
-                    self.installation.tenant_slug(),
-                    required.name()
-                );
-            }
-        }
-        let mut constrained = *selection;
-        constrained.profile = Some(required);
-        Ok(constrained)
     }
 
     pub fn apply_to_environment(&self, release_home: Option<&Path>) -> Result<()> {
@@ -817,33 +686,6 @@ impl InstallationStore {
 struct InstallationPaths {
     config_dir: PathBuf,
     data_dir: PathBuf,
-}
-
-fn tenant_tier_name(value: TenantTier) -> &'static str {
-    match value {
-        TenantTier::Guest => "guest",
-        TenantTier::Solo => "solo",
-        TenantTier::Enterprise => "enterprise",
-        TenantTier::Development => "development",
-        TenantTier::Unspecified => "unspecified",
-    }
-}
-
-fn formation_profile_name(value: FormationProfile) -> &'static str {
-    match value {
-        FormationProfile::LiteLocal => "lite-local",
-        FormationProfile::AllNats => "all-nats",
-        FormationProfile::AllRedis => "all-redis",
-        FormationProfile::Unspecified => "unspecified",
-    }
-}
-
-fn authentication_mode_name(value: AuthenticationMode) -> &'static str {
-    match value {
-        AuthenticationMode::Required => "required",
-        AuthenticationMode::None => "none",
-        AuthenticationMode::Unspecified => "unspecified",
-    }
 }
 
 fn xdg_home(variable: &str, fallback: &str) -> Result<PathBuf> {

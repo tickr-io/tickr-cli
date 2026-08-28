@@ -111,16 +111,12 @@ fn compile() -> Result<(), Box<dyn std::error::Error>> {
             "#[serde(default, skip_serializing_if = \"Option::is_none\")]",
         )
         .field_attribute(
-            "tickr.installation.InstallationBootstrap.tenant_tier",
-            "#[serde(with = \"crate::installation::serde_tenant_tier\")]",
+            "tickr.installation.InstallationBootstrap.credential",
+            "#[serde(default, skip_serializing_if = \"Option::is_none\")]",
         )
         .field_attribute(
-            "tickr.installation.InstallationBootstrap.formation_profile",
-            "#[serde(with = \"crate::installation::serde_formation_profile\")]",
-        )
-        .field_attribute(
-            "tickr.installation.InstallationBootstrap.authentication",
-            "#[serde(with = \"crate::installation::serde_authentication_mode\")]",
+            "tickr.installation.InstallationBootstrap.guest_lease",
+            "#[serde(default, skip_serializing_if = \"Option::is_none\")]",
         )
         .compile_protos(&proto_files, &["../../proto"])?;
 

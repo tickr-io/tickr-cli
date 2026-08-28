@@ -29,9 +29,6 @@ pub struct SetupArgs {
     /// Frontend HTTPS origin used for Guest bootstrap.
     #[arg(long, value_name = "URL", requires = "guest")]
     frontend: Option<String>,
-    /// Fail instead of warning when Tickr Lite is outside declared compatibility.
-    #[arg(long)]
-    strict_compatibility: bool,
 }
 
 pub async fn run(args: SetupArgs) -> Result<()> {
@@ -81,23 +78,10 @@ pub async fn run(args: SetupArgs) -> Result<()> {
         _ => bail!("setup requires exactly one valid Installation source"),
     };
 
-    let requirement = Installation::compatibility_requirement(&bootstrap)?.to_owned();
     let installation =
         Installation::from_bootstrap(bootstrap, Utc::now()).with_context(|| validation_context)?;
-    if !version_requirement_matches(&requirement, env!("CARGO_PKG_VERSION")) {
-        if args.strict_compatibility {
-            bail!(
-                "Installation-bootstrap bundle requires Tickr Lite `{requirement}`, but this release is `{}`",
-                env!("CARGO_PKG_VERSION")
-            );
-        }
-        eprintln!(
-            "warning: Installation-bootstrap bundle declares Tickr Lite compatibility `{requirement}`, but this release is `{}`; continuing because compatibility is advisory",
-            env!("CARGO_PKG_VERSION")
-        );
-    }
 
-    let persisted = if installation.tenant_tier() == "guest" {
+    let persisted = if installation.guest_lease_deadline().is_some() {
         store.create_and_select(&installation)?
     } else {
         store.create(&installation)?
@@ -351,107 +335,9 @@ fn verify_release_resources(release_home: &Path) -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-struct Version([u64; 3]);
-
-fn version_requirement_matches(requirement: &str, current: &str) -> bool {
-    let Some(current) = Version::parse(current) else {
-        return false;
-    };
-    requirement.split("||").any(|alternative| {
-        let clauses = alternative
-            .split(',')
-            .map(str::trim)
-            .filter(|clause| !clause.is_empty())
-            .collect::<Vec<_>>();
-        !clauses.is_empty()
-            && clauses
-                .into_iter()
-                .all(|clause| version_clause_matches(clause, current))
-    })
-}
-
-fn version_clause_matches(clause: &str, current: Version) -> bool {
-    if clause == "*" {
-        return true;
-    }
-    for operator in [">=", "<=", ">", "<", "="] {
-        if let Some(value) = clause.strip_prefix(operator) {
-            let Some(required) = Version::parse(value.trim()) else {
-                return false;
-            };
-            return match operator {
-                ">=" => current >= required,
-                "<=" => current <= required,
-                ">" => current > required,
-                "<" => current < required,
-                "=" => current == required,
-                _ => unreachable!(),
-            };
-        }
-    }
-    if let Some(value) = clause.strip_prefix('^') {
-        return Version::parse(value.trim()).is_some_and(|minimum| {
-            let upper = if minimum.0[0] > 0 {
-                Version([minimum.0[0] + 1, 0, 0])
-            } else if minimum.0[1] > 0 {
-                Version([0, minimum.0[1] + 1, 0])
-            } else {
-                Version([0, 0, minimum.0[2] + 1])
-            };
-            current >= minimum && current < upper
-        });
-    }
-    if let Some(value) = clause.strip_prefix('~') {
-        return Version::parse(value.trim()).is_some_and(|minimum| {
-            current >= minimum && current < Version([minimum.0[0], minimum.0[1] + 1, 0])
-        });
-    }
-    if clause.ends_with(".*") || clause.ends_with(".x") {
-        let prefix = &clause[..clause.len() - 2];
-        let parts = prefix
-            .split('.')
-            .map(str::parse::<u64>)
-            .collect::<std::result::Result<Vec<_>, _>>();
-        return match parts.as_deref() {
-            Ok([major]) => current.0[0] == *major,
-            Ok([major, minor]) => current.0[..2] == [*major, *minor],
-            _ => false,
-        };
-    }
-    Version::parse(clause).is_some_and(|required| current == required)
-}
-
-impl Version {
-    fn parse(value: &str) -> Option<Self> {
-        let core = value
-            .trim()
-            .strip_prefix('v')
-            .unwrap_or(value.trim())
-            .split(['-', '+'])
-            .next()?;
-        let mut parts = core.split('.');
-        let version = Self([
-            parts.next()?.parse().ok()?,
-            parts.next()?.parse().ok()?,
-            parts.next()?.parse().ok()?,
-        ]);
-        parts.next().is_none().then_some(version)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn compatibility_requirements_cover_projected_ranges_and_strict_mismatches() {
-        assert!(version_requirement_matches(">=0.1.5,<0.2.0", "0.1.5"));
-        assert!(version_requirement_matches("^0.1.4", "0.1.5"));
-        assert!(version_requirement_matches("0.1.*", "0.1.5"));
-        assert!(!version_requirement_matches(">=0.2.0", "0.1.5"));
-        assert!(!version_requirement_matches("not-a-version", "0.1.5"));
-    }
 
     #[test]
     fn guest_bootstrap_accepts_only_credential_free_https_origins() {

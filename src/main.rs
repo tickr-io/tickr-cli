@@ -19,7 +19,7 @@ use tickr::formation::{
     CoordinationRole, FormationProfile as RuntimeFormationProfile, FormationSelection,
     ResolvedFormationDescriptor, RoleImplementation,
 };
-use tickr::installation_store::{InstallationStore, ResolvedInstallation};
+use tickr::installation_store::InstallationStore;
 use tickr::migrate_cmd::{self, MigrationFormation};
 use tickr::redis_acl_admission::{
     compose_and_reconstruct_all_redis, DistributedCoordinationBundle,
@@ -49,7 +49,7 @@ fn parse_runtime_formation(value: &str) -> Result<RuntimeFormationProfile> {
         "all-redis" => Ok(RuntimeFormationProfile::AllRedis),
         _ => bail!(
             "{} must be `lite-local`, `all-nats`, or `all-redis`",
-            tickr_proto::installation::FORMATION_PROFILE_ENV
+            "TICKR_FORMATION_PROFILE"
         ),
     }
 }
@@ -57,7 +57,6 @@ fn parse_runtime_formation(value: &str) -> Result<RuntimeFormationProfile> {
 fn select_distributed_formation(
     command_selection: Option<DistributedFormation>,
     inherited_selection: Option<&str>,
-    installation: Option<&ResolvedInstallation>,
 ) -> Result<(DistributedFormation, FormationSelection)> {
     let mut selection = command_selection
         .map(DistributedFormation::selection)
@@ -75,9 +74,6 @@ fn select_distributed_formation(
             );
         }
         selection.profile = Some(inherited);
-    }
-    if let Some(installation) = installation {
-        selection = installation.constrain_formation(&selection)?;
     }
     let selected = selection
         .profile
@@ -537,9 +533,8 @@ async fn main() -> Result<()> {
         let installation = resolved_installation
             .as_ref()
             .expect("Tickr Lite command resolved an Installation");
-        let constrained = installation.constrain_formation(&FormationSelection::lite_local())?;
-        tickr::formation::resolve_formation(&constrained)
-            .context("applying the selected Installation Formation profile")?;
+        tickr::formation::resolve_formation(&FormationSelection::lite_local())
+            .context("applying the local Tickr Lite Formation profile")?;
         setup_cmd::apply_installation(installation)?;
     }
     if matches!(&cli.command, Commands::Examples(_)) {
@@ -548,11 +543,10 @@ async fn main() -> Result<()> {
 
     let mut distributed_formation = cli.distributed_formation.unwrap_or_default();
     let resolved_formation = if distributed_root {
-        let inherited_formation = env::var(tickr_proto::installation::FORMATION_PROFILE_ENV).ok();
+        let inherited_formation = env::var("TICKR_FORMATION_PROFILE").ok();
         let (selected, selection) = select_distributed_formation(
             cli.distributed_formation,
             inherited_formation.as_deref(),
-            resolved_installation.as_ref(),
         )?;
         distributed_formation = selected;
         let formation = tickr::formation::resolve_formation(&selection)
@@ -561,7 +555,7 @@ async fn main() -> Result<()> {
             installation.apply_to_distributed_environment()?;
         }
         env::set_var(
-            tickr_proto::installation::FORMATION_PROFILE_ENV,
+            "TICKR_FORMATION_PROFILE",
             match distributed_formation {
                 DistributedFormation::AllNats => "all-nats",
                 DistributedFormation::AllRedis => "all-redis",
@@ -690,7 +684,7 @@ mod tests {
 
     #[test]
     fn distributed_selection_resolves_environment_without_weakening_conflicts() {
-        let (default, default_selection) = select_distributed_formation(None, None, None).unwrap();
+        let (default, default_selection) = select_distributed_formation(None, None).unwrap();
         assert_eq!(default, DistributedFormation::AllNats);
         assert_eq!(
             default_selection.profile,
@@ -698,7 +692,7 @@ mod tests {
         );
 
         let (inherited, inherited_selection) =
-            select_distributed_formation(None, Some("all-redis"), None).unwrap();
+            select_distributed_formation(None, Some("all-redis")).unwrap();
         assert_eq!(inherited, DistributedFormation::AllRedis);
         assert_eq!(
             inherited_selection.profile,
@@ -708,11 +702,10 @@ mod tests {
         assert!(select_distributed_formation(
             Some(DistributedFormation::AllNats),
             Some("all-redis"),
-            None,
         )
         .is_err());
-        assert!(select_distributed_formation(None, Some("lite-local"), None).is_err());
-        assert!(select_distributed_formation(None, Some("mixed"), None).is_err());
+        assert!(select_distributed_formation(None, Some("lite-local")).is_err());
+        assert!(select_distributed_formation(None, Some("mixed")).is_err());
     }
 
     #[test]

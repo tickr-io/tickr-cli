@@ -95,7 +95,6 @@ fn terminal_settlement_and_accepted_receipt_round_trip_typed_outcomes() {
         effect_kind: settlement.effect_kind,
         tenant_slug: Some("steady-orbit".to_owned()),
         tenant_id: Some("4d6d3d1f-7596-548c-a49c-aed687d5fe0b".to_owned()),
-        formation_profile: Some("lite-local".to_owned()),
         expiry_operation_id: Some("1e76ee95-fd22-4a2a-b1a6-c87fc93848db".to_owned()),
         drain_deadline: Some("2030-01-01T00:05:00Z".to_owned()),
         fence_generation: Some(4),

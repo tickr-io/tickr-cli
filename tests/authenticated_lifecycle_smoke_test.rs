@@ -519,7 +519,10 @@ async fn protected_status(
             http_endpoint_from(resolved)?.trim_end_matches('/')
         ))
         .header("x-tickr-tenant-slug", resolved.installation().tenant_slug())
-        .header("x-tickr-tenant-id", resolved.installation().tenant_id())
+        .header(
+            "x-tickr-tenant-id",
+            resolved.installation().tenant_id().to_string(),
+        )
         .bearer_auth(credential)
         .send()
         .await?;
@@ -678,7 +681,7 @@ async fn authenticated_lifecycle_smoke() -> Result<()> {
     let tenant_slug = enrolled["tenant_slug"].as_str().unwrap().to_owned();
     let resolved = resolved_installation()?;
     assert_eq!(resolved.installation().tenant_slug(), tenant_slug);
-    assert_eq!(resolved.installation().tenant_id(), tenant_id);
+    assert_eq!(resolved.installation().tenant_id().to_string(), tenant_id);
     let migration = Command::new(env!("CARGO_BIN_EXE_tickr-cli"))
         .args([
             "--installation",

@@ -54,7 +54,6 @@ use tonic::transport::{Channel, ClientTlsConfig};
 use tonic::{Code, Request, Status, Streaming};
 use uuid::Uuid;
 
-const FORMATION_PROFILE_METADATA: &str = "x-tickr-formation-profile";
 const RELAY_ADMITTED_METADATA: &str = "x-tickr-relay-admitted";
 
 // Global channel for sending relay messages
@@ -212,7 +211,6 @@ async fn accept_control_plane_delivery(
         effect_kind: delivery.effect_kind,
         tenant_slug: Some(acceptance.fence.tenant_slug),
         tenant_id: Some(acceptance.fence.tenant_id.to_string()),
-        formation_profile: Some(acceptance.fence.formation_profile),
         expiry_operation_id: Some(acceptance.fence.expiry_operation_id.to_string()),
         drain_deadline: Some(acceptance.fence.drain_deadline.to_rfc3339()),
         fence_generation: Some(acceptance.fence.generation),
@@ -622,7 +620,6 @@ mod relay_settlement_tests {
             .install_relay_recipient_fence(
                 tenant_id,
                 "accepted-order",
-                "lite-local",
                 Uuid::new_v4(),
                 Utc::now() + chrono::Duration::minutes(5),
                 Some(Utc::now()),
@@ -811,13 +808,6 @@ where
             .metadata_mut()
             .insert("authorization", authorization);
     }
-    request.metadata_mut().insert(
-        FORMATION_PROFILE_METADATA,
-        config
-            .formation_profile()
-            .parse()
-            .expect("validated Formation profile is gRPC metadata"),
-    );
     let response = client
         .stream_conductor_relay(request)
         .await
@@ -1189,7 +1179,6 @@ async fn apply_relay_settlement(
         effect_kind: settlement.effect_kind,
         tenant_slug: Some(fence.tenant_slug),
         tenant_id: Some(fence.tenant_id.to_string()),
-        formation_profile: Some(fence.formation_profile),
         expiry_operation_id: Some(fence.expiry_operation_id.to_string()),
         drain_deadline: Some(fence.drain_deadline.to_rfc3339()),
         fence_generation: Some(fence.generation),
@@ -3481,7 +3470,6 @@ async fn install_relay_recipient_fence(
             Uuid::parse_str(relay_config.tenant_id())
                 .context("relay TenantId is malformed before recipient-fence installation")?,
             relay_config.tenant_slug(),
-            relay_config.formation_profile(),
             expiry_operation_id,
             drain_deadline,
             lease_deadline,
@@ -4482,7 +4470,6 @@ mod relay_security_tests {
     struct RelayObservation {
         authorization_count: AtomicUsize,
         authorization_matches: AtomicBool,
-        formation_profile_matches: AtomicBool,
         message_count: AtomicUsize,
         message_contains_token: AtomicBool,
         certificate_metadata_seen: AtomicBool,
@@ -4512,16 +4499,6 @@ mod relay_security_tests {
             self.observation
                 .authorization_matches
                 .store(authorization_matches, Ordering::Release);
-            let formation_profiles: Vec<_> = request
-                .metadata()
-                .get_all(FORMATION_PROFILE_METADATA)
-                .iter()
-                .collect();
-            let formation_profile_matches = formation_profiles.len() == 1
-                && formation_profiles[0].as_encoded_bytes() == b"all-nats";
-            self.observation
-                .formation_profile_matches
-                .store(formation_profile_matches, Ordering::Release);
             self.observation.certificate_metadata_seen.store(
                 [
                     "x-forwarded-client-cert",
@@ -4532,7 +4509,7 @@ mod relay_security_tests {
                 .any(|name| request.metadata().contains_key(name)),
                 Ordering::Release,
             );
-            if !authorization_matches || !formation_profile_matches {
+            if !authorization_matches {
                 return Err(Status::unauthenticated("relay credential was not admitted"));
             }
 
@@ -5287,9 +5264,6 @@ mod relay_security_tests {
         .unwrap();
         assert_eq!(observation.authorization_count.load(Ordering::Acquire), 1);
         assert!(observation.authorization_matches.load(Ordering::Acquire));
-        assert!(observation
-            .formation_profile_matches
-            .load(Ordering::Acquire));
         assert!(!observation.message_contains_token.load(Ordering::Acquire));
         assert!(!observation
             .certificate_metadata_seen

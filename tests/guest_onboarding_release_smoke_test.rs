@@ -13,7 +13,6 @@ use reqwest::{Client, StatusCode};
 use serde_json::{json, Value};
 use tickr::installation_store::InstallationStore;
 use tickr_conductor::config::ControlPlaneRelayConfig;
-use tickr_proto::installation::installation_bootstrap::Variant;
 use tickr_proto::installation::InstallationBootstrap;
 use uuid::Uuid;
 
@@ -457,18 +456,17 @@ async fn guest_onboarding_release_smoke() -> Result<()> {
     assert_eq!(bootstrap_response.status(), StatusCode::CREATED);
     let bootstrap_bytes = bootstrap_response.bytes().await?.to_vec();
     let bootstrap: InstallationBootstrap = serde_json::from_slice(&bootstrap_bytes)?;
-    let guest = match bootstrap.variant.as_ref() {
-        Some(Variant::Guest(guest)) => guest,
-        _ => bail!("public Guest bootstrap returned a non-Guest variant"),
-    };
-    let credential = guest
+    bootstrap
+        .guest_lease
+        .as_ref()
+        .context("public Guest bootstrap omitted lifecycle authority")?;
+    let credential = bootstrap
         .credential
         .as_ref()
         .context("Guest bootstrap omitted credential")?
-        .credential
         .clone();
     let tenant_slug = bootstrap.tenant_slug.clone();
-    let tenant_id = bootstrap.tenant_id.clone();
+    let tenant_id = bootstrap.tenant_id();
     let bundle_path = environment._root.path().join("guest-bootstrap.json");
     fs::write(&bundle_path, &bootstrap_bytes)?;
 

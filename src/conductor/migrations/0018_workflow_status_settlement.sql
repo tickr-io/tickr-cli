@@ -9,7 +9,6 @@ CREATE UNIQUE INDEX workflows_application_effect_id_idx
 CREATE TABLE public.relay_recipient_fences (
     tenant_id uuid PRIMARY KEY,
     tenant_slug text NOT NULL,
-    formation_profile text NOT NULL,
     expiry_operation_id uuid NOT NULL,
     drain_deadline timestamp with time zone NOT NULL,
     generation bigint NOT NULL CHECK (generation > 0),

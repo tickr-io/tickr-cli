@@ -124,9 +124,7 @@ struct StartRequest<'a> {
     code_challenge: &'a str,
     redirect_uri: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    target_tenant_id: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    predecessor_credential_id: Option<&'a str>,
+    target_tenant_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -183,8 +181,8 @@ impl CliAuthenticationPurpose {
 }
 
 struct TargetInstallationContext<'a> {
-    target_tenant_id: &'a str,
-    predecessor_credential_id: Option<&'a str>,
+    target_tenant_id: String,
+    bearer_token: Option<&'a str>,
 }
 
 pub async fn login_with_browser(
@@ -197,8 +195,8 @@ pub async fn login_with_browser(
         .resolve_default_if_present()
         .context("resolving retained Installation for authentication")?;
     let target = selected.as_ref().map(|selected| TargetInstallationContext {
-        target_tenant_id: selected.installation().tenant_id(),
-        predecessor_credential_id: None,
+        target_tenant_id: selected.installation().tenant_id().to_string(),
+        bearer_token: None,
     });
     let bootstrap = authenticate_with_browser(
         frontend,
@@ -210,7 +208,7 @@ pub async fn login_with_browser(
     .await?;
 
     let installation = match selected {
-        Some(selected) if bootstrap.tenant_id == selected.installation().tenant_id() => {
+        Some(selected) if bootstrap.tenant_id() == selected.installation().tenant_id() => {
             let replacement = selected
                 .installation()
                 .replacement_from_bootstrap(bootstrap, Utc::now())
@@ -221,11 +219,11 @@ pub async fn login_with_browser(
                 .installation()
                 .clone()
         }
-        Some(selected) if selected.installation().tenant_tier() == "guest" => {
+        Some(selected) if selected.installation().guest_lease_deadline().is_some() => {
             let installation = Installation::from_bootstrap(bootstrap, Utc::now())
                 .context("validating fresh Solo InstallationBootstrap")?;
-            if installation.tenant_tier() != "solo" {
-                bail!("Guest conversion did not return a Solo Installation");
+            if installation.guest_lease_deadline().is_some() {
+                bail!("Guest conversion returned another Guest Installation");
             }
             store
                 .create_and_select(&installation)
@@ -283,18 +281,18 @@ pub async fn rotate_with_browser_and_probe(
     {
         bail!("authentication-disabled Installations cannot rotate credentials");
     }
-    let predecessor_credential_id = selected
+    let bearer_token = selected
         .installation()
-        .credential_id()
-        .context("selected Installation has no credential identity")?;
+        .credential()
+        .context("selected Installation has no credential")?;
     let bootstrap = authenticate_with_browser(
         frontend,
         provider,
         browser,
         CliAuthenticationPurpose::CredentialRotation,
         Some(TargetInstallationContext {
-            target_tenant_id: selected.installation().tenant_id(),
-            predecessor_credential_id: Some(predecessor_credential_id),
+            target_tenant_id: selected.installation().tenant_id().to_string(),
+            bearer_token: Some(bearer_token),
         }),
     )
     .await?;
@@ -324,10 +322,10 @@ async fn authenticate_with_browser(
     let target_matches_purpose = match purpose {
         CliAuthenticationPurpose::InstallationLogin => target
             .as_ref()
-            .is_none_or(|context| context.predecessor_credential_id.is_none()),
+            .is_none_or(|context| context.bearer_token.is_none()),
         CliAuthenticationPurpose::CredentialRotation => target
             .as_ref()
-            .is_some_and(|context| context.predecessor_credential_id.is_some()),
+            .is_some_and(|context| context.bearer_token.is_some()),
     };
     if !target_matches_purpose {
         bail!("CLI authentication purpose and Installation context do not match");
@@ -354,17 +352,18 @@ async fn authenticate_with_browser(
     let start_url = frontend
         .join(&format!("auth/cli/{}/start", provider.path()))
         .context("constructing the CLI authentication start URL")?;
-    let start = client
-        .post(start_url)
-        .json(&StartRequest {
-            state: &state,
-            code_challenge: &challenge,
-            redirect_uri: &redirect_uri,
-            target_tenant_id: target.as_ref().map(|context| context.target_tenant_id),
-            predecessor_credential_id: target
-                .as_ref()
-                .and_then(|context| context.predecessor_credential_id),
-        })
+    let mut start_request = client.post(start_url).json(&StartRequest {
+        state: &state,
+        code_challenge: &challenge,
+        redirect_uri: &redirect_uri,
+        target_tenant_id: target
+            .as_ref()
+            .map(|context| context.target_tenant_id.clone()),
+    });
+    if let Some(bearer_token) = target.as_ref().and_then(|context| context.bearer_token) {
+        start_request = start_request.bearer_auth(bearer_token);
+    }
+    let start = start_request
         .send()
         .await
         .context("starting CLI authentication")?;

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
@@ -22,12 +22,7 @@ use tickr::auth_cmd::{
     RelayAdmissionProbe,
 };
 use tickr::installation_store::{Installation, InstallationStore, ResolvedInstallation};
-use tickr_proto::installation::installation_bootstrap::Variant;
-use tickr_proto::installation::{
-    AuthenticatedBootstrap, AuthenticationMode, ControlPlaneEndpoints, FormationProfile,
-    GuestBootstrap, GuestLease, InstallationBootstrap, InstallationCredential, TenantTier,
-    TickrLiteCompatibility, INSTALLATION_BOOTSTRAP_SCHEMA_VERSION,
-};
+use tickr_proto::installation::{GuestLease, InstallationBootstrap};
 use tickr_proto::TenantId;
 
 const AUTHORIZATION_CODE: &str = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC";
@@ -41,7 +36,8 @@ struct StartRequest {
     code_challenge: String,
     redirect_uri: String,
     target_tenant_id: Option<String>,
-    predecessor_credential_id: Option<String>,
+    #[serde(skip)]
+    bearer_authenticated: bool,
 }
 
 #[derive(Serialize)]
@@ -74,7 +70,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 async fn start_login(
     State(state): State<Arc<Mutex<FakeFrontendState>>>,
-    Json(request): Json<StartRequest>,
+    headers: HeaderMap,
+    Json(mut request): Json<StartRequest>,
 ) -> Response {
     let redirect = reqwest::Url::parse(&request.redirect_uri);
     let valid_redirect = redirect.as_ref().is_ok_and(|redirect| {
@@ -88,6 +85,10 @@ async fn start_login(
     if request.state.len() != 43 || request.code_challenge.len() != 43 || !valid_redirect {
         return StatusCode::BAD_REQUEST.into_response();
     }
+    request.bearer_authenticated = headers
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value == format!("Bearer {PREDECESSOR_CREDENTIAL}"));
     let mut state = lock(&state);
     state.latest_start = Some(request);
     Json(StartResponse {
@@ -106,7 +107,7 @@ async fn exchange_code(
         return StatusCode::BAD_REQUEST.into_response();
     };
     let verifier_challenge = base64url_no_pad(&Sha256::digest(request.verifier.as_bytes()));
-    let expected_purpose = if start.predecessor_credential_id.is_some() {
+    let expected_purpose = if start.bearer_authenticated {
         "cli_credential_rotation"
     } else {
         "cli_installation_login"
@@ -195,70 +196,34 @@ fn authenticated_bootstrap(tenant_slug: &str) -> InstallationBootstrap {
 
 fn authenticated_bootstrap_with_credential(
     tenant_slug: &str,
-    credential_id: &str,
+    _credential_id: &str,
     credential: &str,
 ) -> InstallationBootstrap {
     InstallationBootstrap {
-        schema_version: INSTALLATION_BOOTSTRAP_SCHEMA_VERSION,
         tenant_slug: tenant_slug.to_owned(),
-        tenant_id: TenantId::from_slug(tenant_slug).to_string(),
-        tenant_tier: TenantTier::Solo as i32,
-        control_plane: Some(ControlPlaneEndpoints {
-            http: "https://control.example.test".to_owned(),
-            relay: "https://relay.example.test".to_owned(),
-        }),
-        formation_profile: FormationProfile::LiteLocal as i32,
-        compatibility: Some(TickrLiteCompatibility {
-            version_requirement: ">=0.1.0,<0.2.0".to_owned(),
-        }),
-        authentication: AuthenticationMode::Required as i32,
-        bootstrap_expires_at: Some("2999-01-01T00:00:00Z".to_owned()),
-        variant: Some(Variant::Authenticated(AuthenticatedBootstrap {
-            credential: Some(InstallationCredential {
-                credential_id: credential_id.to_owned(),
-                credential: credential.to_owned(),
-                created_at: "2026-01-01T00:00:00Z".to_owned(),
-                expires_at: "2999-01-01T00:00:00Z".to_owned(),
-            }),
-        })),
+        control_plane_http_endpoint: "https://control.example.test".to_owned(),
+        control_plane_relay_endpoint: "https://relay.example.test".to_owned(),
+        credential: Some(credential.to_owned()),
+        guest_lease: None,
     }
 }
 
 fn guest_bootstrap(
     tenant_slug: &str,
-    credential_id: &str,
+    _credential_id: &str,
     credential: &str,
 ) -> InstallationBootstrap {
     InstallationBootstrap {
-        schema_version: INSTALLATION_BOOTSTRAP_SCHEMA_VERSION,
         tenant_slug: tenant_slug.to_owned(),
-        tenant_id: TenantId::from_slug(tenant_slug).to_string(),
-        tenant_tier: TenantTier::Guest as i32,
-        control_plane: Some(ControlPlaneEndpoints {
-            http: "https://control.example.test".to_owned(),
-            relay: "https://relay.example.test".to_owned(),
+        control_plane_http_endpoint: "https://control.example.test".to_owned(),
+        control_plane_relay_endpoint: "https://relay.example.test".to_owned(),
+        credential: Some(credential.to_owned()),
+        guest_lease: Some(GuestLease {
+            lease_id: "00000000-0000-4000-8000-000000000001".to_owned(),
+            expires_at: "2999-01-01T03:00:00Z".to_owned(),
+            drain_deadline: "2999-01-01T03:05:00Z".to_owned(),
+            expiry_operation_id: "00000000-0000-4000-8000-000000000002".to_owned(),
         }),
-        formation_profile: FormationProfile::LiteLocal as i32,
-        compatibility: Some(TickrLiteCompatibility {
-            version_requirement: ">=0.1.0,<0.2.0".to_owned(),
-        }),
-        authentication: AuthenticationMode::Required as i32,
-        bootstrap_expires_at: Some("2999-01-01T00:00:00Z".to_owned()),
-        variant: Some(Variant::Guest(GuestBootstrap {
-            credential: Some(InstallationCredential {
-                credential_id: credential_id.to_owned(),
-                credential: credential.to_owned(),
-                created_at: "2999-01-01T00:00:00Z".to_owned(),
-                expires_at: "2999-01-01T03:00:00Z".to_owned(),
-            }),
-            lease: Some(GuestLease {
-                lease_id: "guest-lease-01".to_owned(),
-                created_at: "2999-01-01T00:00:00Z".to_owned(),
-                expires_at: "2999-01-01T03:00:00Z".to_owned(),
-                drain_deadline: "2999-01-01T03:05:00Z".to_owned(),
-                expiry_operation_id: "guest-expiry-01".to_owned(),
-            }),
-        })),
     }
 }
 
@@ -425,7 +390,7 @@ async fn real_loopback_login_and_rotation_preserve_atomic_installation_state() {
 
     let invalid_solo_slug = "invalid-solo";
     let mut invalid_bootstrap = authenticated_bootstrap(invalid_solo_slug);
-    invalid_bootstrap.tenant_id = TenantId::from_slug("different-solo").to_string();
+    invalid_bootstrap.control_plane_http_endpoint.clear();
     lock(&frontend_state).bootstrap = invalid_bootstrap;
     let browser = CallbackBrowser::new(Arc::clone(&frontend_state), false);
     assert!(login_with_browser(&origin, AuthProvider::Google, &browser)
@@ -479,7 +444,7 @@ async fn real_loopback_login_and_rotation_preserve_atomic_installation_state() {
         start.target_tenant_id.as_deref(),
         Some(TenantId::from_slug(guest_slug).to_string().as_str())
     );
-    assert!(start.predecessor_credential_id.is_none());
+    assert!(!start.bearer_authenticated);
     assert_eq!(
         fs::read(guest_resolved.config_path()).unwrap(),
         guest_configuration_before
@@ -488,22 +453,18 @@ async fn real_loopback_login_and_rotation_preserve_atomic_installation_state() {
         fs::read(&guest_runtime_state).unwrap(),
         guest_runtime_before
     );
-    assert_eq!(
-        store
-            .resolve(Some(guest_slug))
-            .unwrap()
-            .installation()
-            .tenant_tier(),
-        "guest"
-    );
-    assert_eq!(
-        store
-            .resolve(Some("known-solo"))
-            .unwrap()
-            .installation()
-            .tenant_tier(),
-        "solo"
-    );
+    assert!(store
+        .resolve(Some(guest_slug))
+        .unwrap()
+        .installation()
+        .guest_lease_deadline()
+        .is_some());
+    assert!(store
+        .resolve(Some("known-solo"))
+        .unwrap()
+        .installation()
+        .guest_lease_deadline()
+        .is_none());
 
     store.select_default(guest_slug).unwrap();
     let failed_solo_slug = "failed-solo";
@@ -607,7 +568,7 @@ async fn real_loopback_login_and_rotation_preserve_atomic_installation_state() {
             start.target_tenant_id.as_deref(),
             Some(TenantId::from_slug("known-solo").to_string().as_str())
         );
-        assert!(start.predecessor_credential_id.is_none());
+        assert!(!start.bearer_authenticated);
         assert!(config.contains(credential));
         assert!(!config.contains(AUTHORIZATION_CODE));
         assert!(!config.contains(&start.state));
@@ -657,14 +618,10 @@ async fn real_loopback_login_and_rotation_preserve_atomic_installation_state() {
         start.target_tenant_id.as_deref(),
         Some(TenantId::from_slug(rotation_slug).to_string().as_str())
     );
-    assert_eq!(
-        start.predecessor_credential_id.as_deref(),
-        Some(predecessor_id)
-    );
+    assert!(start.bearer_authenticated);
     let rotation_config =
         config_home.join(format!("tickr/installations/{rotation_slug}/config.json"));
     let persisted_replacement = fs::read(&rotation_config).unwrap();
-    assert!(String::from_utf8_lossy(&persisted_replacement).contains(replacement_id));
     assert!(String::from_utf8_lossy(&persisted_replacement).contains(REPLACEMENT_CREDENTIAL));
     assert!(!String::from_utf8_lossy(&persisted_replacement).contains(PREDECESSOR_CREDENTIAL));
     assert_eq!(
@@ -717,7 +674,7 @@ async fn real_loopback_login_and_rotation_preserve_atomic_installation_state() {
         reactivation_start.target_tenant_id.as_deref(),
         Some(TenantId::from_slug(rotation_slug).to_string().as_str())
     );
-    assert_eq!(reactivation_start.predecessor_credential_id, None);
+    assert!(!reactivation_start.bearer_authenticated);
     let reactivated_configuration = fs::read(&rotation_config).unwrap();
     assert!(String::from_utf8_lossy(&reactivated_configuration).contains(PREDECESSOR_CREDENTIAL));
     assert!(!String::from_utf8_lossy(&reactivated_configuration).contains(REPLACEMENT_CREDENTIAL));

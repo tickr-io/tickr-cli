@@ -49,10 +49,8 @@ async fn main() -> Result<()> {
     }
 
     let installation = tickr::setup_cmd::load_installation(cli.installation.as_deref())?;
-    let constrained =
-        installation.constrain_formation(&tickr::formation::FormationSelection::lite_local())?;
-    tickr::formation::resolve_formation(&constrained)
-        .context("applying the selected Installation Formation profile")?;
+    tickr::formation::resolve_formation(&tickr::formation::FormationSelection::lite_local())
+        .context("applying the local Tickr Lite Formation profile")?;
     tickr::setup_cmd::apply_installation(&installation)?;
 
     let stdout = io::stdout();
