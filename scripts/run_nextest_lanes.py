@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 from dataclasses import dataclass
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
@@ -205,6 +206,16 @@ def tail(path: Path, lines: int = 80) -> str:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--lane", choices=[lane.name for lane in LANES])
+    mode.add_argument("--verify-partition", action="store_true")
+    mode.add_argument("--list-lanes", action="store_true")
+    args = parser.parse_args()
+    if args.list_lanes:
+        print(json.dumps([lane.name for lane in LANES]))
+        return 0
+
     environment = os.environ.copy()
     environment["CARGO_TERM_COLOR"] = "never"
     environment.pop("TICKR_TEST_PG_URL", None)
@@ -220,7 +231,10 @@ def main() -> int:
             ["cargo", "build", "--locked", "-p", "tickr_ctx", "--bin", "tickr-ctx"],
             environment=environment,
         )
-        prove_lane_partition(environment)
+        if args.verify_partition or args.lane is None:
+            prove_lane_partition(environment)
+        if args.verify_partition:
+            return 0
 
         projects: dict[str, str] = {}
         processes: list[tuple[Lane, subprocess.Popen[str], Path, float, object]] = []
@@ -282,6 +296,20 @@ def main() -> int:
                 flush=True,
             )
             return lane, returncode, duration, log_path
+
+        if args.lane is not None:
+            lane = next(candidate for candidate in LANES if candidate.name == args.lane)
+            try:
+                result = wait_for_lane(launch_lane(lane))
+            finally:
+                for lane_name, project in projects.items():
+                    stop_postgres(project, environment)
+            _, returncode, duration, log_path = result
+            if returncode != 0:
+                print(tail(log_path), file=sys.stderr)
+            else:
+                print(f"PASS lane={lane.name} duration={duration:.3f}s log={log_path}")
+            return returncode
 
         try:
             processes.extend(launch_lane(lane) for lane in LANES if not lane.deferred)

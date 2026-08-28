@@ -59,9 +59,11 @@ jobs:
       - name: Build and boundary checks
         run: just check
 
-  parallel-rust-test-lanes:
-    name: Parallel Rust test lanes
+  rust-test-inventory:
+    name: Rust test inventory
     runs-on: ubuntu-latest
+    outputs:
+      lanes: ${{ steps.lanes.outputs.matrix }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
@@ -69,7 +71,7 @@ jobs:
           toolchain: 1.92.0
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
-          shared-key: rust-tests
+          shared-key: rust-test-lanes
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24.16.0
@@ -86,11 +88,52 @@ jobs:
             --output /tmp/nickel
           echo "05d926d6cfdd3743731a65c08a558c2ae5edd55759f3cee57f5096acb2595816  /tmp/nickel" | sha256sum --check
           sudo install -m 0755 /tmp/nickel /usr/local/bin/nickel
-          cargo install cargo-nextest --version 0.9.133 --locked
-      - name: Run bounded parallel Rust test lanes
+          scripts/install_cargo_nextest.sh
+      - name: Read canonical lane inventory
+        id: lanes
+        run: echo "matrix=$(python3 scripts/run_nextest_lanes.py --list-lanes)" >> "$GITHUB_OUTPUT"
+      - name: Verify complete lane partition
         run: |
           source .envrc
-          python3 scripts/run_nextest_lanes.py
+          python3 scripts/run_nextest_lanes.py --verify-partition
+
+  rust-test-lanes:
+    name: Rust test lane / ${{ matrix.lane }}
+    needs: rust-test-inventory
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: ${{ fromJSON(needs.rust-test-inventory.outputs.lanes) }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+        with:
+          toolchain: 1.92.0
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          shared-key: rust-test-lanes
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24.16.0
+          cache: npm
+          cache-dependency-path: console/package-lock.json
+      - name: Pin npm for Cargo-owned Console build
+        run: npm install --global npm@11.13.0
+      - name: Install test tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
+          curl --fail --silent --show-error --location \
+            https://github.com/tweag/nickel/releases/download/1.16.0/nickel-x86_64-linux \
+            --output /tmp/nickel
+          echo "05d926d6cfdd3743731a65c08a558c2ae5edd55759f3cee57f5096acb2595816  /tmp/nickel" | sha256sum --check
+          sudo install -m 0755 /tmp/nickel /usr/local/bin/nickel
+          scripts/install_cargo_nextest.sh
+      - name: Run bounded Rust test lane
+        run: |
+          source .envrc
+          python3 scripts/run_nextest_lanes.py --lane "${{ matrix.lane }}"
 
   console-validation:
     name: Console validation

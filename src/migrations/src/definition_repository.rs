@@ -2947,6 +2947,7 @@ mod tests {
     use std::path::Path;
     use std::time::Duration;
 
+    use chrono::Timelike;
     use sqlx::postgres::PgPoolOptions;
     use sqlx::sqlite::SqlitePoolOptions;
     use tempfile::TempDir;
@@ -3793,7 +3794,11 @@ mod tests {
         );
 
         let fence_tenant = Uuid::new_v4();
-        let lease_deadline = Utc::now() + chrono::Duration::hours(3);
+        let now = Utc::now();
+        let lease_deadline = now
+            .with_nanosecond(now.nanosecond() / 1_000 * 1_000)
+            .expect("microsecond precision is a valid timestamp")
+            + chrono::Duration::hours(3);
         let drain_deadline = lease_deadline + chrono::Duration::minutes(5);
         let expiry_operation_id = Uuid::new_v4();
         let mut fence = writer
