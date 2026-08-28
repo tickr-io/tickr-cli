@@ -23,7 +23,8 @@ env:
   TICKR_LOG_STORAGE_REGION: us-east-1
 
 jobs:
-  rust:
+  repository-policy-and-build:
+    name: Repository policy and Rust build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -58,7 +59,8 @@ jobs:
       - name: Build and boundary checks
         run: just check
 
-  rust-tests:
+  parallel-rust-test-lanes:
+    name: Parallel Rust test lanes
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -75,7 +77,7 @@ jobs:
           cache-dependency-path: console/package-lock.json
       - name: Pin npm for Cargo-owned Console build
         run: npm install --global npm@11.13.0
-      - name: Install protoc and Nickel
+      - name: Install test tooling
         run: |
           sudo apt-get update
           sudo apt-get install -y protobuf-compiler
@@ -84,10 +86,14 @@ jobs:
             --output /tmp/nickel
           echo "05d926d6cfdd3743731a65c08a558c2ae5edd55759f3cee57f5096acb2595816  /tmp/nickel" | sha256sum --check
           sudo install -m 0755 /tmp/nickel /usr/local/bin/nickel
-      - name: Rust tests with mandatory Docker integration coverage
-        run: scripts/test_with_isolated_postgres.sh
+          cargo install cargo-nextest --version 0.9.133 --locked
+      - name: Run bounded parallel Rust test lanes
+        run: |
+          source .envrc
+          python3 scripts/run_nextest_lanes.py
 
-  console:
+  console-validation:
+    name: Console validation
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -116,7 +122,8 @@ jobs:
           npm test -- --run
           npm run build
 
-  docs:
+  documentation-build:
+    name: Documentation build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
