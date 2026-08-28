@@ -8,7 +8,6 @@ CREATE UNIQUE INDEX workflows_application_effect_id_idx
 CREATE TABLE relay_recipient_fences (
     tenant_id UUID PRIMARY KEY NOT NULL,
     tenant_slug TEXT NOT NULL,
-    formation_profile TEXT NOT NULL,
     expiry_operation_id UUID NOT NULL,
     drain_deadline TIMESTAMP_MICROS NOT NULL,
     generation INTEGER NOT NULL CHECK (generation > 0),

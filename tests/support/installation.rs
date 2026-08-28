@@ -2,14 +2,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use tickr_proto::installation::installation_bootstrap::Variant;
-use tickr_proto::installation::{
-    AuthenticationMode, ControlPlaneEndpoints, DisabledBootstrap, FormationProfile,
-    InstallationBootstrap, TenantTier, TickrLiteCompatibility,
-    INSTALLATION_BOOTSTRAP_SCHEMA_VERSION,
-};
-use tickr_proto::TenantId;
-
 pub struct DisabledInstallation {
     home: PathBuf,
     config_home: PathBuf,
@@ -27,22 +19,12 @@ impl DisabledInstallation {
         fs::create_dir_all(&fixture_dir).unwrap();
         fs::create_dir_all(&home).unwrap();
 
-        let bootstrap = InstallationBootstrap {
-            schema_version: INSTALLATION_BOOTSTRAP_SCHEMA_VERSION,
+        let bootstrap = tickr_proto::installation::InstallationBootstrap {
             tenant_slug: tenant_slug.to_owned(),
-            tenant_id: TenantId::from_slug(tenant_slug).to_string(),
-            tenant_tier: TenantTier::Development as i32,
-            control_plane: Some(ControlPlaneEndpoints {
-                http: "http://127.0.0.1:1".to_owned(),
-                relay: "http://127.0.0.1:1".to_owned(),
-            }),
-            formation_profile: FormationProfile::LiteLocal as i32,
-            compatibility: Some(TickrLiteCompatibility {
-                version_requirement: format!(">={},<0.2.0", env!("CARGO_PKG_VERSION")),
-            }),
-            authentication: AuthenticationMode::None as i32,
-            bootstrap_expires_at: None,
-            variant: Some(Variant::Disabled(DisabledBootstrap {})),
+            control_plane_http_endpoint: "http://127.0.0.1:1".to_owned(),
+            control_plane_relay_endpoint: "http://127.0.0.1:1".to_owned(),
+            credential: None,
+            guest_lease: None,
         };
         let fixture = fixture_dir.join("bootstrap.json");
         fs::write(&fixture, serde_json::to_vec_pretty(&bootstrap).unwrap()).unwrap();

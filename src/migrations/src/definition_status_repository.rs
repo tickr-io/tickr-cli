@@ -616,7 +616,6 @@ pub(crate) async fn install_fence_postgres(
     pool: &PgPool,
     tenant_id: Uuid,
     tenant_slug: &str,
-    formation_profile: &str,
     expiry_operation_id: Uuid,
     drain_deadline: DateTime<Utc>,
     lease_deadline: Option<DateTime<Utc>>,
@@ -630,12 +629,11 @@ pub(crate) async fn install_fence_postgres(
     )?;
     let generation: i64 = sqlx::query_scalar(
         "INSERT INTO relay_recipient_fences
-         (tenant_id, tenant_slug, formation_profile, expiry_operation_id, drain_deadline,
+         (tenant_id, tenant_slug, expiry_operation_id, drain_deadline,
           lease_deadline, guest_lifecycle, generation)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 1)
+         VALUES ($1, $2, $3, $4, $5, $6, 1)
          ON CONFLICT (tenant_id) DO UPDATE SET
            tenant_slug = EXCLUDED.tenant_slug,
-           formation_profile = EXCLUDED.formation_profile,
            expiry_operation_id = EXCLUDED.expiry_operation_id,
            drain_deadline = EXCLUDED.drain_deadline,
            lease_deadline = EXCLUDED.lease_deadline,
@@ -646,7 +644,6 @@ pub(crate) async fn install_fence_postgres(
     )
     .bind(tenant_id)
     .bind(tenant_slug)
-    .bind(formation_profile)
     .bind(expiry_operation_id)
     .bind(drain_deadline)
     .bind(lease_deadline)
@@ -657,7 +654,6 @@ pub(crate) async fn install_fence_postgres(
     Ok(RelayRecipientFence {
         tenant_id,
         tenant_slug: tenant_slug.to_owned(),
-        formation_profile: formation_profile.to_owned(),
         expiry_operation_id,
         drain_deadline,
         lease_deadline,
@@ -670,7 +666,6 @@ pub(crate) async fn install_fence_sqlite(
     pool: &SqlitePool,
     tenant_id: Uuid,
     tenant_slug: &str,
-    formation_profile: &str,
     expiry_operation_id: Uuid,
     drain_deadline: DateTime<Utc>,
     lease_deadline: Option<DateTime<Utc>>,
@@ -692,12 +687,11 @@ pub(crate) async fn install_fence_sqlite(
     let generation = generation.unwrap_or(0) + 1;
     sqlx::query(
         "INSERT INTO relay_recipient_fences
-         (tenant_id, tenant_slug, formation_profile, expiry_operation_id, drain_deadline,
+         (tenant_id, tenant_slug, expiry_operation_id, drain_deadline,
           generation, installed_at, lease_deadline, guest_lifecycle)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT (tenant_id) DO UPDATE SET
            tenant_slug = excluded.tenant_slug,
-           formation_profile = excluded.formation_profile,
            expiry_operation_id = excluded.expiry_operation_id,
            drain_deadline = excluded.drain_deadline,
            generation = excluded.generation,
@@ -707,7 +701,6 @@ pub(crate) async fn install_fence_sqlite(
     )
     .bind(encode_uuid(tenant_id))
     .bind(tenant_slug)
-    .bind(formation_profile)
     .bind(encode_uuid(expiry_operation_id))
     .bind(encode_timestamp(drain_deadline))
     .bind(generation)
@@ -721,7 +714,6 @@ pub(crate) async fn install_fence_sqlite(
     Ok(RelayRecipientFence {
         tenant_id,
         tenant_slug: tenant_slug.to_owned(),
-        formation_profile: formation_profile.to_owned(),
         expiry_operation_id,
         drain_deadline,
         lease_deadline,
@@ -813,14 +805,13 @@ pub(crate) async fn accept_server_delivery_postgres(
     let fence: Option<(
         Uuid,
         String,
-        String,
         Uuid,
         DateTime<Utc>,
         Option<DateTime<Utc>>,
         Option<String>,
         i64,
     )> = sqlx::query_as(
-        "SELECT tenant_id, tenant_slug, formation_profile, expiry_operation_id, drain_deadline,
+        "SELECT tenant_id, tenant_slug, expiry_operation_id, drain_deadline,
                 lease_deadline, guest_lifecycle, generation
          FROM relay_recipient_fences ORDER BY installed_at DESC LIMIT 1 FOR UPDATE",
     )
@@ -830,7 +821,6 @@ pub(crate) async fn accept_server_delivery_postgres(
     let Some((
         tenant_id,
         tenant_slug,
-        formation_profile,
         expiry_operation_id,
         drain_deadline,
         lease_deadline,
@@ -910,7 +900,6 @@ pub(crate) async fn accept_server_delivery_postgres(
         fence: RelayRecipientFence {
             tenant_id,
             tenant_slug,
-            formation_profile,
             expiry_operation_id,
             drain_deadline,
             lease_deadline,
@@ -934,13 +923,12 @@ pub(crate) async fn accept_server_delivery_sqlite(
         String,
         String,
         String,
-        String,
         i64,
         Option<i64>,
         Option<String>,
         i64,
     )> = sqlx::query_as(
-        "SELECT tenant_id, tenant_slug, formation_profile, expiry_operation_id, drain_deadline,
+        "SELECT tenant_id, tenant_slug, expiry_operation_id, drain_deadline,
                 lease_deadline, guest_lifecycle, generation
          FROM relay_recipient_fences ORDER BY installed_at DESC LIMIT 1",
     )
@@ -950,7 +938,6 @@ pub(crate) async fn accept_server_delivery_sqlite(
     let Some((
         tenant_id_raw,
         tenant_slug,
-        formation_profile,
         expiry_operation_id_raw,
         drain_deadline_raw,
         lease_deadline_raw,
@@ -1042,7 +1029,6 @@ pub(crate) async fn accept_server_delivery_sqlite(
         fence: RelayRecipientFence {
             tenant_id,
             tenant_slug,
-            formation_profile,
             expiry_operation_id,
             drain_deadline,
             lease_deadline,

@@ -61,10 +61,9 @@ message RelayAccepted {
   EntityType effect_kind = 3;
   optional string tenant_slug = 4;
   optional string tenant_id = 5;
-  optional string formation_profile = 6;
-  optional string expiry_operation_id = 7;
-  optional string drain_deadline = 8;
-  optional int64 fence_generation = 9;
+  optional string expiry_operation_id = 6;
+  optional string drain_deadline = 7;
+  optional int64 fence_generation = 8;
 }
 
 // The first relay frame installs the authority-supplied Guest admission

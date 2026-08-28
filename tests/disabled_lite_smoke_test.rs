@@ -11,10 +11,7 @@ use reqwest::{Client, StatusCode};
 use serde_json::Value;
 use tickr::installation_store::{InstallationStore, ResolvedInstallation};
 use tickr_conductor::config::ControlPlaneRelayConfig;
-use tickr_proto::installation::installation_bootstrap::Variant;
-use tickr_proto::installation::{
-    AuthenticationMode, FormationProfile, InstallationBootstrap, TenantTier,
-};
+use tickr_proto::installation::InstallationBootstrap;
 
 const DISABLED_WARNING: &str = "WARNING: installation authentication is disabled; authentication-disabled requests do not prove caller ownership.";
 
@@ -316,14 +313,11 @@ async fn wait_for_lite_readiness(lite: &mut RunningLite) -> Result<()> {
 }
 
 fn assert_disabled_bootstrap(bootstrap: &InstallationBootstrap) {
-    assert_eq!(bootstrap.tenant_tier, TenantTier::Development as i32);
-    assert_eq!(
-        bootstrap.formation_profile,
-        FormationProfile::LiteLocal as i32
-    );
-    assert_eq!(bootstrap.authentication, AuthenticationMode::None as i32);
-    assert!(bootstrap.bootstrap_expires_at.is_none());
-    assert!(matches!(bootstrap.variant, Some(Variant::Disabled(_))));
+    assert!(bootstrap.credential.is_none());
+    assert!(bootstrap.guest_lease.is_none());
+    assert!(!bootstrap.tenant_slug.is_empty());
+    assert!(!bootstrap.control_plane_http_endpoint.is_empty());
+    assert!(!bootstrap.control_plane_relay_endpoint.is_empty());
 }
 
 fn assert_snapshot(snapshot: &Value, tenants: u64) {
@@ -380,6 +374,7 @@ async fn disabled_lite_smoke() -> Result<()> {
     let bootstrap_bytes = bootstrap_response.bytes().await?;
     let bootstrap: InstallationBootstrap = serde_json::from_slice(&bootstrap_bytes)?;
     assert_disabled_bootstrap(&bootstrap);
+    let tenant_id = bootstrap.tenant_id().to_string();
     assert!(!String::from_utf8_lossy(&bootstrap_bytes).contains("credential"));
 
     let bundle_path = environment._root.path().join("disabled-bootstrap.json");
@@ -400,13 +395,17 @@ async fn disabled_lite_smoke() -> Result<()> {
 
     let resolved = resolved_installation()?;
     assert_eq!(resolved.installation().tenant_slug(), bootstrap.tenant_slug);
-    assert_eq!(resolved.installation().tenant_id(), bootstrap.tenant_id);
+    assert_eq!(resolved.installation().tenant_id().to_string(), tenant_id);
     let persisted: Value = serde_json::from_slice(&fs::read(resolved.config_path())?)?;
     assert_eq!(persisted["tenant_slug"], bootstrap.tenant_slug);
-    assert_eq!(persisted["tenant_id"], bootstrap.tenant_id);
-    assert_eq!(persisted["tenant_tier"], "development");
-    assert_eq!(persisted["formation_profile"], "lite-local");
-    assert_eq!(persisted["authentication"], "none");
+    for forbidden in [
+        "tenant_id",
+        "tenant_tier",
+        "formation_profile",
+        "authentication",
+    ] {
+        assert!(persisted.get(forbidden).is_none(), "{forbidden}");
+    }
     assert!(persisted["credential"].is_null());
     assert_eq!(
         fs::read_to_string(environment.config_home.join("tickr/default-installation"))?,
@@ -431,24 +430,15 @@ async fn disabled_lite_smoke() -> Result<()> {
         control_health_json["installation_authentication_warning"],
         DISABLED_WARNING
     );
-    assert_identity_absent(
-        &frontend_startup_logs,
-        &bootstrap.tenant_slug,
-        &bootstrap.tenant_id,
-    );
-    assert_identity_absent(
-        &control_health,
-        &bootstrap.tenant_slug,
-        &bootstrap.tenant_id,
-    );
+    assert_identity_absent(&frontend_startup_logs, &bootstrap.tenant_slug, &tenant_id);
+    assert_identity_absent(&control_health, &bootstrap.tenant_slug, &tenant_id);
 
     let valid_http = client
         .get(format!(
-            "{http_origin}/api/internal/dispatched-gates?tenant={}",
-            bootstrap.tenant_id
+            "{http_origin}/api/internal/dispatched-gates?tenant={tenant_id}"
         ))
         .header("x-tickr-tenant-slug", &bootstrap.tenant_slug)
-        .header("x-tickr-tenant-id", &bootstrap.tenant_id)
+        .header("x-tickr-tenant-id", &tenant_id)
         .send()
         .await?;
     assert!(
@@ -459,8 +449,7 @@ async fn disabled_lite_smoke() -> Result<()> {
 
     let missing_http = client
         .get(format!(
-            "{http_origin}/api/internal/dispatched-gates?tenant={}",
-            bootstrap.tenant_id
+            "{http_origin}/api/internal/dispatched-gates?tenant={tenant_id}"
         ))
         .send()
         .await?;
@@ -474,23 +463,23 @@ async fn disabled_lite_smoke() -> Result<()> {
     assert_eq!(second_response.status(), StatusCode::CREATED);
     let second: InstallationBootstrap = serde_json::from_slice(&second_response.bytes().await?)?;
     assert_disabled_bootstrap(&second);
-    assert_ne!(bootstrap.tenant_id, second.tenant_id);
+    let second_tenant_id = second.tenant_id().to_string();
+    assert_ne!(tenant_id, second_tenant_id);
 
     let inconsistent_http = client
         .get(format!("{http_origin}/api/internal/events"))
         .header("x-tickr-tenant-slug", &bootstrap.tenant_slug)
-        .header("x-tickr-tenant-id", &second.tenant_id)
+        .header("x-tickr-tenant-id", &second_tenant_id)
         .send()
         .await?;
     assert_eq!(inconsistent_http.status(), StatusCode::FORBIDDEN);
 
     let cross_tenant_http = client
         .get(format!(
-            "{http_origin}/api/internal/dispatched-gates?tenant={}",
-            second.tenant_id
+            "{http_origin}/api/internal/dispatched-gates?tenant={second_tenant_id}"
         ))
         .header("x-tickr-tenant-slug", &bootstrap.tenant_slug)
-        .header("x-tickr-tenant-id", &bootstrap.tenant_id)
+        .header("x-tickr-tenant-id", &tenant_id)
         .send()
         .await?;
     assert_eq!(cross_tenant_http.status(), StatusCode::FORBIDDEN);
@@ -541,7 +530,7 @@ async fn disabled_lite_smoke() -> Result<()> {
     let request_downgrade = client
         .get(format!("{required_http_origin}/api/internal/events"))
         .header("x-tickr-tenant-slug", &bootstrap.tenant_slug)
-        .header("x-tickr-tenant-id", &bootstrap.tenant_id)
+        .header("x-tickr-tenant-id", &tenant_id)
         .header("x-tickr-installation-authentication", "disabled")
         .send()
         .await?;
@@ -592,7 +581,7 @@ async fn disabled_lite_smoke() -> Result<()> {
         .any(|line| line == "installation_authentication=disabled"));
     assert!(startup_lines.iter().any(|line| line == DISABLED_WARNING));
     for line in &startup_lines {
-        assert_identity_absent(line, &bootstrap.tenant_slug, &bootstrap.tenant_id);
+        assert_identity_absent(line, &bootstrap.tenant_slug, &tenant_id);
     }
     wait_for_relay_release(&resolved).await?;
 
@@ -600,10 +589,6 @@ async fn disabled_lite_smoke() -> Result<()> {
     let harness_surface = harness_logs.join("\n");
     assert!(harness_surface.contains("installation_authentication=disabled"));
     assert!(harness_surface.contains(DISABLED_WARNING));
-    assert_identity_absent(
-        &harness_surface,
-        &bootstrap.tenant_slug,
-        &bootstrap.tenant_id,
-    );
+    assert_identity_absent(&harness_surface, &bootstrap.tenant_slug, &tenant_id);
     Ok(())
 }

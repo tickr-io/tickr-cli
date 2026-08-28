@@ -4,7 +4,7 @@ use reqwest::{RequestBuilder, Url};
 use std::fmt;
 use std::net::IpAddr;
 use std::time::Duration;
-use tickr_proto::installation::{is_safe_tenant_slug, FORMATION_PROFILE_ENV};
+use tickr_proto::installation::is_safe_tenant_slug;
 use tickr_proto::TenantId;
 use tonic::metadata::{Ascii, MetadataValue};
 
@@ -83,8 +83,6 @@ pub enum ControlPlaneConfigError {
     InvalidTenantIdentity,
     #[error("resolved Installation Tenant slug and TenantId are inconsistent")]
     InconsistentTenantIdentity,
-    #[error("resolved Formation profile must be lite-local, all-nats, or all-redis")]
-    InvalidFormationProfile,
     #[error("Control-plane endpoint is invalid")]
     InvalidEndpoint,
     #[error(
@@ -277,7 +275,6 @@ pub struct ControlPlaneRelayConfig {
     authorization: Option<MetadataValue<Ascii>>,
     tenant_slug: String,
     tenant_id: String,
-    formation_profile: String,
     keepalive: RelayKeepaliveConfig,
 }
 
@@ -287,7 +284,6 @@ impl fmt::Debug for ControlPlaneRelayConfig {
             .debug_struct("ControlPlaneRelayConfig")
             .field("endpoint", &self.endpoint)
             .field("authorization", &"[REDACTED]")
-            .field("formation_profile", &self.formation_profile)
             .finish_non_exhaustive()
     }
 }
@@ -299,7 +295,6 @@ impl ControlPlaneRelayConfig {
         let allow_insecure_loopback = std::env::var(ALLOW_INSECURE_CONTROL_PLANE_LOOPBACK_ENV).ok();
         let tenant_slug = std::env::var(tickr_proto::tenant::TENANT_SLUG_ENV).ok();
         let tenant_id = std::env::var(TENANT_ID_ENV).ok();
-        let formation_profile = std::env::var(FORMATION_PROFILE_ENV).ok();
         let keepalive = RelayKeepaliveConfig::from_values(
             std::env::var(RELAY_KEEPALIVE_INTERVAL_SECONDS_ENV)
                 .ok()
@@ -317,7 +312,6 @@ impl ControlPlaneRelayConfig {
             allow_insecure_loopback.as_deref(),
             tenant_slug.as_deref(),
             tenant_id.as_deref(),
-            formation_profile.as_deref(),
         )?;
         config.keepalive = keepalive;
         Ok(config)
@@ -337,7 +331,6 @@ impl ControlPlaneRelayConfig {
             allow_insecure_loopback.then_some("true"),
             Some(tenant_slug),
             Some(&tenant_id),
-            Some("all-nats"),
         )
     }
 
@@ -347,7 +340,6 @@ impl ControlPlaneRelayConfig {
         allow_insecure_loopback: Option<&str>,
         tenant_slug: Option<&str>,
         tenant_id: Option<&str>,
-        formation_profile: Option<&str>,
     ) -> Result<Self, ControlPlaneConfigError> {
         let authorization = bearer_token
             .map(|token| validated_bearer_token(Some(token)))
@@ -362,7 +354,6 @@ impl ControlPlaneRelayConfig {
             .transpose()?;
         let endpoint = validated_control_plane_endpoint(endpoint, allow_insecure_loopback)?;
         let (tenant_slug, tenant_id) = validated_tenant_identity(tenant_slug, tenant_id)?;
-        let formation_profile = validated_formation_profile(formation_profile)?;
         Ok(Self {
             endpoint,
             authorization,
@@ -374,7 +365,6 @@ impl ControlPlaneRelayConfig {
                 .to_str()
                 .map_err(|_| ControlPlaneConfigError::InvalidTenantIdentity)?
                 .to_owned(),
-            formation_profile: formation_profile.to_owned(),
             keepalive: RelayKeepaliveConfig::from_values(Some("1"), Some("1"), Some("2"))
                 .expect("test keepalive values are valid"),
         })
@@ -395,9 +385,6 @@ impl ControlPlaneRelayConfig {
     pub(crate) fn tenant_id(&self) -> &str {
         &self.tenant_id
     }
-    pub(crate) fn formation_profile(&self) -> &str {
-        &self.formation_profile
-    }
     pub(crate) const fn keepalive(&self) -> RelayKeepaliveConfig {
         self.keepalive
     }
@@ -411,16 +398,6 @@ impl ControlPlaneRelayConfig {
         self.authorization
             .as_ref()
             .is_some_and(MetadataValue::is_sensitive)
-    }
-}
-
-fn validated_formation_profile(
-    formation_profile: Option<&str>,
-) -> Result<&str, ControlPlaneConfigError> {
-    let formation_profile = formation_profile.unwrap_or("all-nats");
-    match formation_profile {
-        "lite-local" | "all-nats" | "all-redis" => Ok(formation_profile),
-        _ => Err(ControlPlaneConfigError::InvalidFormationProfile),
     }
 }
 
@@ -724,43 +701,6 @@ mod tests {
             )
             .unwrap_err(),
             ControlPlaneConfigError::InvalidTenantIdentity
-        );
-    }
-    #[test]
-    fn relay_formation_profile_is_closed_and_bootstrapless_default_is_all_nats() {
-        const TOKEN: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-        let slug = "steady-orbit";
-        let tenant_id = TenantId::from_slug(slug).to_string();
-
-        for (profile, expected) in [
-            (None, "all-nats"),
-            (Some("lite-local"), "lite-local"),
-            (Some("all-nats"), "all-nats"),
-            (Some("all-redis"), "all-redis"),
-        ] {
-            let config = ControlPlaneRelayConfig::from_values(
-                "https://control-plane.example",
-                Some(TOKEN),
-                None,
-                Some(slug),
-                Some(&tenant_id),
-                profile,
-            )
-            .unwrap();
-            assert_eq!(config.formation_profile(), expected);
-        }
-
-        assert_eq!(
-            ControlPlaneRelayConfig::from_values(
-                "https://control-plane.example",
-                Some(TOKEN),
-                None,
-                Some(slug),
-                Some(&tenant_id),
-                Some("unknown"),
-            )
-            .unwrap_err(),
-            ControlPlaneConfigError::InvalidFormationProfile
         );
     }
 

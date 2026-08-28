@@ -183,7 +183,6 @@ const COLUMNS: &[ColumnSpec] = &[
     column!("relay_accepted_effects", "settlement", Text, true),
     column!("relay_recipient_fences", "tenant_id", Uuid, false),
     column!("relay_recipient_fences", "tenant_slug", Text, false),
-    column!("relay_recipient_fences", "formation_profile", Text, false),
     column!("relay_recipient_fences", "expiry_operation_id", Uuid, false),
     column!("relay_recipient_fences", "drain_deadline", Timestamp, false),
     column!("relay_recipient_fences", "lease_deadline", Timestamp, true),

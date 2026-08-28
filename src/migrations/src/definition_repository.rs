@@ -339,7 +339,6 @@ fn guest_tenant_information(
 pub struct RelayRecipientFence {
     pub tenant_id: Uuid,
     pub tenant_slug: String,
-    pub formation_profile: String,
     pub expiry_operation_id: Uuid,
     pub drain_deadline: DateTime<Utc>,
     pub lease_deadline: Option<DateTime<Utc>>,
@@ -788,7 +787,6 @@ impl WriterRepositoryBundle {
         &self,
         tenant_id: Uuid,
         tenant_slug: &str,
-        formation_profile: &str,
         expiry_operation_id: Uuid,
         drain_deadline: DateTime<Utc>,
         lease_deadline: Option<DateTime<Utc>>,
@@ -800,7 +798,6 @@ impl WriterRepositoryBundle {
                     pool,
                     tenant_id,
                     tenant_slug,
-                    formation_profile,
                     expiry_operation_id,
                     drain_deadline,
                     lease_deadline,
@@ -813,7 +810,6 @@ impl WriterRepositoryBundle {
                     pool,
                     tenant_id,
                     tenant_slug,
-                    formation_profile,
                     expiry_operation_id,
                     drain_deadline,
                     lease_deadline,
@@ -3805,7 +3801,6 @@ mod tests {
             .install_relay_recipient_fence(
                 fence_tenant,
                 "repository-law",
-                "lite-local",
                 expiry_operation_id,
                 drain_deadline,
                 Some(lease_deadline),
@@ -4004,7 +3999,6 @@ mod tests {
             .install_relay_recipient_fence(
                 fence_tenant,
                 "repository-law",
-                "lite-local",
                 expiry_operation_id,
                 drain_deadline,
                 Some(lease_deadline),

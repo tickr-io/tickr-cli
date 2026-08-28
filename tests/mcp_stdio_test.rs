@@ -51,12 +51,7 @@ use tickr_migrations::backend::RepositoryFactory;
 use tickr_migrations::compaction_quarantine_repository::QuarantineCompactionInput;
 use tickr_migrations::sqlite_writer_options;
 use tickr_proto::config::DataPlaneSql;
-use tickr_proto::installation::installation_bootstrap::Variant as InstallationVariant;
-use tickr_proto::installation::{
-    AuthenticatedBootstrap, AuthenticationMode, ControlPlaneEndpoints, FormationProfile,
-    InstallationBootstrap, InstallationCredential, TenantTier, TickrLiteCompatibility,
-    INSTALLATION_BOOTSTRAP_SCHEMA_VERSION,
-};
+use tickr_proto::installation::InstallationBootstrap;
 use tickr_proto::{
     archive as ap, patch as pp, signal as sp, task as tc, workflow as wf, ConductorRelayMessage,
     EntityType, RelayDelivery, RelaySettlement, RelaySettlementState,
@@ -9640,28 +9635,11 @@ fn tracer_installation_bootstrap(
     control_endpoint: &str,
 ) -> InstallationBootstrap {
     InstallationBootstrap {
-        schema_version: INSTALLATION_BOOTSTRAP_SCHEMA_VERSION,
-        tenant_id: tickr_proto::TenantId::from_slug(tenant_slug).to_string(),
         tenant_slug: tenant_slug.to_owned(),
-        tenant_tier: TenantTier::Solo as i32,
-        control_plane: Some(ControlPlaneEndpoints {
-            http: control_endpoint.to_owned(),
-            relay: control_endpoint.to_owned(),
-        }),
-        formation_profile: FormationProfile::LiteLocal as i32,
-        compatibility: Some(TickrLiteCompatibility {
-            version_requirement: ">=0.1.5,<0.2.0".to_owned(),
-        }),
-        authentication: AuthenticationMode::Required as i32,
-        bootstrap_expires_at: Some("2099-01-01T00:00:00Z".to_owned()),
-        variant: Some(InstallationVariant::Authenticated(AuthenticatedBootstrap {
-            credential: Some(InstallationCredential {
-                credential_id: "mcp-tracer-credential".to_owned(),
-                credential: TRACER_CONTROL_PLANE_TOKEN.to_owned(),
-                created_at: "2026-08-01T00:00:00Z".to_owned(),
-                expires_at: "2099-01-01T00:00:00Z".to_owned(),
-            }),
-        })),
+        control_plane_http_endpoint: control_endpoint.to_owned(),
+        control_plane_relay_endpoint: control_endpoint.to_owned(),
+        credential: Some(TRACER_CONTROL_PLANE_TOKEN.to_owned()),
+        guest_lease: None,
     }
 }
 
