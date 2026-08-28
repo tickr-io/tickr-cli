@@ -1,0 +1,1846 @@
+{
+  "schema_version": 1,
+  "tools": [
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "arguments": {
+        "namespace": {
+          "in": "body",
+          "name": "namespace"
+        },
+        "nickel_source": {
+          "in": "body",
+          "name": "nickel_source"
+        }
+      },
+      "classification": "state-changing",
+      "compatibility": {
+        "method": "post",
+        "parameters": [],
+        "path": "/api/workflows/register"
+      },
+      "dispatch": "register_workflow",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "namespace": {
+            "description": "Optional Namespace. Omission preserves the API component default.",
+            "type": "string"
+          },
+          "nickel_source": {
+            "description": "Required Nickel source for the Workflow; maximum 512 KiB.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "nickel_source"
+        ],
+        "type": "object"
+      },
+      "name": "register_workflow"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true,
+        "readOnlyHint": true
+      },
+      "arguments": {
+        "limit": {
+          "in": "query",
+          "name": "limit"
+        }
+      },
+      "classification": "read-only",
+      "compatibility": {
+        "method": "get",
+        "parameters": [
+          {
+            "in": "query",
+            "max_length": null,
+            "min_length": null,
+            "name": "limit",
+            "required": null,
+            "schema_type": null
+          }
+        ],
+        "path": "/api/workflows"
+      },
+      "dispatch": "list_workflows",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "default": 50,
+            "description": "Maximum Workflows returned from the canonical ordered top projection.",
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "list_workflows"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "arguments": {
+        "idempotency_key": {
+          "in": "header",
+          "name": "Idempotency-Key"
+        },
+        "inputs": {
+          "in": "body",
+          "name": "inputs"
+        },
+        "name": {
+          "in": "body",
+          "name": "name"
+        },
+        "scheduled_at": {
+          "in": "body",
+          "name": "scheduled_at"
+        },
+        "workflow_id": {
+          "in": "path",
+          "name": "workflow_id"
+        }
+      },
+      "classification": "state-changing",
+      "compatibility": {
+        "method": "post",
+        "parameters": [],
+        "path": "/api/workflows/{workflow_id}/trigger"
+      },
+      "dispatch": "trigger_workflow",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "idempotency_key": {
+            "description": "Required caller-supplied value forwarded exactly in Idempotency-Key. Reuse the same value for an explicit retry.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "inputs": {
+            "additionalProperties": true,
+            "description": "Optional JSON input object.",
+            "type": "object"
+          },
+          "name": {
+            "description": "Optional display name; maximum 200 characters.",
+            "maxLength": 200,
+            "type": "string"
+          },
+          "scheduled_at": {
+            "description": "Optional RFC 3339 scheduling time.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "workflow_id": {
+            "description": "Required Workflow identity.",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "workflow_id",
+          "idempotency_key"
+        ],
+        "type": "object"
+      },
+      "name": "trigger_workflow"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true,
+        "readOnlyHint": true
+      },
+      "arguments": {
+        "date": {
+          "in": "query",
+          "name": "date"
+        },
+        "limit": {
+          "in": "query",
+          "name": "limit"
+        },
+        "tz": {
+          "in": "query",
+          "name": "tz"
+        },
+        "workflow_id": {
+          "in": "path",
+          "name": "id"
+        }
+      },
+      "classification": "read-only",
+      "compatibility": {
+        "method": "get",
+        "parameters": [
+          {
+            "in": "query",
+            "max_length": null,
+            "min_length": null,
+            "name": "limit",
+            "required": null,
+            "schema_type": null
+          }
+        ],
+        "path": "/api/workflows/{id}/instances"
+      },
+      "dispatch": "list_workflow_instances",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "date": {
+            "description": "Optional local date filter in YYYY-MM-DD format.",
+            "format": "date",
+            "type": "string"
+          },
+          "limit": {
+            "default": 50,
+            "description": "Maximum Workflow instances returned in the canonical newest-first top projection.",
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "tz": {
+            "description": "Optional IANA timezone for the local-date filter. Omission preserves the API component UTC default.",
+            "type": "string"
+          },
+          "workflow_id": {
+            "description": "Required Workflow identity.",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "workflow_id"
+        ],
+        "type": "object"
+      },
+      "name": "list_workflow_instances"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true,
+        "readOnlyHint": true
+      },
+      "arguments": {
+        "workflow_instance_id": {
+          "in": "path",
+          "name": "id"
+        }
+      },
+      "classification": "read-only",
+      "compatibility": {
+        "method": "get",
+        "parameters": [],
+        "path": "/api/workflows/instances/{id}"
+      },
+      "dispatch": "get_workflow_instance",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "workflow_instance_id": {
+            "description": "Required Workflow-instance identity.",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "workflow_instance_id"
+        ],
+        "type": "object"
+      },
+      "name": "get_workflow_instance"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true,
+        "readOnlyHint": true
+      },
+      "arguments": {
+        "limit": {
+          "in": "query",
+          "name": "limit"
+        },
+        "workflow_instance_id": {
+          "in": "path",
+          "name": "id"
+        }
+      },
+      "classification": "read-only",
+      "compatibility": {
+        "method": "get",
+        "parameters": [
+          {
+            "in": "query",
+            "max_length": null,
+            "min_length": null,
+            "name": "limit",
+            "required": null,
+            "schema_type": null
+          }
+        ],
+        "path": "/api/workflows/instances/{id}/tasks"
+      },
+      "dispatch": "list_task_instances",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "default": 50,
+            "description": "Maximum Task instances returned in canonical Task identity, Attempt, then Task-instance identity order.",
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "workflow_instance_id": {
+            "description": "Required Workflow-instance identity.",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "workflow_instance_id"
+        ],
+        "type": "object"
+      },
+      "name": "list_task_instances"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true,
+        "readOnlyHint": true
+      },
+      "arguments": {
+        "before_seq": {
+          "in": "query",
+          "name": "before_seq"
+        },
+        "tail_batches": {
+          "in": "query",
+          "name": "tail_batches"
+        },
+        "task_instance_id": {
+          "in": "path",
+          "name": "task_instance_id"
+        },
+        "workflow_id": {
+          "in": "path",
+          "name": "workflow_id"
+        },
+        "workflow_instance_id": {
+          "in": "path",
+          "name": "workflow_instance_id"
+        }
+      },
+      "classification": "read-only",
+      "compatibility": {
+        "method": "get",
+        "parameters": [],
+        "path": "/api/workflows/{workflow_id}/instances/{workflow_instance_id}/tasks/{task_instance_id}/logs"
+      },
+      "dispatch": "get_task_logs",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "before_seq": {
+            "description": "Optional existing Log sequence boundary qualifying an earlier bounded tail page.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tail_batches": {
+            "default": 50,
+            "description": "Maximum Log batches in the bounded tail page.",
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "task_instance_id": {
+            "description": "Required Task-instance identity.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "workflow_id": {
+            "description": "Required parent Workflow identity.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "workflow_instance_id": {
+            "description": "Required parent Workflow-instance identity.",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "workflow_id",
+          "workflow_instance_id",
+          "task_instance_id"
+        ],
+        "type": "object"
+      },
+      "name": "get_task_logs"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "arguments": {
+        "idempotency_key": {
+          "in": "header",
+          "name": "Idempotency-Key"
+        },
+        "note": {
+          "in": "body",
+          "name": "note"
+        },
+        "workflow_instance_id": {
+          "in": "path",
+          "name": "id"
+        }
+      },
+      "classification": "state-changing",
+      "compatibility": {
+        "method": "post",
+        "parameters": [],
+        "path": "/api/workflows/instances/{id}/cancel"
+      },
+      "dispatch": "cancel_workflow_instance",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "idempotency_key": {
+            "description": "Required caller-supplied value forwarded exactly in Idempotency-Key. Reuse the same value for an explicit retry.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "note": {
+            "description": "Optional cancellation note; maximum 4 KiB measured in UTF-8 bytes.",
+            "type": "string"
+          },
+          "workflow_instance_id": {
+            "description": "Required Workflow-instance identity.",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "workflow_instance_id",
+          "idempotency_key"
+        ],
+        "type": "object"
+      },
+      "name": "cancel_workflow_instance"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true,
+        "readOnlyHint": true
+      },
+      "arguments": {
+        "version": {
+          "in": "query",
+          "name": "version"
+        },
+        "workflow_id": {
+          "in": "path",
+          "name": "workflow_id"
+        }
+      },
+      "classification": "read-only",
+      "compatibility": {
+        "method": "get",
+        "parameters": [
+          {
+            "in": "query",
+            "max_length": null,
+            "min_length": null,
+            "name": "version",
+            "required": null,
+            "schema_type": null
+          }
+        ],
+        "path": "/api/workflows/{workflow_id}"
+      },
+      "dispatch": "get_workflow",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "version": {
+            "description": "Optional canonical Workflow version selector. Omission selects the API component's Default version.",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "workflow_id": {
+            "description": "Required Workflow identity.",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "workflow_id"
+        ],
+        "type": "object"
+      },
+      "name": "get_workflow"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true,
+        "readOnlyHint": true
+      },
+      "arguments": {
+        "tz": {
+          "in": "query",
+          "name": "tz"
+        },
+        "workflow_id": {
+          "in": "path",
+          "name": "id"
+        },
+        "year": {
+          "in": "query",
+          "name": "year"
+        }
+      },
+      "classification": "read-only",
+      "compatibility": {
+        "method": "get",
+        "parameters": [
+          {
+            "in": "query",
+            "max_length": null,
+            "min_length": null,
+            "name": "year",
+            "required": null,
+            "schema_type": null
+          },
+          {
+            "in": "query",
+            "max_length": null,
+            "min_length": null,
+            "name": "tz",
+            "required": null,
+            "schema_type": null
+          }
+        ],
+        "path": "/api/workflows/{id}/calendar"
+      },
+      "dispatch": "get_workflow_calendar",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "tz": {
+            "description": "Optional canonical IANA timezone. Omission preserves API component UTC default.",
+            "type": "string"
+          },
+          "workflow_id": {
+            "description": "Required Workflow identity.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "year": {
+            "description": "Required canonical calendar year.",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "workflow_id",
+          "year"
+        ],
+        "type": "object"
+      },
+      "name": "get_workflow_calendar"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true,
+        "readOnlyHint": true
+      },
+      "arguments": {
+        "cursor": {
+          "in": "query",
+          "name": "cursor"
+        },
+        "limit": {
+          "in": "query",
+          "name": "limit"
+        },
+        "scheduled_from": {
+          "in": "query",
+          "name": "scheduled_from"
+        },
+        "scheduled_to": {
+          "in": "query",
+          "name": "scheduled_to"
+        },
+        "state": {
+          "in": "query",
+          "name": "state"
+        },
+        "workflow_id": {
+          "in": "query",
+          "name": "workflow_id"
+        }
+      },
+      "classification": "read-only",
+      "compatibility": {
+        "method": "get",
+        "parameters": [
+          {
+            "in": "query",
+            "max_length": null,
+            "min_length": null,
+            "name": "workflow_id",
+            "required": null,
+            "schema_type": null
+          },
+          {
+            "in": "query",
+            "max_length": null,
+            "min_length": null,
+            "name": "state",
+            "required": null,
+            "schema_type": null
+          },
+          {
+            "in": "query",
+            "max_length": null,
+            "min_length": null,
+            "name": "scheduled_from",
+            "required": null,
+            "schema_type": null
+          },
+          {
+            "in": "query",
+            "max_length": null,
+            "min_length": null,
+            "name": "scheduled_to",
+            "required": null,
+            "schema_type": null
+          },
+          {
+            "in": "query",
+            "max_length": null,
+            "min_length": null,
+            "name": "cursor",
+            "required": null,
+            "schema_type": null
+          },
+          {
+            "in": "query",
+            "max_length": null,
+            "min_length": null,
+            "name": "limit",
+            "required": null,
+            "schema_type": null
+          }
+        ],
+        "path": "/api/runs"
+      },
+      "dispatch": "list_terminal_workflow_instances",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "description": "Optional opaque continuation cursor returned by API component. The facade does not decode it.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "limit": {
+            "default": 50,
+            "description": "Maximum terminal Workflow instances returned in this canonical page.",
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "scheduled_from": {
+            "description": "Optional inclusive scheduled-time lower bound.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "scheduled_to": {
+            "description": "Optional inclusive scheduled-time upper bound.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "state": {
+            "description": "Optional canonical terminal Workflow-instance state.",
+            "enum": [
+              "Completed",
+              "Failed",
+              "Cancelled"
+            ],
+            "type": "string"
+          },
+          "workflow_id": {
+            "description": "Optional Workflow identity filter.",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "list_terminal_workflow_instances"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true,
+        "readOnlyHint": true
+      },
+      "arguments": {
+        "signal_id": {
+          "in": "path",
+          "name": "signal_id"
+        }
+      },
+      "classification": "read-only",
+      "compatibility": {
+        "method": "get",
+        "parameters": [],
+        "path": "/api/signals/{signal_id}"
+      },
+      "dispatch": "get_signal",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "signal_id": {
+            "description": "Required Signal identity.",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "signal_id"
+        ],
+        "type": "object"
+      },
+      "name": "get_signal"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true,
+        "readOnlyHint": true
+      },
+      "arguments": {
+        "workflow_instance_id": {
+          "in": "path",
+          "name": "id"
+        }
+      },
+      "classification": "read-only",
+      "compatibility": {
+        "method": "get",
+        "parameters": [],
+        "path": "/api/workflows/instances/{id}/context"
+      },
+      "dispatch": "get_workflow_instance_context",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "workflow_instance_id": {
+            "description": "Required Workflow-instance identity.",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "workflow_instance_id"
+        ],
+        "type": "object"
+      },
+      "name": "get_workflow_instance_context"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true,
+        "readOnlyHint": true
+      },
+      "arguments": {
+        "attention": {
+          "in": "query",
+          "name": "attention"
+        },
+        "category": {
+          "in": "query",
+          "name": "category"
+        },
+        "cursor": {
+          "in": "query",
+          "name": "cursor"
+        },
+        "edge_id": {
+          "in": "query",
+          "name": "edge_id"
+        },
+        "event_type": {
+          "in": "query",
+          "name": "event_type"
+        },
+        "occurred_after": {
+          "in": "query",
+          "name": "occurred_after"
+        },
+        "occurred_before": {
+          "in": "query",
+          "name": "occurred_before"
+        },
+        "patch_id": {
+          "in": "query",
+          "name": "patch_id"
+        },
+        "signal_id": {
+          "in": "query",
+          "name": "signal_id"
+        },
+        "task_instance_id": {
+          "in": "query",
+          "name": "task_instance_id"
+        },
+        "workflow_id": {
+          "in": "query",
+          "name": "workflow_id"
+        },
+        "workflow_instance_id": {
+          "in": "path",
+          "name": "id"
+        }
+      },
+      "classification": "read-only",
+      "compatibility": {
+        "method": "get",
+        "parameters": [
+          {
+            "in": "query",
+            "max_length": null,
+            "min_length": null,
+            "name": "occurred_after",
+            "required": null,
+            "schema_type": null
+          },
+          {
+            "in": "query",
+            "max_length": null,
+            "min_length": null,
+            "name": "occurred_before",
+            "required": null,
+            "schema_type": null
+          },
+          {
+            "in": "query",
+            "max_length": null,
+            "min_length": null,
+            "name": "category",
+            "required": null,
+            "schema_type": null
+          },
+          {
+            "in": "query",
+            "max_length": null,
+            "min_length": null,
+            "name": "event_type",
+            "required": null,
+            "schema_type": null
+          },
+          {
+            "in": "query",
+            "max_length": null,
+            "min_length": null,
+            "name": "attention",
+            "required": null,
+            "schema_type": null
+          },
+          {
+            "in": "query",
+            "max_length": null,
+            "min_length": null,
+            "name": "workflow_id",
+            "required": null,
+            "schema_type": null
+          },
+          {
+            "in": "query",
+            "max_length": null,
+            "min_length": null,
+            "name": "task_instance_id",
+            "required": null,
+            "schema_type": null
+          },
+          {
+            "in": "query",
+            "max_length": null,
+            "min_length": null,
+            "name": "edge_id",
+            "required": null,
+            "schema_type": null
+          },
+          {
+            "in": "query",
+            "max_length": null,
+            "min_length": null,
+            "name": "signal_id",
+            "required": null,
+            "schema_type": null
+          },
+          {
+            "in": "query",
+            "max_length": null,
+            "min_length": null,
+            "name": "patch_id",
+            "required": null,
+            "schema_type": null
+          },
+          {
+            "in": "query",
+            "max_length": null,
+            "min_length": null,
+            "name": "cursor",
+            "required": null,
+            "schema_type": null
+          }
+        ],
+        "path": "/api/workflows/instances/{id}/events"
+      },
+      "dispatch": "list_workflow_instance_events",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "attention": {
+            "description": "Optional repeated operator-attention filter; values are ORed.",
+            "items": {
+              "enum": [
+                "Success",
+                "Failure",
+                "Cancellation",
+                "Waiting"
+              ],
+              "type": "string"
+            },
+            "maxItems": 4,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "category": {
+            "description": "Optional repeated Server event category filter; values are ORed.",
+            "items": {
+              "enum": [
+                "Workflow",
+                "Task",
+                "Gate"
+              ],
+              "type": "string"
+            },
+            "maxItems": 3,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "cursor": {
+            "description": "Optional opaque older_cursor or newer_cursor returned by a prior scoped Server event page.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "edge_id": {
+            "description": "Optional exact Edge identity filter.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "event_type": {
+            "description": "Optional repeated exact Server event type filter; values are ORed.",
+            "items": {
+              "enum": [
+                "CreateWorkflowInstance",
+                "CancelWorkflowInstance",
+                "WorkflowSubmitted",
+                "WorkflowInstanceCreated",
+                "WorkflowTriggered",
+                "WorkflowCompleted",
+                "WorkflowFailed",
+                "WorkflowCancelled",
+                "WorkflowInstancePatched",
+                "TaskInstanceCreated",
+                "TaskQueued",
+                "TaskDelivered",
+                "TaskAssigned",
+                "TaskStarted",
+                "TaskCompleted",
+                "TaskFailed",
+                "TaskParked",
+                "TaskCancelled",
+                "GateDispatched",
+                "GateOutcome",
+                "GateTimeoutFired"
+              ],
+              "type": "string"
+            },
+            "maxItems": 21,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "occurred_after": {
+            "description": "Optional inclusive RFC 3339 Server event occurrence-time lower bound.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "occurred_before": {
+            "description": "Optional exclusive RFC 3339 Server event occurrence-time upper bound.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "patch_id": {
+            "description": "Optional exact Patch identity filter.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "signal_id": {
+            "description": "Optional exact Signal identity filter.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "task_instance_id": {
+            "description": "Task-instance identity. Required as the scoped parent for list_task_instance_events; optional exact entity filter for list_workflow_instance_events.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "workflow_id": {
+            "description": "Optional exact Workflow identity filter.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "workflow_instance_id": {
+            "description": "Required Workflow-instance parent identity.",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "workflow_instance_id"
+        ],
+        "type": "object"
+      },
+      "name": "list_workflow_instance_events"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true,
+        "readOnlyHint": true
+      },
+      "arguments": {
+        "attention": {
+          "in": "query",
+          "name": "attention"
+        },
+        "category": {
+          "in": "query",
+          "name": "category"
+        },
+        "cursor": {
+          "in": "query",
+          "name": "cursor"
+        },
+        "edge_id": {
+          "in": "query",
+          "name": "edge_id"
+        },
+        "event_type": {
+          "in": "query",
+          "name": "event_type"
+        },
+        "occurred_after": {
+          "in": "query",
+          "name": "occurred_after"
+        },
+        "occurred_before": {
+          "in": "query",
+          "name": "occurred_before"
+        },
+        "patch_id": {
+          "in": "query",
+          "name": "patch_id"
+        },
+        "signal_id": {
+          "in": "query",
+          "name": "signal_id"
+        },
+        "task_instance_id": {
+          "in": "path",
+          "name": "task_instance_id"
+        },
+        "workflow_id": {
+          "in": "query",
+          "name": "workflow_id"
+        },
+        "workflow_instance_id": {
+          "in": "path",
+          "name": "workflow_instance_id"
+        }
+      },
+      "classification": "read-only",
+      "compatibility": {
+        "method": "get",
+        "parameters": [
+          {
+            "in": "query",
+            "max_length": null,
+            "min_length": null,
+            "name": "occurred_after",
+            "required": null,
+            "schema_type": null
+          },
+          {
+            "in": "query",
+            "max_length": null,
+            "min_length": null,
+            "name": "occurred_before",
+            "required": null,
+            "schema_type": null
+          },
+          {
+            "in": "query",
+            "max_length": null,
+            "min_length": null,
+            "name": "category",
+            "required": null,
+            "schema_type": null
+          },
+          {
+            "in": "query",
+            "max_length": null,
+            "min_length": null,
+            "name": "event_type",
+            "required": null,
+            "schema_type": null
+          },
+          {
+            "in": "query",
+            "max_length": null,
+            "min_length": null,
+            "name": "attention",
+            "required": null,
+            "schema_type": null
+          },
+          {
+            "in": "query",
+            "max_length": null,
+            "min_length": null,
+            "name": "workflow_id",
+            "required": null,
+            "schema_type": null
+          },
+          {
+            "in": "query",
+            "max_length": null,
+            "min_length": null,
+            "name": "edge_id",
+            "required": null,
+            "schema_type": null
+          },
+          {
+            "in": "query",
+            "max_length": null,
+            "min_length": null,
+            "name": "signal_id",
+            "required": null,
+            "schema_type": null
+          },
+          {
+            "in": "query",
+            "max_length": null,
+            "min_length": null,
+            "name": "patch_id",
+            "required": null,
+            "schema_type": null
+          },
+          {
+            "in": "query",
+            "max_length": null,
+            "min_length": null,
+            "name": "cursor",
+            "required": null,
+            "schema_type": null
+          }
+        ],
+        "path": "/api/workflows/instances/{workflow_instance_id}/tasks/{task_instance_id}/events"
+      },
+      "dispatch": "list_task_instance_events",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "attention": {
+            "description": "Optional repeated operator-attention filter; values are ORed.",
+            "items": {
+              "enum": [
+                "Success",
+                "Failure",
+                "Cancellation",
+                "Waiting"
+              ],
+              "type": "string"
+            },
+            "maxItems": 4,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "category": {
+            "description": "Optional repeated Server event category filter; values are ORed.",
+            "items": {
+              "enum": [
+                "Workflow",
+                "Task",
+                "Gate"
+              ],
+              "type": "string"
+            },
+            "maxItems": 3,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "cursor": {
+            "description": "Optional opaque older_cursor or newer_cursor returned by a prior scoped Server event page.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "edge_id": {
+            "description": "Optional exact Edge identity filter.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "event_type": {
+            "description": "Optional repeated exact Server event type filter; values are ORed.",
+            "items": {
+              "enum": [
+                "CreateWorkflowInstance",
+                "CancelWorkflowInstance",
+                "WorkflowSubmitted",
+                "WorkflowInstanceCreated",
+                "WorkflowTriggered",
+                "WorkflowCompleted",
+                "WorkflowFailed",
+                "WorkflowCancelled",
+                "WorkflowInstancePatched",
+                "TaskInstanceCreated",
+                "TaskQueued",
+                "TaskDelivered",
+                "TaskAssigned",
+                "TaskStarted",
+                "TaskCompleted",
+                "TaskFailed",
+                "TaskParked",
+                "TaskCancelled",
+                "GateDispatched",
+                "GateOutcome",
+                "GateTimeoutFired"
+              ],
+              "type": "string"
+            },
+            "maxItems": 21,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "occurred_after": {
+            "description": "Optional inclusive RFC 3339 Server event occurrence-time lower bound.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "occurred_before": {
+            "description": "Optional exclusive RFC 3339 Server event occurrence-time upper bound.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "patch_id": {
+            "description": "Optional exact Patch identity filter.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "signal_id": {
+            "description": "Optional exact Signal identity filter.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "task_instance_id": {
+            "description": "Task-instance identity. Required as the scoped parent for list_task_instance_events; optional exact entity filter for list_workflow_instance_events.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "workflow_id": {
+            "description": "Optional exact Workflow identity filter.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "workflow_instance_id": {
+            "description": "Required Workflow-instance parent identity.",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "workflow_instance_id",
+          "task_instance_id"
+        ],
+        "type": "object"
+      },
+      "name": "list_task_instance_events"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "arguments": {
+        "idempotency_key": {
+          "in": "header",
+          "name": "Idempotency-Key"
+        },
+        "note": {
+          "in": "body",
+          "name": "note"
+        },
+        "task_id": {
+          "in": "path",
+          "name": "task_id"
+        },
+        "workflow_instance_id": {
+          "in": "path",
+          "name": "id"
+        }
+      },
+      "classification": "state-changing",
+      "compatibility": {
+        "method": "post",
+        "parameters": [
+          {
+            "in": "header",
+            "max_length": null,
+            "min_length": null,
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema_type": "string"
+          }
+        ],
+        "path": "/api/workflows/instances/{id}/tasks/{task_id}/cancel"
+      },
+      "dispatch": "cancel_task",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "idempotency_key": {
+            "description": "Required caller-supplied value forwarded exactly in Idempotency-Key. Reuse the same value for an explicit retry.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "note": {
+            "description": "Optional Task cancellation note; maximum 4 KiB measured in UTF-8 bytes.",
+            "type": "string"
+          },
+          "task_id": {
+            "description": "Required canonical Task identity.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "workflow_instance_id": {
+            "description": "Required Workflow-instance identity.",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "workflow_instance_id",
+          "task_id",
+          "idempotency_key"
+        ],
+        "type": "object"
+      },
+      "name": "cancel_task"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "arguments": {
+        "idempotency_key": {
+          "in": "body",
+          "name": "idempotency_key"
+        },
+        "inputs": {
+          "in": "body",
+          "name": "inputs"
+        },
+        "name": {
+          "in": "body",
+          "name": "name"
+        },
+        "resume_from": {
+          "in": "body",
+          "name": "resume_from"
+        },
+        "source_workflow_instance_id": {
+          "in": "path",
+          "name": "id"
+        }
+      },
+      "classification": "state-changing",
+      "compatibility": {
+        "method": "post",
+        "parameters": [],
+        "path": "/api/workflows/instances/{id}/replay"
+      },
+      "dispatch": "replay_workflow_instance",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "idempotency_key": {
+            "description": "Required caller-supplied key sent exactly once in the replay JSON body. Reuse the same value for an explicit retry.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "inputs": {
+            "additionalProperties": true,
+            "description": "Optional fresh values for declared Event variables.",
+            "type": "object"
+          },
+          "name": {
+            "description": "Optional Workflow-instance name; maximum 200 characters.",
+            "maxLength": 200,
+            "type": "string"
+          },
+          "resume_from": {
+            "description": "Optional canonical Task identities defining the replay frontier.",
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "source_workflow_instance_id": {
+            "description": "Required source Workflow-instance identity.",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source_workflow_instance_id",
+          "idempotency_key"
+        ],
+        "type": "object"
+      },
+      "name": "replay_workflow_instance"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true,
+        "readOnlyHint": true
+      },
+      "arguments": {
+        "source_workflow_instance_id": {
+          "in": "path",
+          "name": "id"
+        }
+      },
+      "classification": "read-only",
+      "compatibility": {
+        "method": "get",
+        "parameters": [],
+        "path": "/api/workflows/instances/{id}/replays"
+      },
+      "dispatch": "list_workflow_instance_replays",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "source_workflow_instance_id": {
+            "description": "Required source Workflow-instance identity.",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source_workflow_instance_id"
+        ],
+        "type": "object"
+      },
+      "name": "list_workflow_instance_replays"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "arguments": {
+        "nickel_source": {
+          "in": "body",
+          "name": "nickel_source"
+        },
+        "workflow_instance_id": {
+          "in": "path",
+          "name": "id"
+        }
+      },
+      "classification": "state-changing",
+      "compatibility": {
+        "method": "post",
+        "parameters": [],
+        "path": "/api/workflows/instances/{id}/patch"
+      },
+      "dispatch": "patch_workflow_instance",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "nickel_source": {
+            "description": "Required authored Nickel Patch source; maximum 512 KiB measured in UTF-8 bytes.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "workflow_instance_id": {
+            "description": "Required Workflow-instance identity.",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "workflow_instance_id",
+          "nickel_source"
+        ],
+        "type": "object"
+      },
+      "name": "patch_workflow_instance"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true,
+        "readOnlyHint": true
+      },
+      "arguments": {
+        "patch_id": {
+          "in": "path",
+          "name": "patch_id"
+        }
+      },
+      "classification": "read-only",
+      "compatibility": {
+        "method": "get",
+        "parameters": [],
+        "path": "/api/patches/{patch_id}"
+      },
+      "dispatch": "get_patch_status",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "patch_id": {
+            "description": "Required Patch identity.",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "patch_id"
+        ],
+        "type": "object"
+      },
+      "name": "get_patch_status"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true,
+        "readOnlyHint": true
+      },
+      "arguments": {
+        "patch_key": {
+          "in": "path",
+          "name": "patch_key"
+        }
+      },
+      "classification": "read-only",
+      "compatibility": {
+        "method": "get",
+        "parameters": [],
+        "path": "/api/patches/{patch_key}/source"
+      },
+      "dispatch": "get_patch_source",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "patch_key": {
+            "description": "Required durable Patch key returned by accepted submission or status.",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "patch_key"
+        ],
+        "type": "object"
+      },
+      "name": "get_patch_source"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true,
+        "readOnlyHint": true
+      },
+      "arguments": {
+        "cursor": {
+          "in": "query",
+          "name": "cursor"
+        },
+        "limit": {
+          "in": "query",
+          "name": "limit"
+        },
+        "state": {
+          "in": "query",
+          "name": "state"
+        }
+      },
+      "classification": "read-only",
+      "compatibility": {
+        "method": "get",
+        "parameters": [
+          {
+            "in": "query",
+            "max_length": null,
+            "min_length": null,
+            "name": "state",
+            "required": null,
+            "schema_type": null
+          },
+          {
+            "in": "query",
+            "max_length": null,
+            "min_length": null,
+            "name": "cursor",
+            "required": null,
+            "schema_type": null
+          },
+          {
+            "in": "query",
+            "max_length": null,
+            "min_length": null,
+            "name": "limit",
+            "required": null,
+            "schema_type": null
+          }
+        ],
+        "path": "/api/compaction/quarantine"
+      },
+      "dispatch": "list_compaction_quarantine",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "description": "Optional opaque continuation returned by the API component. The facade does not decode it.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "limit": {
+            "default": 50,
+            "description": "Maximum Compaction-quarantine records returned in this canonical page.",
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "state": {
+            "description": "Optional canonical Compaction-quarantine lifecycle state.",
+            "enum": [
+              "quarantined",
+              "redrive-pending",
+              "redriving",
+              "recovered",
+              "redrive-failed"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "list_compaction_quarantine"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "arguments": {
+        "idempotency_key": {
+          "in": "header",
+          "name": "Idempotency-Key"
+        },
+        "quarantine_id": {
+          "in": "path",
+          "name": "id"
+        }
+      },
+      "classification": "state-changing",
+      "compatibility": {
+        "method": "post",
+        "parameters": [
+          {
+            "in": "header",
+            "max_length": 200,
+            "min_length": 1,
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema_type": "string"
+          }
+        ],
+        "path": "/api/compaction/quarantine/{id}/redrive"
+      },
+      "dispatch": "redrive_compaction_quarantine",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "idempotency_key": {
+            "description": "Required caller-supplied value forwarded only in Idempotency-Key. Reuse the same value for explicit retry.",
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          },
+          "quarantine_id": {
+            "description": "Required Compaction-quarantine identity.",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "quarantine_id",
+          "idempotency_key"
+        ],
+        "type": "object"
+      },
+      "name": "redrive_compaction_quarantine"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "arguments": {
+        "workflow_id": {
+          "in": "path",
+          "name": "workflow_id"
+        }
+      },
+      "classification": "state-changing",
+      "compatibility": {
+        "method": "post",
+        "parameters": [],
+        "path": "/api/workflows/{workflow_id}/activate"
+      },
+      "dispatch": "activate_workflow",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "workflow_id": {
+            "description": "Required Workflow identity.",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "workflow_id"
+        ],
+        "type": "object"
+      },
+      "name": "activate_workflow"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "arguments": {
+        "workflow_id": {
+          "in": "path",
+          "name": "workflow_id"
+        }
+      },
+      "classification": "state-changing",
+      "compatibility": {
+        "method": "post",
+        "parameters": [],
+        "path": "/api/workflows/{workflow_id}/deactivate"
+      },
+      "dispatch": "deactivate_workflow",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "workflow_id": {
+            "description": "Required Workflow identity.",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "workflow_id"
+        ],
+        "type": "object"
+      },
+      "name": "deactivate_workflow"
+    }
+  ]
+}

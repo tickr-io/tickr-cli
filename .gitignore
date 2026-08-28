@@ -16,6 +16,7 @@ nix-store/
 !console/src/test/fixtures/routing-var-workflow.json
 !src/conductor/tests/fixtures/terminal_union_instance.json
 !src/conductor/tests/fixtures/secondary_union_instance.json
+!tests/fixtures/mcp_operational_tool_inventory_v1.json
 infra/
 tickrdb/
 todos/

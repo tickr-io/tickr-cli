@@ -38,7 +38,7 @@ class PackageTickrLiteTest(unittest.TestCase):
                 ctx_binary,
                 polyglot_go_binary,
                 polyglot_rust_binary,
-                "0.1.5",
+                "0.1.6-stg.1",
                 "test-target",
                 root / "first",
             )
@@ -48,7 +48,7 @@ class PackageTickrLiteTest(unittest.TestCase):
                 ctx_binary,
                 polyglot_go_binary,
                 polyglot_rust_binary,
-                "0.1.5",
+                "0.1.6-stg.1",
                 "test-target",
                 root / "second",
             )
@@ -60,7 +60,7 @@ class PackageTickrLiteTest(unittest.TestCase):
                 first_checksum.read_text(), f"{digest}  {first.name}\n"
             )
 
-            prefix = "tickr-lite-v0.1.5-test-target"
+            prefix = "tickr-lite-v0.1.6-stg.1-test-target"
             with tarfile.open(first, "r:gz") as archive:
                 members = {member.name: member for member in archive.getmembers()}
 

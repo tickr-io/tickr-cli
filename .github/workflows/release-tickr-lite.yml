@@ -137,16 +137,27 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          version=${GITHUB_REF_NAME#v}
+          release_flags=(--draft)
+          if [[ "$version" == *-* ]]; then
+            release_flags+=(--prerelease)
+          fi
           gh release create "$GITHUB_REF_NAME" artifacts/* \
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
             --generate-notes \
             --title "Tickr $GITHUB_REF_NAME" \
-            --draft
+            "${release_flags[@]}"
       - name: Publish immutable release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          version=${GITHUB_REF_NAME#v}
+          expected_prerelease=false
+          if [[ "$version" == *-* ]]; then
+            expected_prerelease=true
+          fi
+          test "$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isPrerelease --jq .isPrerelease)" = "$expected_prerelease"
           gh release edit "$GITHUB_REF_NAME" \
             --repo "$GITHUB_REPOSITORY" \
             --draft=false
