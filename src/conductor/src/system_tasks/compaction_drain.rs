@@ -1088,6 +1088,8 @@ async fn drain_one(
     let archive_committed_digest = read_stage_value(&staging_store, &archive_commit_key)
         .await?
         .map(|entry| entry.value.to_vec());
+    let stored_seal =
+        read_staged_json::<CompactionSeal>(&staging_store, &seal_key, "Compaction seal").await?;
 
     let scope_snapshot = seal_ctx_scope(repositories, scope_reader, projection)
         .await
@@ -1100,16 +1102,32 @@ async fn drain_one(
     )
     .await?
     {
+        let compaction_seal = match stored_seal {
+            Some(seal) => {
+                if archive_committed_digest
+                    .as_deref()
+                    .is_some_and(|digest| digest != seal.digest.as_bytes())
+                {
+                    bail!("archive-commit evidence does not match the immutable Compaction seal");
+                }
+                if seal.scope_digest != scope_snapshot.digest {
+                    bail!("tickr-ctx scope digest changed after the immutable Compaction seal");
+                }
+                Some(seal)
+            }
+            None if archive_committed_digest.is_some() => {
+                bail!("archive commit has no retained immutable Compaction seal")
+            }
+            None => None,
+        };
         return Ok(AllNatsDrainCompletion {
             workflow_id,
             workflow_instance_id,
             task_instance_ids,
-            compaction_seal: None,
+            compaction_seal,
             applied_patch_keys: compaction_applied_patch_keys(projection),
         });
     }
-    let stored_seal =
-        read_staged_json::<CompactionSeal>(&staging_store, &seal_key, "Compaction seal").await?;
     observe_compaction_boundary(CompactionBoundary::BeforeLogSeal);
     let mut task_log_seals = Vec::with_capacity(task_instance_ids.len());
     let mut missing_log_state = Vec::new();
@@ -2261,7 +2279,8 @@ mod tests {
     use tickr_proto::instance::SnapshotTaskInstance;
 
     use super::*;
-    use crate::relay::{init_relay_tx, stage_compaction};
+    use crate::proto::{RelayDelivery, RelaySettlement, RelaySettlementState};
+    use crate::relay::{init_relay_tx, record_relay_settlement, stage_compaction};
 
     const CHILD_ENV: &str = "TICKR_TEST_COMPACTION_CHILD";
     const NATS_ENV: &str = "TICKR_TEST_COMPACTION_NATS_URL";
@@ -2604,10 +2623,19 @@ mod tests {
             shutdown.clone(),
         ));
         if std::env::var(EXPECT_ACK_ENV).as_deref() != Ok("0") {
-            tokio::time::timeout(Duration::from_secs(20), ack_rx.recv())
+            let delivery_message = tokio::time::timeout(Duration::from_secs(20), ack_rx.recv())
                 .await
                 .map_err(|_| anyhow!("CompactionAck not observed within 20 seconds"))?
                 .ok_or_else(|| anyhow!("CompactionAck channel closed"))?;
+            let delivery = RelayDelivery::decode(delivery_message.payload.as_slice())
+                .context("decode tracked CompactionAck delivery")?;
+            record_relay_settlement(&RelaySettlement {
+                effect_id: delivery.effect_id,
+                source_adapter: delivery.source_adapter,
+                effect_kind: delivery.effect_kind,
+                state: RelaySettlementState::Applied as i32,
+                domain_result: None,
+            })?;
         }
         let js = jetstream::new(nats);
         let mut stream = js.get_stream(STREAM_NAME).await?;
