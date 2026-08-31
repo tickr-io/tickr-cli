@@ -2838,11 +2838,13 @@ mod tests {
         let error = parse_workflow_from_json(json, "default")
             .await
             .expect_err("legacy Loop graph syntax must be rejected");
-        assert!(error.to_string().contains("kind = \"loop\""));
+        assert!(error
+            .to_string()
+            .contains("retired `kind = loop` scheduling edge"));
     }
 
     #[tokio::test]
-    async fn ordinary_predicate_on_loop_edge_is_not_convertible_legacy_shape() {
+    async fn ordinary_predicate_does_not_restore_retired_loop_edge_authority() {
         let json = r#"{
             "command": "AddWorkflow", "slug": "ordinary-loop-predicate",
             "name": "ordinary_loop_predicate",
@@ -2885,13 +2887,10 @@ mod tests {
 
         let err = parse_workflow_from_json(json, "default")
             .await
-            .expect_err("ordinary routing predicates cannot provide legacy ring control");
-        let message = err.to_string();
-        assert!(
-            message.contains("legacy Loop `loop` cannot convert")
-                && message.contains("`loop_control == continue`"),
-            "error names the unconvertible legacy ring rule: {message}"
-        );
+            .expect_err("ordinary routing predicates cannot restore retired Loop authority");
+        assert!(err
+            .to_string()
+            .contains("retired `kind = loop` scheduling edge"));
     }
 
     #[tokio::test]
