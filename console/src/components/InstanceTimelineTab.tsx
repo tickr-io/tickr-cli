@@ -89,7 +89,7 @@ export function InstanceTimelineTab({
         <CardTitle className="text-base">Timeline</CardTitle>
         <CardDescription>
           {loopSelection?.activation
-            ? `Authoritative turn records for ${loopSelection.activation.name} activation ${loopSelection.activation.activation_id}. Parked spans stop at the earliest recorded task transition, activation end, or workflow end.`
+            ? `Task and gate lifecycle rows remain complete; authoritative turn rows add ${loopSelection.activation.name} activation ${loopSelection.activation.activation_id} iteration context. Parked spans stop at the earliest recorded task transition, activation end, or workflow end.`
             : 'One bar per task attempt — width is duration, color is outcome. Gate waits render as their own lanes; a diamond marks a branch cancelled before it ever started.'}
         </CardDescription>
       </CardHeader>

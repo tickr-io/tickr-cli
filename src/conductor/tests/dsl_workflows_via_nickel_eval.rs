@@ -119,6 +119,7 @@ fn every_expected_fixture_is_present_on_disk() {
         "slug_invalid_rejected.ncl",
         "mkloop_single_task.ncl",
         "mkloop_multi_task_ring.ncl",
+        "mkloop_live_tracer.ncl",
         "mkloop_non_head_producer.ncl",
         "chain_serial_spine.ncl",
         "handwired_serial_spine.ncl",
@@ -629,6 +630,49 @@ async fn mkloop_multi_task_evaluates_and_parses_canonical_region() {
     assert!(matches!(
         exit.member.as_ref(),
         Some(wf::loop_member::Member::TaskId(id)) if id == &judge.id
+    ));
+}
+
+#[tokio::test]
+async fn live_tracer_preserves_non_first_workflow_start_entry() {
+    if !nickel_available() {
+        eprintln!("skipping: `nickel` not on PATH");
+        return;
+    }
+    let json = eval("mkloop_live_tracer.ncl").await;
+    let definition = Parser::parse_workflow_from_json(&json, "default")
+        .await
+        .expect("live Loop tracer parses");
+    let region = definition.loop_regions.first().expect("root Loop region");
+    let members = region
+        .members
+        .iter()
+        .map(
+            |member| match member.member.as_ref().expect("member discriminant") {
+                wf::loop_member::Member::TaskId(id) => definition
+                    .tasks
+                    .iter()
+                    .find(|task| task.id == *id)
+                    .expect("member Task")
+                    .name
+                    .as_str(),
+                wf::loop_member::Member::ChildLoopId(_) => panic!("root members are Tasks"),
+            },
+        )
+        .collect::<Vec<_>>();
+    assert_eq!(members, vec!["A", "B", "C"]);
+    let entry = region.entries.first().expect("WorkflowStart entry");
+    assert!(matches!(
+        entry
+            .source
+            .as_ref()
+            .and_then(|source| source.source.as_ref()),
+        Some(wf::loop_entry_source::Source::WorkflowStart(true))
+    ));
+    let b = task_by_name(&definition, "B");
+    assert!(matches!(
+        entry.to.as_ref().and_then(|member| member.member.as_ref()),
+        Some(wf::loop_member::Member::TaskId(id)) if id == &b.id
     ));
 }
 

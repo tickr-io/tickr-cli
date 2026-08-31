@@ -80,4 +80,25 @@ describe('InstanceTaskCards', () => {
     expect(container.querySelectorAll('.taskdef')[0]).toHaveTextContent('2 / 3 attempts');
     expect(container.querySelectorAll('.taskdef')[0]).toHaveTextContent('In progress');
   });
+
+  it('renders Parked from the current Task-instance scalar state', () => {
+    const parkedSnapshot = {
+      ...snapshot,
+      tasks: [task('task-loop', 'loop member')],
+      task_instances: [attempt('task-loop', 0, 'Parked')],
+    };
+
+    const { container } = render(
+      <MemoryRouter>
+        <InstanceTaskCards
+          snapshot={parkedSnapshot}
+          workflowId="workflow"
+          instanceId="instance"
+          onLogs={vi.fn()}
+        />
+      </MemoryRouter>,
+    );
+
+    expect(container.querySelector('.taskdef')).toHaveTextContent('Parked');
+  });
 });

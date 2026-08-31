@@ -34,6 +34,7 @@
           patch = script "tickr-example-patch" ./runtime-patch/patch.sh [ pkgs.coreutils pkgs.curl pkgs.jq ];
           echoPause = script "tickr-example-echo-pause" ./runtime-patch/echo-pause.sh [ pkgs.coreutils ];
           summary = script "tickr-example-summary" ./runtime-patch/summary.sh [ ];
+          loopTracer = script "tickr-loop-tracer" ./loop-tracer.sh [ pkgs.coreutils pkgs.jq ];
           polyglotPython = pkgs.writeShellApplication {
             name = "tickr-polyglot-python";
             runtimeInputs = [ pkgs.python3 ];

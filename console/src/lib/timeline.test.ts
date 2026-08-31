@@ -1,7 +1,12 @@
 import { describe, it, expect } from 'vitest';
 import { buildTimelineModel } from './timeline';
 import { STATE_TOKEN, normalizeState } from '@/api/normalize';
-import type { InstanceSnapshot, SnapshotTaskInstance } from '@/api/client';
+import type {
+  InstanceSnapshot,
+  LoopActivationSummary,
+  LoopTurnRecord,
+  SnapshotTaskInstance,
+} from '@/api/client';
 
 const T0 = Date.parse('2026-06-12T10:00:00Z');
 const iso = (offsetSec: number) => new Date(T0 + offsetSec * 1000).toISOString();
@@ -138,6 +143,53 @@ describe('buildTimelineModel', () => {
     expect(lane!.start).toBe(T0 + 60_000);
     expect(lane!.end).toBe(T0 + 68_000);
     expect(lane!.outcome).toBe('Satisfied');
+  });
+
+  it('adds selected turn rows without replacing task, Gate, or cancellation lanes', () => {
+    const activation: LoopActivationSummary = {
+      loop_id: 'loop-1',
+      name: 'loop-1',
+      activation_id: 'activation-1',
+      parent_activation_id: null,
+      replaces_activation_id: null,
+      replaced_by_activation_id: null,
+      entry_member_id: 't-extract',
+      current_member_id: 't-extract',
+      iteration: 2,
+      max_iterations: 5,
+      state: 'Succeeded',
+      failure_reason: null,
+      terminal_provenance: 'Done',
+      current_child_activation_id: null,
+      started_at: iso(1),
+      ended_at: iso(90),
+    };
+    const selectedTurn: LoopTurnRecord = {
+      turn_id: 'turn-1',
+      completion_id: 'completion-1',
+      loop_id: activation.loop_id,
+      activation_id: activation.activation_id,
+      parent_activation_id: null,
+      iteration: 1,
+      member_id: 't-extract',
+      member_kind: 'task',
+      task_instance_id: 'ti2',
+      attempt: 1,
+      started_at: iso(35),
+      ended_at: iso(60),
+      outcome: 'Completed',
+      emitted_control: 'Done',
+    };
+
+    const model = buildTimelineModel(fixture(), now, {
+      activation,
+      turns: [selectedTurn],
+    });
+
+    expect(model.rows.some((row) => row.key === 'loop-turn:turn-1')).toBe(true);
+    expect(model.rows.some((row) => row.kind === 'task')).toBe(true);
+    expect(model.rows.some((row) => row.kind === 'gate')).toBe(true);
+    expect(model.rows.some((row) => row.kind === 'cancelled')).toBe(true);
   });
 
   it('places cascade-cancelled never-minted tasks at their grounding time', () => {

@@ -3,7 +3,7 @@ import { act, render, fireEvent, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import { InstanceGraphTab } from './InstanceGraphTab';
-import type { InstanceSnapshot } from '@/api/client';
+import type { InstanceSnapshot, LoopActivationSummary } from '@/api/client';
 
 // The tab navigates on node activation, so every render needs a router context.
 const renderTab = (snapshot: InstanceSnapshot) =>
@@ -976,6 +976,85 @@ describe('InstanceGraphTab', () => {
       routing_variables: {},
     } as unknown as InstanceSnapshot;
   }
+
+  it('keeps live scalar Task state authoritative over a completed prior turn', () => {
+    const snapshot = loopFixture('Parked');
+    const active: LoopActivationSummary = {
+      loop_id: 'R1',
+      name: 'R1',
+      activation_id: 'activation-current',
+      parent_activation_id: null,
+      replaces_activation_id: null,
+      replaced_by_activation_id: null,
+      entry_member_id: 'L1',
+      current_member_id: 'L1',
+      iteration: 2,
+      max_iterations: 5,
+      state: 'Running',
+      failure_reason: null,
+      terminal_provenance: null,
+      current_child_activation_id: null,
+      started_at: '2026-07-06T10:00:00Z',
+      ended_at: null,
+    };
+    const loopHistory = {
+      definitions: [
+        {
+          loop_id: 'R1',
+          name: 'R1',
+          parent_loop_id: null,
+          entries: [],
+          legacy_control_task_id: '',
+          max_iterations: 5,
+          members: [{ member: { TaskId: 'L1' } }, { member: { TaskId: 'L2' } }],
+        },
+      ],
+      activations: [active],
+      turns: [
+        {
+          turn_id: 'turn-1',
+          completion_id: 'completion-1',
+          loop_id: 'R1',
+          activation_id: active.activation_id,
+          parent_activation_id: null,
+          iteration: 1,
+          member_id: 'L1',
+          member_kind: 'task',
+          task_instance_id: 'ti-l1',
+          attempt: 0,
+          started_at: '2026-07-06T10:00:00Z',
+          ended_at: '2026-07-06T10:00:30Z',
+          outcome: 'Completed',
+          emitted_control: 'Continue',
+        },
+      ],
+      ignored_events: [],
+      command_outcomes: [],
+      activations_truncated: false,
+      records_truncated: false,
+    } as NonNullable<InstanceSnapshot['loop_history']>;
+    snapshot.loop_history = loopHistory;
+
+    const { container } = render(
+      <InstanceGraphTab
+        snapshot={snapshot}
+        loopHistory={loopHistory}
+        loopSelection={{
+          mode: 'follow-current',
+          selected: active,
+          lineage: [active],
+          invalidRequested: false,
+          needsMoreHistory: false,
+        }}
+      />,
+      { wrapper: MemoryRouter },
+    );
+
+    expect(container.querySelector('[data-task="L1"]')).toHaveAttribute(
+      'data-state',
+      'parked',
+    );
+  });
 
   it('paints one current segment and operates the complete live Loop lane', () => {
     const { container } = renderTab(loopFixture());

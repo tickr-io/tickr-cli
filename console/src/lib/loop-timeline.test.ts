@@ -131,13 +131,14 @@ describe('selected Loop activation timeline', () => {
       turns: [selectedTurn, otherActivationTurn],
     });
 
-    expect(model.rows).toHaveLength(1);
-    expect(model.rows[0].key).toBe('loop-turn:turn-a');
-    expect(model.rows[0].segments).toEqual([
+    expect(model.rows).toHaveLength(2);
+    expect(model.rows.some((row) => row.key === `task:${task.id}`)).toBe(true);
+    const turnRow = model.rows.find((row) => row.key === 'loop-turn:turn-a');
+    expect(turnRow?.segments).toEqual([
       expect.objectContaining({ state: 'Running', start: T0 + 2_000, end: T0 + 10_000 }),
       expect.objectContaining({ state: 'Parked', start: T0 + 10_000, end: T0 + 20_000 }),
     ]);
-    expect(model.rows[0].end).toBe(T0 + 20_000);
+    expect(turnRow?.end).toBe(T0 + 20_000);
     expect(model.max).toBe(T0 + 20_000);
   });
 
@@ -152,10 +153,11 @@ describe('selected Loop activation timeline', () => {
       turns: [turn('turn-b', task.id, iso(5), iso(12))],
     });
 
-    expect(model.rows[0].segments?.at(-1)).toEqual(
+    const turnRow = model.rows.find((row) => row.key === 'loop-turn:turn-b');
+    expect(turnRow?.segments?.at(-1)).toEqual(
       expect.objectContaining({ state: 'Parked', end: T0 + 30_000 }),
     );
-    expect(model.rows[0].end).toBe(T0 + 30_000);
+    expect(turnRow?.end).toBe(T0 + 30_000);
   });
 
   it('uses workflow terminal time when activation and task closing history are absent', () => {
@@ -169,7 +171,8 @@ describe('selected Loop activation timeline', () => {
       turns: [turn('turn-c', task.id, iso(6), iso(15))],
     });
 
-    expect(model.rows[0].segments?.at(-1)).toEqual(
+    const turnRow = model.rows.find((row) => row.key === 'loop-turn:turn-c');
+    expect(turnRow?.segments?.at(-1)).toEqual(
       expect.objectContaining({ state: 'Parked', end: T0 + 40_000 }),
     );
     expect(model.max).toBe(T0 + 40_000);

@@ -304,12 +304,10 @@ function gateLane(gate: GateView, edgeId: string, index: number): TimelineRow | 
   };
 }
 
-export function buildTimelineModel(
+function buildTransitionTimelineModel(
   snapshot: InstanceSnapshot,
   nowMs: number,
-  loopSelection?: LoopTimelineSelection,
 ): TimelineModel {
-  if (loopSelection) return buildLoopTimelineModel(snapshot, nowMs, loopSelection);
   const rows: TimelineRow[] = [];
 
   // One row per task attempt — retries are separate task instances, so they
@@ -376,4 +374,30 @@ export function buildTimelineModel(
   const min = Math.min(...rows.map((r) => r.start));
   const max = Math.max(...rows.map((r) => r.end ?? nowMs), min);
   return { rows, min, max };
+}
+
+export function buildTimelineModel(
+  snapshot: InstanceSnapshot,
+  nowMs: number,
+  loopSelection?: LoopTimelineSelection,
+): TimelineModel {
+  const lifecycle = buildTransitionTimelineModel(snapshot, nowMs);
+  if (!loopSelection) return lifecycle;
+
+  const turns = buildLoopTimelineModel(snapshot, nowMs, loopSelection);
+  if (turns.rows.length === 0) return lifecycle;
+  if (lifecycle.rows.length === 0) return turns;
+
+  const rows = [...lifecycle.rows, ...turns.rows].sort(
+    (left, right) =>
+      left.start - right.start ||
+      left.label.localeCompare(right.label) ||
+      (left.attempt ?? 0) - (right.attempt ?? 0) ||
+      left.key.localeCompare(right.key),
+  );
+  return {
+    rows,
+    min: Math.min(lifecycle.min, turns.min),
+    max: Math.max(lifecycle.max, turns.max),
+  };
 }

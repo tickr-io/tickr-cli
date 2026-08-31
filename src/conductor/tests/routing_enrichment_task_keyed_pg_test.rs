@@ -380,13 +380,32 @@ async fn publish_completed_event(
     run_id: Uuid,
     task_instance_id: Uuid,
 ) {
+    publish_completed_event_with_context(
+        nats,
+        task_id,
+        workflow_id,
+        run_id,
+        task_instance_id,
+        None,
+    )
+    .await;
+}
+
+async fn publish_completed_event_with_context(
+    nats: &async_nats::Client,
+    task_id: Uuid,
+    workflow_id: Uuid,
+    run_id: Uuid,
+    task_instance_id: Uuid,
+    loop_execution_context: Option<tc::LoopExecutionContext>,
+) {
     let event = tc::TaskEvent {
         task_instance_id: task_instance_id.to_string(),
         task_id: task_id.to_string(),
         workflow_instance_id: run_id.to_string(),
         workflow_id: workflow_id.to_string(),
         executor_id: Some(Uuid::new_v4().to_string()),
-        loop_execution_context: None,
+        loop_execution_context,
         kind: Some(tc::task_event::Kind::Completed(tc::task_event::Completed {
             routing_variables: HashMap::new(),
             self_patch: None,
@@ -549,6 +568,13 @@ async fn typed_loop_command_reaches_completed_event() {
         loop_id: Uuid::new_v4().to_string(),
         expected_activation_id: Uuid::new_v4().to_string(),
     };
+    let execution_context = tc::LoopExecutionContext {
+        loop_id: command.loop_id.clone(),
+        activation_id: command.expected_activation_id.clone(),
+        iteration: 2,
+        turn_id: Uuid::new_v4().to_string(),
+        execution_id: Uuid::new_v4().to_string(),
+    };
     let output_name = tickr_proto::coord::loop_control_output_name(&task_instance_id.to_string());
     seed_ctx_output_typed(
         &nats,
@@ -559,8 +585,17 @@ async fn typed_loop_command_reaches_completed_event() {
         serde_json::to_value(&command).unwrap(),
     )
     .await;
+    seed_ctx_output(&nats, run_id, task_instance_id, "loop_control", "fail").await;
     precreate_fast_consumer(&nats).await;
-    publish_completed_event(&nats, task_id, wf_id(&workflow), run_id, task_instance_id).await;
+    publish_completed_event_with_context(
+        &nats,
+        task_id,
+        wf_id(&workflow),
+        run_id,
+        task_instance_id,
+        Some(execution_context.clone()),
+    )
+    .await;
 
     let (mut rx, token, handle) = spawn_drain(nats.clone(), Arc::clone(&pool));
     let message = tokio::time::timeout(Duration::from_secs(15), rx.recv())
@@ -571,9 +606,15 @@ async fn typed_loop_command_reaches_completed_event() {
     let delivery = RelayDelivery::decode(message.payload.as_slice()).expect("decode RelayDelivery");
     assert_eq!(delivery.effect_kind, EntityType::TaskEvent as i32);
     let event = tc::TaskEvent::decode(delivery.payload.as_slice()).expect("decode TaskEvent");
+    assert_eq!(event.loop_execution_context, Some(execution_context));
     match event.kind {
         Some(tc::task_event::Kind::Completed(completed)) => {
             assert_eq!(completed.loop_control, Some(command));
+            assert_eq!(
+                routing_string(completed.routing_variables.get("loop_control")),
+                Some("fail"),
+                "the declared workflow-global variable remains ordinary routing data",
+            );
         }
         other => panic!("expected Completed with typed Loop control, got {other:?}"),
     }

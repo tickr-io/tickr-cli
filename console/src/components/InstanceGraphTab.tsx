@@ -101,8 +101,9 @@ function fmtClock(iso: string | undefined): string {
 function projectLoopTaskLifecycle(
   base: TaskLifecyclePaint,
   projection: LoopTaskActivationPaint | undefined,
+  historical: boolean,
 ): TaskLifecyclePaint {
-  if (!projection || projection.mode === 'active') return base;
+  if (!projection || !historical || projection.mode === 'active') return base;
 
   if (projection.mode === 'turn' && projection.turn) {
     const endedAt = Date.parse(projection.turn.ended_at);
@@ -452,12 +453,14 @@ export function InstanceGraphTab({
             projectLoopTaskLifecycle(
               base,
               activationProjection.tasks.get(task.id),
+              activationProjection.historical,
             ),
           ];
         }),
       ),
     [
       activationProjection.tasks,
+      activationProjection.historical,
       model.historical,
       model.tasks,
       now,
