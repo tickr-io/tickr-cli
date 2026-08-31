@@ -87,9 +87,17 @@ fn control_plane_effect_identity(
     match effect_kind {
         EntityType::TaskQueueItem => {
             let effect = tc::TaskDispatch::decode(payload)?;
-            let id = Uuid::parse_str(&effect.task_instance_id)
+            let task_instance_id = Uuid::parse_str(&effect.task_instance_id)
                 .context("Task dispatch carries malformed Task-instance identity")?;
-            Ok((TASK_DISPATCH_SOURCE_ADAPTER, format!("task-dispatch:{id}")))
+            let effect_id = match effect.loop_execution_context {
+                Some(context) => {
+                    let execution_id = Uuid::parse_str(&context.execution_id)
+                        .context("Loop Task dispatch carries malformed execution identity")?;
+                    format!("task-dispatch:{task_instance_id}:{execution_id}")
+                }
+                None => format!("task-dispatch:{task_instance_id}"),
+            };
+            Ok((TASK_DISPATCH_SOURCE_ADAPTER, effect_id))
         }
         EntityType::CancelTask => {
             let effect = tc::CancelTaskRequest::decode(payload)?;
@@ -154,6 +162,41 @@ fn control_plane_effect_identity(
             ))
         }
         _ => anyhow::bail!("entity kind has no Control-plane source adapter"),
+    }
+}
+
+#[cfg(test)]
+mod control_plane_effect_identity_tests {
+    use super::*;
+
+    #[test]
+    fn task_dispatch_identity_matches_ordinary_and_loop_execution_effects() {
+        let task_instance_id = Uuid::new_v4();
+        let mut dispatch = tc::TaskDispatch {
+            task_instance_id: task_instance_id.to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            control_plane_effect_identity(EntityType::TaskQueueItem, &dispatch.encode_to_vec())
+                .unwrap()
+                .1,
+            format!("task-dispatch:{task_instance_id}")
+        );
+
+        let execution_id = Uuid::new_v4();
+        dispatch.loop_execution_context = Some(tc::LoopExecutionContext {
+            loop_id: Uuid::new_v4().to_string(),
+            activation_id: Uuid::new_v4().to_string(),
+            iteration: 2,
+            turn_id: Uuid::new_v4().to_string(),
+            execution_id: execution_id.to_string(),
+        });
+        assert_eq!(
+            control_plane_effect_identity(EntityType::TaskQueueItem, &dispatch.encode_to_vec())
+                .unwrap()
+                .1,
+            format!("task-dispatch:{task_instance_id}:{execution_id}")
+        );
     }
 }
 
