@@ -17,11 +17,15 @@ package tickr.task;
 
 import "workflow-definition.proto";
 // Coordinate fencing for one Loop-owned task execution turn. Omitted only
-// for tasks dispatched outside a canonical Loop region.
+// for tasks dispatched outside a canonical Loop region. `turn_id` identifies
+// the reusable Task's logical turn; `execution_id` fences one concrete dispatch
+// attempt within that turn.
 message LoopExecutionContext {
   string loop_id = 1;
   string activation_id = 2;
   uint32 iteration = 3;
+  string turn_id = 4;
+  string execution_id = 5;
 }
 
 // Same-workflow active Loop target captured when a task was dispatched.

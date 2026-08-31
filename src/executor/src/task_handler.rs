@@ -131,6 +131,8 @@ pub fn build_task_environment(
             loop_id: context.loop_id.to_string(),
             activation_id: context.activation_id.to_string(),
             iteration: context.iteration.get(),
+            turn_id: context.turn_id.to_string(),
+            execution_id: context.execution_id.to_string(),
         };
         env.insert(
             LOOP_EXECUTION_CONTEXT_ENV.to_owned(),
@@ -1893,6 +1895,8 @@ mod tests {
             loop_id: Uuid::new_v4(),
             activation_id: Uuid::new_v4(),
             iteration: std::num::NonZeroU32::new(2).unwrap(),
+            turn_id: Uuid::new_v4(),
+            execution_id: Uuid::new_v4(),
         };
         task.loop_execution_context = Some(context);
         task.active_loop_targets = vec![crate::wire::ActiveLoopTarget {

@@ -16,19 +16,25 @@ let other_second = t "other_second" in
 let depth_4 = tickr.mkLoop {
   name = "depth-4",
   tasks = [ depth_4_task ],
-  entries = [ { from = depth_3_task, to = depth_4_task } ],
+  entries = [ { source = { kind = "parent-selection" }, to = depth_4_task } ],
   maxIterations = 4,
 } in
 let depth_3 = tickr.mkLoop {
   name = "depth-3",
   tasks = [ depth_3_task, depth_4 ],
-  entries = [ { from = inner_task, to = depth_3_task } ],
+  entries = [
+    { source = { kind = "parent-selection" }, to = depth_3_task },
+    { source = { kind = "task", task = inner_task }, to = depth_4 },
+  ],
   maxIterations = 3,
 } in
 let inner = tickr.mkLoop {
   name = "inner",
   tasks = [ inner_task, depth_3 ],
-  entries = [ { from = outer_head, to = inner_task } ],
+  entries = [
+    { source = { kind = "parent-selection" }, to = inner_task },
+    { source = { kind = "task", task = outer_head }, to = depth_3 },
+  ],
   maxIterations = 2,
   exitTo = outer_after,
   exhaustedTo = outer_after,
@@ -36,14 +42,15 @@ let inner = tickr.mkLoop {
 let outer = tickr.mkLoop {
   name = "outer",
   tasks = [ outer_head, inner, outer_after ],
-  entries = [ { from = source_a, to = outer_head } ],
+  entries = [ { source = { kind = "task", task = source_a }, to = outer_head } ],
   maxIterations = 8,
   exitTo = publish_a,
 } in
 let other = tickr.mkLoop {
   name = "other",
   tasks = [ other_first, other_second ],
-  entries = [ { from = source_b, to = other_first } ],
+  entries = [ { source = { kind = "task", task = source_b }, to = other_first } ],
+  maxIterations = 6,
   exitTo = publish_b,
 } in
 tickr.mkWorkflow {

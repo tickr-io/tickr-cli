@@ -33,6 +33,10 @@ pub struct ParsedTask {
     /// omitted) preserves today's behaviour for tasks that don't opt in.
     #[serde(default)]
     pub timeout: Option<String>,
+    /// Rejected compatibility marker retained for targeted hand-shaped JSON
+    /// diagnostics.
+    #[serde(default, rename = "loop_participant", alias = "loopParticipant")]
+    pub legacy_loop_participant: Option<bool>,
 }
 
 /// JSON-shape mirror of `mkSignalEmit` and `mkSignalEmitOnFailure`.
@@ -215,20 +219,24 @@ pub struct ParsedTaskGroup {
     pub loop_members: Vec<ParsedLoopMember>,
     #[serde(default)]
     pub entries: Vec<ParsedLoopEntry>,
-    /// Effective iteration cap. The DSL exports `10` when omitted; the parser
-    /// also supplies that default for absent-field compatibility.
+    /// Explicit positive iteration cap. Kept optional in the JSON mirror so
+    /// hand-shaped documents receive a targeted registration diagnostic.
     #[serde(default)]
     pub max_iterations: Option<serde_json::Number>,
     #[serde(default)]
     pub exit_to: Option<String>,
     #[serde(default)]
     pub exhausted_to: Option<String>,
-    /// Accepted compatibility fields. Diagnostics-only except for the
-    /// resolved legacy producer identity retained on the definition wire.
-    #[serde(default, alias = "producer")]
-    pub legacy_producer: Option<String>,
-    #[serde(default)]
-    pub legacy_exit_from: Vec<String>,
+    /// Rejected compatibility fields retained only to produce targeted parser
+    /// diagnostics for hand-shaped JSON that bypasses the Core DSL.
+    #[serde(default, rename = "task")]
+    pub legacy_task: Option<serde_json::Value>,
+    #[serde(default, rename = "entryFrom", alias = "entry_from")]
+    pub legacy_entry_from: Option<serde_json::Value>,
+    #[serde(default, rename = "producer")]
+    pub legacy_producer: Option<serde_json::Value>,
+    #[serde(default, rename = "exitFrom", alias = "exit_from")]
+    pub legacy_exit_from: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -240,11 +248,19 @@ pub enum ParsedLoopMember {
 
 #[derive(Deserialize, Debug, Clone)]
 pub struct ParsedLoopEntry {
-    pub from: String,
+    pub source: ParsedLoopEntrySource,
     pub to: String,
     /// Authored source order is authoritative; this projected value is checked
     /// against it so hand-shaped JSON cannot forge an ordinal.
     pub ordinal: u32,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum ParsedLoopEntrySource {
+    WorkflowStart,
+    Task { task: String },
+    ParentSelection,
 }
 
 #[derive(Deserialize, Debug, Clone)]

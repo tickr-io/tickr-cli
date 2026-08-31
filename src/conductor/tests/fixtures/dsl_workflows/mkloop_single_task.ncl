@@ -1,6 +1,5 @@
-# One canonical Loop region authored with the historical single-member
-# `task` alias. It carries an explicit finite limit and emits no legacy
-# `loop_control` declaration, predicate gate, or Loop scheduling self-edge.
+# One canonical root Loop with an explicit WorkflowStart entry, finite limit,
+# and no routing declaration, predicate gate, or scheduling self-edge.
 let utils = import "lib.ncl" in
 let poll = utils.mkTask {
   name = "poll",
@@ -13,5 +12,10 @@ utils.mkWorkflow {
   name = "poll_loop",
   args = [],
   outputs = [],
-  tasks = [ utils.mkLoop { name = "poll-loop-group", task = poll, maxIterations = 5 } ],
+  tasks = [ utils.mkLoop {
+    name = "poll-loop-group",
+    tasks = [ poll ],
+    entries = [ { source = { kind = "workflow-start" }, to = poll } ],
+    maxIterations = 5,
+  } ],
 }

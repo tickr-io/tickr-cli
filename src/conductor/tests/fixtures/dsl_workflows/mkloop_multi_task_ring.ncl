@@ -27,7 +27,13 @@ utils.mkWorkflow {
   args = [],
   outputs = [],
   tasks = [
-    utils.mkLoop { name = "debate-body", tasks = [ griller, grilly ], exitTo = judge },
+    utils.mkLoop {
+      name = "debate-body",
+      tasks = [ griller, grilly ],
+      entries = [ { source = { kind = "workflow-start" }, to = grilly } ],
+      maxIterations = 10,
+      exitTo = judge,
+    },
     utils.mkTaskGroup { name = "verdict", args = [], outputs = [], tasks = [ judge ] },
   ],
 }

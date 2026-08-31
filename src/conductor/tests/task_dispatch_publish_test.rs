@@ -132,6 +132,8 @@ async fn delivered_is_staged_only_after_the_dispatch_publish_acknowledgement() {
         loop_id: Uuid::new_v4().to_string(),
         activation_id: Uuid::new_v4().to_string(),
         iteration: 2,
+        turn_id: Uuid::new_v4().to_string(),
+        execution_id: Uuid::new_v4().to_string(),
     };
     let payload = encode_dispatch(
         task_instance_id,

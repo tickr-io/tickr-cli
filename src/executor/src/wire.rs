@@ -21,6 +21,8 @@ pub struct LoopExecutionContext {
     pub loop_id: Uuid,
     pub activation_id: Uuid,
     pub iteration: NonZeroU32,
+    pub turn_id: Uuid,
+    pub execution_id: Uuid,
 }
 
 /// Active same-workflow Loop captured when the task was dispatched.
@@ -38,6 +40,8 @@ pub(crate) fn execution_context_to_proto(
         loop_id: context.loop_id.to_string(),
         activation_id: context.activation_id.to_string(),
         iteration: context.iteration.get(),
+        turn_id: context.turn_id.to_string(),
+        execution_id: context.execution_id.to_string(),
     }
 }
 
@@ -50,6 +54,8 @@ pub(crate) fn execution_context_from_proto(
         activation_id: parse_uuid(&context.activation_id, &format!("{field} activation_id"))?,
         iteration: NonZeroU32::new(context.iteration)
             .ok_or_else(|| anyhow!("{field} iteration must be positive"))?,
+        turn_id: parse_uuid(&context.turn_id, &format!("{field} turn_id"))?,
+        execution_id: parse_uuid(&context.execution_id, &format!("{field} execution_id"))?,
     })
 }
 
@@ -447,6 +453,8 @@ mod tests {
             loop_id: Uuid::new_v4().to_string(),
             activation_id: Uuid::new_v4().to_string(),
             iteration: 1,
+            turn_id: Uuid::new_v4().to_string(),
+            execution_id: Uuid::new_v4().to_string(),
         };
         let dispatch = |capability| tc::TaskDispatch {
             task_instance_id: Uuid::new_v4().to_string(),
@@ -493,6 +501,8 @@ mod tests {
             loop_id: Uuid::new_v4(),
             activation_id: Uuid::new_v4(),
             iteration: NonZeroU32::new(4).unwrap(),
+            turn_id: Uuid::new_v4(),
+            execution_id: Uuid::new_v4(),
         };
         let task = DispatchedTask {
             task_instance_id: Uuid::new_v4(),

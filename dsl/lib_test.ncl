@@ -38,8 +38,18 @@ let sig = mkSignal { name = "s" } in
 [
   check (std.is_record a),
   check (std.is_record (mkTaskGroup { name = "g", args = [], tasks = [ a, b ] })),
-  check (std.is_record (mkLoop { name = "lp", task = a })),
-  check (std.is_record (mkLoop { name = "ring", tasks = [ a, b ] })),
+  check (std.is_record (mkLoop {
+    name = "lp",
+    tasks = [ a ],
+    entries = [ { source = { kind = "workflow-start" }, to = a } ],
+    maxIterations = 1,
+  })),
+  check (std.is_record (mkLoop {
+    name = "ring",
+    tasks = [ a, b ],
+    entries = [ { source = { kind = "workflow-start" }, to = b } ],
+    maxIterations = 2,
+  })),
   check (std.is_record (mkInsert { anchor = "AB12", task = a })),
   check (std.is_record (mkChain { anchor = "AB12", steps = [ { handle = "a", task = a } ] })),
   # The bare-verb `chain` authoring combinator, distinct from the patch-verb

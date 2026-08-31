@@ -535,11 +535,17 @@ async fn mkloop_single_task_evaluates_and_parses_canonical_region() {
         poll.direct_loop_id.as_deref(),
         Some(region.loop_id.as_str())
     );
-    assert!(!poll.loop_participant);
     assert!(poll
         .routing_vars
         .iter()
         .all(|var| var.name != "loop_control"));
+    assert!(matches!(
+        region.entries[0]
+            .source
+            .as_ref()
+            .and_then(|source| source.source.as_ref()),
+        Some(wf::loop_entry_source::Source::WorkflowStart(true))
+    ));
     let graph = definition.task_graph.as_ref().expect("definition graph");
     assert!(graph
         .edges
@@ -556,9 +562,9 @@ async fn mkloop_single_task_evaluates_and_parses_canonical_region() {
         )));
 }
 
-/// Multi-task `mkLoop` preserves authored direct-member order, defaults the
-/// finite limit to ten, and projects an ordinary successful continuation
-/// without synthesizing the retired SCC/routing-control spine.
+/// Multi-task `mkLoop` preserves authored direct-member order, its explicit
+/// finite limit, and an ordinary successful continuation without synthesizing
+/// the retired SCC/routing-control spine.
 #[tokio::test]
 async fn mkloop_multi_task_evaluates_and_parses_canonical_region() {
     if !nickel_available() {
@@ -673,51 +679,46 @@ async fn two_disjoint_loops_lower_into_one_connected_boundary_graph() {
     );
 }
 
-/// The deprecated `producer` field remains accepted and retained as a legacy
-/// identity diagnostic, but it declares no routing variable and grants no
-/// canonical control or teardown authority.
+/// Removed Loop constructor fields fail at the authoring boundary.
 #[tokio::test]
-async fn mkloop_legacy_producer_is_diagnostic_only() {
+async fn mkloop_legacy_producer_is_rejected() {
     if !nickel_available() {
         eprintln!("skipping: `nickel` not on PATH");
         return;
     }
-    let json = eval("mkloop_non_head_producer.ncl").await;
-    let value: serde_json::Value = serde_json::from_str(&json).expect("mkLoop JSON parses");
-    let group = &value["tasks"][0];
-    assert_eq!(group["legacy_producer"].as_str(), Some("decide"));
-    assert_eq!(group["edges"].as_array().map(Vec::len), Some(0));
-    assert!(group["tasks"]
-        .as_array()
-        .expect("flattened tasks")
-        .iter()
-        .all(|task| task["routing_vars"].is_null()));
+    let message = eval_err("mkloop_non_head_producer.ncl").await;
+    assert!(message.contains("producer"));
+    assert!(message.contains("no longer supported"));
+}
 
-    let definition = Parser::parse_workflow_from_json(&json, "default")
-        .await
-        .expect("deprecated producer remains parse-compatible");
-    let region = definition.loop_regions.first().expect("Loop region");
-    let inspect = task_by_name(&definition, "inspect");
-    let decide = task_by_name(&definition, "decide");
-    let finalize = task_by_name(&definition, "finalize");
-    assert_eq!(
-        region.legacy_control_task_id.as_deref(),
-        Some(decide.id.as_str())
-    );
-    assert_eq!(
-        inspect.direct_loop_id.as_deref(),
-        Some(region.loop_id.as_str())
-    );
-    assert_eq!(
-        decide.direct_loop_id.as_deref(),
-        Some(region.loop_id.as_str())
-    );
-    assert!(finalize.direct_loop_id.is_none());
-    assert!(!inspect.loop_participant && !decide.loop_participant);
-    assert!(task_graph(&definition)
-        .edges
-        .iter()
-        .all(|edge| edge.kind != wf::EdgeKind::Loop as i32));
+#[tokio::test]
+async fn mkloop_removed_fields_and_required_inputs_reject_in_nickel() {
+    if !nickel_available() {
+        eprintln!("skipping: `nickel` not on PATH");
+        return;
+    }
+    for (fixture, expected) in [
+        ("mkloop_legacy_task_rejected.ncl", "task"),
+        ("mkloop_legacy_entry_from_rejected.ncl", "entryFrom"),
+        ("mkloop_legacy_exit_from_rejected.ncl", "exitFrom"),
+        ("mkloop_missing_entries_rejected.ncl", "entries"),
+        (
+            "mkloop_missing_max_iterations_rejected.ncl",
+            "maxIterations",
+        ),
+        ("mkloop_empty_entries_rejected.ncl", "entries"),
+        ("mkloop_empty_tasks_rejected.ncl", "tasks"),
+        (
+            "mkloop_nonpositive_max_iterations_rejected.ncl",
+            "must be positive",
+        ),
+    ] {
+        let message = eval_err(fixture).await;
+        assert!(
+            message.contains(expected),
+            "`{fixture}` diagnostic must contain `{expected}`: {message}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -773,7 +774,7 @@ async fn mkloop_disjoint_depth_four_regions_survive_nickel_and_parser() {
             .find(|region| region.name == "other")
             .expect("disjoint region")
             .max_iterations,
-        10
+        6
     );
 }
 

@@ -201,7 +201,6 @@ fn project_task(task: &wf::TaskDefinition, loop_labels: &HashMap<String, String>
         "routing_vars": serde_json::to_value(&task.routing_vars).unwrap_or(Value::Null),
         "emits": serde_json::to_value(&task.emits).unwrap_or(Value::Null),
         "timeout_secs": task.timeout_secs,
-        "loop_participant": task.loop_participant,
         "direct_loop": direct_loop,
     })
 }
@@ -228,6 +227,28 @@ fn project_loop_member(
     }
 }
 
+fn project_loop_entry_source(
+    source: Option<&wf::LoopEntrySource>,
+    task_labels: &HashMap<String, String>,
+) -> Value {
+    match source.and_then(|source| source.source.as_ref()) {
+        Some(wf::loop_entry_source::Source::WorkflowStart(_)) => {
+            json!({ "kind": "workflow-start" })
+        }
+        Some(wf::loop_entry_source::Source::TaskId(id)) => json!({
+            "kind": "task",
+            "task": task_labels
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| "\u{0}unknown-task".to_string())
+        }),
+        Some(wf::loop_entry_source::Source::ParentSelection(_)) => {
+            json!({ "kind": "parent-selection" })
+        }
+        None => Value::Null,
+    }
+}
+
 fn project_loop_region(
     region: &wf::LoopRegionDefinition,
     task_labels: &HashMap<String, String>,
@@ -249,21 +270,12 @@ fn project_loop_region(
         .iter()
         .map(|entry| {
             json!({
-                "from": task_labels
-                    .get(&entry.from_task_id)
-                    .cloned()
-                    .unwrap_or_else(|| "\u{0}unknown-task".to_string()),
+                "source": project_loop_entry_source(entry.source.as_ref(), task_labels),
                 "to": project_loop_member(entry.to.as_ref(), task_labels, loop_labels),
                 "ordinal": entry.ordinal,
             })
         })
         .collect();
-    let legacy_producer = region.legacy_control_task_id.as_deref().map(|id| {
-        task_labels
-            .get(id)
-            .cloned()
-            .unwrap_or_else(|| "\u{0}unknown-task".to_string())
-    });
 
     json!({
         "name": region.name,
@@ -277,7 +289,6 @@ fn project_loop_region(
             task_labels,
             loop_labels,
         ),
-        "legacy_producer": legacy_producer,
     })
 }
 
@@ -428,7 +439,6 @@ mod tests {
                     max_iterations,
                     exit_to: None,
                     exhausted_to: None,
-                    legacy_control_task_id: None,
                 }],
                 ..Default::default()
             }

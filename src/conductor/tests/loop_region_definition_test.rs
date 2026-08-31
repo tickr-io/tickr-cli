@@ -40,6 +40,36 @@ fn region(
     exit_to: Option<&str>,
     exhausted_to: Option<&str>,
 ) -> Value {
+    let entry_values = if entries.is_empty() {
+        members
+            .first()
+            .and_then(|member| {
+                member
+                    .get("task")
+                    .or_else(|| member.get("region").and_then(|region| region.get("name")))
+            })
+            .map(|target| {
+                vec![json!({
+                    "source": { "kind": "workflow-start" },
+                    "to": target,
+                    "ordinal": 0,
+                })]
+            })
+            .unwrap_or_default()
+    } else {
+        entries
+            .iter()
+            .enumerate()
+            .map(|(ordinal, (from, to))| {
+                let source = match *from {
+                    "$start" => json!({ "kind": "workflow-start" }),
+                    "$parent" => json!({ "kind": "parent-selection" }),
+                    task => json!({ "kind": "task", "task": task }),
+                };
+                json!({ "source": source, "to": to, "ordinal": ordinal })
+            })
+            .collect::<Vec<_>>()
+    };
     let mut value = json!({
         "kind": "loop-region",
         "name": name,
@@ -48,15 +78,7 @@ fn region(
         "tasks": leaf_tasks.iter().map(|name| task(name)).collect::<Vec<_>>(),
         "edges": [],
         "loop_members": members,
-        "entries": entries
-            .iter()
-            .enumerate()
-            .map(|(ordinal, (from, to))| json!({
-                "from": from,
-                "to": to,
-                "ordinal": ordinal,
-            }))
-            .collect::<Vec<_>>(),
+        "entries": entry_values,
     });
     let object = value.as_object_mut().expect("region object");
     if let Some(max_iterations) = max_iterations {
@@ -139,7 +161,7 @@ fn canonical_workflow() -> String {
         &["other_first", "other_second"],
         vec![task_member("other_first"), task_member("other_second")],
         &[("source_b", "other_first")],
-        None,
+        Some(6),
         Some("publish_b"),
         None,
     );
@@ -229,7 +251,7 @@ async fn disjoint_depth_four_regions_lower_deterministically() {
         Some(depth3.loop_id.as_str())
     );
     assert!(other.parent_loop_id.is_none());
-    assert_eq!(other.max_iterations, 10);
+    assert_eq!(other.max_iterations, 6);
     assert_eq!(
         outer
             .members
@@ -240,10 +262,14 @@ async fn disjoint_depth_four_regions_lower_deterministically() {
     );
     assert_eq!(outer.entries.len(), 1);
     assert_eq!(outer.entries[0].ordinal, 0);
-    assert_eq!(
-        task_by_id(&first, &outer.entries[0].from_task_id).name,
-        "source_a"
-    );
+    assert!(matches!(
+        outer.entries[0]
+            .source
+            .as_ref()
+            .and_then(|source| source.source.as_ref()),
+        Some(wf::loop_entry_source::Source::TaskId(id))
+            if task_by_id(&first, id).name == "source_a"
+    ));
     assert_eq!(
         member_name(&first, outer.entries[0].to.as_ref().expect("entry target")),
         "outer_head"
@@ -280,11 +306,9 @@ async fn disjoint_depth_four_regions_lower_deterministically() {
         )
     }));
     assert!(first.tasks.iter().all(|task| {
-        !task.loop_participant
-            && task
-                .routing_vars
-                .iter()
-                .all(|variable| variable.name != "loop_control")
+        task.routing_vars
+            .iter()
+            .all(|variable| variable.name != "loop_control")
     }));
 }
 
@@ -361,7 +385,6 @@ async fn two_disjoint_loop_definition_registers_through_internal_seam() {
             .find(|task| task.name == task_name)
             .expect("direct Loop Task");
         assert_eq!(task.direct_loop_id.as_deref(), Some(owner.loop_id.as_str()));
-        assert!(!task.loop_participant);
         assert!(task
             .routing_vars
             .iter()
@@ -401,6 +424,7 @@ async fn two_disjoint_loop_definition_registers_through_internal_seam() {
 
 fn nested_chain(depth: usize, max_depth: usize) -> (Value, Vec<String>) {
     let name = format!("level-{depth}");
+    let source = if depth == 1 { "$start" } else { "$parent" };
     if depth == max_depth {
         let task_name = format!("task_{depth}");
         return (
@@ -408,7 +432,7 @@ fn nested_chain(depth: usize, max_depth: usize) -> (Value, Vec<String>) {
                 &name,
                 &[&task_name],
                 vec![task_member(&task_name)],
-                &[],
+                &[(source, task_name.as_str())],
                 Some(1),
                 None,
                 None,
@@ -417,13 +441,17 @@ fn nested_chain(depth: usize, max_depth: usize) -> (Value, Vec<String>) {
         );
     }
     let (child, tasks) = nested_chain(depth + 1, max_depth);
+    let child_name = child["name"]
+        .as_str()
+        .expect("child region name")
+        .to_owned();
     let refs: Vec<_> = tasks.iter().map(String::as_str).collect();
     (
         region(
             &name,
             &refs,
             vec![loop_member(child)],
-            &[],
+            &[(source, child_name.as_str())],
             Some(1),
             None,
             None,
@@ -445,7 +473,11 @@ async fn rejection(json: String, expected: &str) {
 #[tokio::test]
 async fn invalid_region_structures_report_targeted_diagnostics() {
     let (depth_five, _) = nested_chain(1, 5);
-    rejection(workflow(vec![depth_five], &[]), "nesting depth exceeds 4").await;
+    rejection(
+        workflow(vec![depth_five], &[]),
+        "nesting depth exceeds 4: level-1 > level-2 > level-3 > level-4 > level-5",
+    )
+    .await;
 
     let duplicate_name_a = region(
         "duplicate",
@@ -514,7 +546,7 @@ async fn invalid_region_structures_report_targeted_diagnostics() {
         "shared-child",
         &["child_task"],
         vec![task_member("child_task")],
-        &[],
+        &[("$parent", "child_task")],
         Some(1),
         None,
         None,
@@ -555,6 +587,44 @@ async fn invalid_region_structures_report_targeted_diagnostics() {
         rejection(workflow(vec![invalid_limit], &[]), "must be positive").await;
     }
 
+    let mut missing_entries = region(
+        "missing-entries",
+        &["member"],
+        vec![task_member("member")],
+        &[],
+        Some(1),
+        None,
+        None,
+    );
+    missing_entries
+        .as_object_mut()
+        .expect("region")
+        .remove("entries");
+    rejection(
+        workflow(vec![missing_entries], &[]),
+        "requires at least one typed entry",
+    )
+    .await;
+
+    let mut missing_limit = region(
+        "missing-limit",
+        &["member"],
+        vec![task_member("member")],
+        &[],
+        Some(1),
+        None,
+        None,
+    );
+    missing_limit
+        .as_object_mut()
+        .expect("region")
+        .remove("max_iterations");
+    rejection(
+        workflow(vec![missing_limit], &[]),
+        "requires explicit maxIterations",
+    )
+    .await;
+
     let invalid_entry_target = region(
         "invalid-entry-target",
         &["inside"],
@@ -589,7 +659,7 @@ async fn invalid_region_structures_report_targeted_diagnostics() {
         "self-child",
         &["child_task"],
         vec![task_member("child_task")],
-        &[],
+        &[("$parent", "child_task")],
         Some(1),
         Some("self-child"),
         None,
@@ -613,7 +683,7 @@ async fn invalid_region_structures_report_targeted_diagnostics() {
         "scoped-child",
         &["scoped_task"],
         vec![task_member("scoped_task")],
-        &[],
+        &[("$parent", "scoped_task")],
         Some(1),
         Some("external_destination"),
         None,

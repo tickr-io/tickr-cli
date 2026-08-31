@@ -162,7 +162,9 @@ fn canonical_definition() -> wf::WorkflowDefinition {
                     },
                 ],
                 entries: vec![wf::LoopEntryDefinition {
-                    from_task_id: prepare.to_string(),
+                    source: Some(wf::LoopEntrySource {
+                        source: Some(wf::loop_entry_source::Source::TaskId(prepare.to_string())),
+                    }),
                     to: Some(wf::LoopMember {
                         member: Some(wf::loop_member::Member::TaskId(outer_task.to_string())),
                     }),
@@ -181,7 +183,9 @@ fn canonical_definition() -> wf::WorkflowDefinition {
                     member: Some(wf::loop_member::Member::TaskId(other_task.to_string())),
                 }],
                 entries: vec![wf::LoopEntryDefinition {
-                    from_task_id: prepare.to_string(),
+                    source: Some(wf::LoopEntrySource {
+                        source: Some(wf::loop_entry_source::Source::TaskId(prepare.to_string())),
+                    }),
                     to: Some(wf::LoopMember {
                         member: Some(wf::loop_member::Member::TaskId(other_task.to_string())),
                     }),
@@ -200,6 +204,15 @@ fn canonical_definition() -> wf::WorkflowDefinition {
                 members: vec![wf::LoopMember {
                     member: Some(wf::loop_member::Member::TaskId(child_task.to_string())),
                 }],
+                entries: vec![wf::LoopEntryDefinition {
+                    source: Some(wf::LoopEntrySource {
+                        source: Some(wf::loop_entry_source::Source::ParentSelection(true)),
+                    }),
+                    to: Some(wf::LoopMember {
+                        member: Some(wf::loop_member::Member::TaskId(child_task.to_string())),
+                    }),
+                    ordinal: 0,
+                }],
                 max_iterations: 2,
                 ..Default::default()
             },
@@ -215,6 +228,8 @@ fn loop_dispatch_round_trip() -> (bool, bool) {
         loop_id,
         activation_id,
         iteration: NonZeroU32::new(3).expect("positive fixture iteration"),
+        turn_id: stable_id("dispatch-turn"),
+        execution_id: stable_id("dispatch-execution"),
     };
     let task = DispatchedTask {
         task_instance_id: stable_id("dispatch-task-instance"),

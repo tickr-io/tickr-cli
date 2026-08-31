@@ -449,7 +449,6 @@ mod tests {
             timeout_secs: None,
             emits: Vec::new(),
             routing_vars: Vec::new(),
-            loop_participant: false,
             direct_loop_id: None,
         }
     }
@@ -753,21 +752,19 @@ mod tests {
         }
     }
 
-    /// A loop-task proto spec carrying `nix_args` + `loop_participant`.
+    /// A task proto spec carrying non-default `nix_args`.
     fn loop_task_def(id: Uuid) -> wf::TaskDefinition {
         wf::TaskDefinition {
             nix_args: vec!["--flag".to_string(), "--iter".to_string()],
-            loop_participant: true,
             ..task_def(id, "poll")
         }
     }
 
     /// The construct corpus a replay seed must survive, built directly as a
-    /// runnable projection: a loop task carrying `nix_args` + `loop_participant`,
-    /// a routing (`PredicateHolds`) loop back-edge, a capture-bearing signal
-    /// gate, and a timer gate. The seed is minted from the corpus and asserted
-    /// to preserve every construct — the gate declarations in the seeded graph
-    /// and the loop task's run-fidelity fields in the seeded task specs.
+    /// runnable projection: a task carrying non-default `nix_args`, a routing
+    /// (`PredicateHolds`) back-edge, a capture-bearing signal gate, and a timer
+    /// gate. The seed is minted from the corpus and asserted to preserve every
+    /// construct.
     #[test]
     fn seed_preserves_the_construct_corpus() {
         let (poll, notify, wait, start, end) = (
@@ -844,7 +841,6 @@ mod tests {
             .iter()
             .find(|t| t.id == poll.to_string())
             .expect("seeded poll task present");
-        assert!(seeded_poll.loop_participant);
         assert_eq!(seeded_poll.nix_args, ["--flag", "--iter"]);
     }
 
@@ -964,9 +960,8 @@ mod tests {
             "the replayed task's nix_args flow into the seeded task definition"
         );
 
-        // (3) The replayed loop task retains the participant marker consumed
-        // by the loop scheduler.
-        assert!(rehydrated_poll.loop_participant);
+        // (3) No separate scheduler-participant marker is required; Loop
+        // membership is represented only by the typed Loop region projection.
     }
     #[test]
     fn loop_archive_replay_preserves_source_history_without_resuming_activation_state() {

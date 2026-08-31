@@ -1516,12 +1516,14 @@ impl std::error::Error for RedisTaskCancellationError {}
 fn request_task_key(request: CancelRequest) -> String {
     match request.loop_execution_context {
         Some(context) => format!(
-            "{}:{}:{}:{}:{}",
+            "{}:{}:{}:{}:{}:{}:{}",
             request.workflow_instance_id,
             request.task_instance_id,
             context.loop_id,
             context.activation_id,
-            context.iteration
+            context.iteration,
+            context.turn_id,
+            context.execution_id
         ),
         None => format!(
             "{}:{}",
@@ -1534,9 +1536,21 @@ fn parse_task_key(task_key: &str) -> Result<CancelRequest, RedisTaskCancellation
     let mut parts = task_key.split(':');
     let workflow = parts.next().ok_or(RedisTaskCancellationError::Accounting)?;
     let task = parts.next().ok_or(RedisTaskCancellationError::Accounting)?;
-    let loop_execution_context = match (parts.next(), parts.next(), parts.next()) {
-        (None, None, None) => None,
-        (Some(loop_id), Some(activation_id), Some(iteration)) => {
+    let loop_execution_context = match (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) {
+        (None, None, None, None, None) => None,
+        (
+            Some(loop_id),
+            Some(activation_id),
+            Some(iteration),
+            Some(turn_id),
+            Some(execution_id),
+        ) => {
             let iteration = iteration
                 .parse()
                 .ok()
@@ -1550,6 +1564,12 @@ fn parse_task_key(task_key: &str) -> Result<CancelRequest, RedisTaskCancellation
                     .parse()
                     .map_err(|_| RedisTaskCancellationError::Accounting)?,
                 iteration,
+                turn_id: turn_id
+                    .parse()
+                    .map_err(|_| RedisTaskCancellationError::Accounting)?,
+                execution_id: execution_id
+                    .parse()
+                    .map_err(|_| RedisTaskCancellationError::Accounting)?,
             })
         }
         _ => return Err(RedisTaskCancellationError::Accounting),
@@ -1705,6 +1725,8 @@ mod tests {
                 loop_id: uuid::Uuid::new_v4(),
                 activation_id: uuid::Uuid::new_v4(),
                 iteration: NonZeroU32::new(6).unwrap(),
+                turn_id: uuid::Uuid::new_v4(),
+                execution_id: uuid::Uuid::new_v4(),
             }),
         };
         assert_eq!(parse_task_key(&request_task_key(request)).unwrap(), request);

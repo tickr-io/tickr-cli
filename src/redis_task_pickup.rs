@@ -69,12 +69,14 @@ fn task_execution_key(
 ) -> String {
     match context {
         Some(context) => format!(
-            "{}:{}:{}:{}:{}",
+            "{}:{}:{}:{}:{}:{}:{}",
             workflow_instance_id,
             task_instance_id,
             context.loop_id,
             context.activation_id,
-            context.iteration
+            context.iteration,
+            context.turn_id,
+            context.execution_id
         ),
         None => format!("{workflow_instance_id}:{task_instance_id}"),
     }
@@ -2804,6 +2806,8 @@ mod tests {
             loop_id,
             activation_id,
             iteration: std::num::NonZeroU32::new(1).unwrap(),
+            turn_id: uuid::Uuid::new_v4(),
+            execution_id: uuid::Uuid::new_v4(),
         };
         let replacement = LoopExecutionContext {
             iteration: std::num::NonZeroU32::new(2).unwrap(),

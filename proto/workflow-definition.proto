@@ -82,10 +82,9 @@ message TaskDefinition {
   repeated TaskSignalEmit emits = 13;
   // Author-declared `mkRoutingVar` entries this task produces.
   repeated RoutingVarDecl routing_vars = 14;
-  // True when this task is a source of a `kind = loop` edge.
-  bool loop_participant = 15;
-  // Direct owning Loop region. Absent for tasks outside explicit regions and
-  // for legacy SCC-derived Loop definitions.
+  // Field 15 was the retired SCC-derived Loop membership flag.
+  reserved 15;
+  // Direct owning Loop region. Absent for tasks outside explicit regions.
   optional string direct_loop_id = 16;
 }
 
@@ -102,9 +101,8 @@ message LoopRegionDefinition {
   // parent progression (nested region) or no ordinary continuation (root).
   LoopMember exit_to = 7;
   LoopMember exhausted_to = 8;
-  // Compatibility-only identity for an authored legacy `producer`.
-  // It grants no canonical control authority.
-  optional string legacy_control_task_id = 9;
+  // Field 9 carried the retired producer/control-task compatibility identity.
+  reserved 9;
 }
 
 // A direct member is either a Task or an immediate child Loop region.
@@ -118,9 +116,19 @@ message LoopMember {
 // An authored boundary entry. Repeated-field order and ordinal both preserve
 // source order; `to` must name a direct member of the owning region.
 message LoopEntryDefinition {
-  string from_task_id = 1;
+  // Field 1 carried the retired implicit Task-only/default entry source.
+  reserved 1;
   LoopMember to = 2;
   uint32 ordinal = 3;
+  LoopEntrySource source = 4;
+}
+
+message LoopEntrySource {
+  oneof source {
+    bool workflow_start = 1;
+    string task_id = 2;
+    bool parent_selection = 3;
+  }
 }
 
 // The kind of a task. RegularTask is the default (executor-dispatched), so it

@@ -737,6 +737,8 @@ mod tests {
             loop_id: loop_id.to_string(),
             activation_id: activation_id.to_string(),
             iteration: 2,
+            turn_id: Uuid::new_v4().to_string(),
+            execution_id: Uuid::new_v4().to_string(),
         })
         .unwrap();
 

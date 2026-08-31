@@ -207,7 +207,6 @@ fn patch_task(name: &str) -> wf::TaskDefinition {
         timeout_secs: None,
         emits: vec![],
         routing_vars: vec![],
-        loop_participant: false,
         direct_loop_id: None,
     }
 }

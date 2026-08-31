@@ -1068,9 +1068,21 @@ fn cancellation_request(fence: &TaskCancellationFence) -> WriterResult<CancelReq
     if stored_workflow != fence.workflow_instance_id || stored_task != fence.task_instance_id {
         return Err("stored cancellation acknowledgement identity conflicts with task".to_owned());
     }
-    let loop_execution_context = match (parts.next(), parts.next(), parts.next()) {
-        (None, None, None) => None,
-        (Some(loop_id), Some(activation_id), Some(iteration)) => {
+    let loop_execution_context = match (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) {
+        (None, None, None, None, None) => None,
+        (
+            Some(loop_id),
+            Some(activation_id),
+            Some(iteration),
+            Some(turn_id),
+            Some(execution_id),
+        ) => {
             let iteration = iteration
                 .parse()
                 .ok()
@@ -1084,6 +1096,12 @@ fn cancellation_request(fence: &TaskCancellationFence) -> WriterResult<CancelReq
                     format!("stored cancellation activation identity is invalid: {error}")
                 })?,
                 iteration,
+                turn_id: turn_id.parse().map_err(|error| {
+                    format!("stored cancellation turn identity is invalid: {error}")
+                })?,
+                execution_id: execution_id.parse().map_err(|error| {
+                    format!("stored cancellation execution identity is invalid: {error}")
+                })?,
             })
         }
         _ => {
@@ -2244,6 +2262,8 @@ mod tests {
             loop_id,
             activation_id,
             iteration: NonZeroU32::new(1).unwrap(),
+            turn_id: new_pickup_identity(),
+            execution_id: new_pickup_identity(),
         });
         stale.active_loop_targets = vec![tickr_executor::wire::ActiveLoopTarget {
             name: "review".to_owned(),
@@ -2255,6 +2275,8 @@ mod tests {
             loop_id,
             activation_id,
             iteration: NonZeroU32::new(2).unwrap(),
+            turn_id: new_pickup_identity(),
+            execution_id: new_pickup_identity(),
         });
 
         let (stale_dispatch_key, stale_inserted) = runtime

@@ -128,7 +128,6 @@ fn build_loop_workflow(name: &str, version: i64) -> (wf::WorkflowDefinition, Uui
             name: "loop_control".to_string(),
             var_type: Some("string".to_string()),
         }],
-        loop_participant: true,
         direct_loop_id: None,
     };
 
@@ -148,7 +147,6 @@ fn build_loop_workflow(name: &str, version: i64) -> (wf::WorkflowDefinition, Uui
         timeout_secs: None,
         emits: Vec::new(),
         routing_vars: Vec::new(),
-        loop_participant: false,
         direct_loop_id: None,
     };
 
@@ -844,7 +842,6 @@ async fn patched_in_task_resolves_from_unified_store_and_gate_evaluates() {
             timeout_secs: None,
             emits: Vec::new(),
             routing_vars: Vec::new(),
-            loop_participant: false,
             direct_loop_id: None,
         }],
         task_graph: Some(wf::TaskGraph {
@@ -1093,7 +1090,6 @@ async fn self_patch_output_is_detected_stamped_and_forked_on_the_drain() {
             timeout_secs: None,
             emits: Vec::new(),
             routing_vars: Vec::new(),
-            loop_participant: false,
             direct_loop_id: None,
         }],
         task_graph: Some(wf::TaskGraph {

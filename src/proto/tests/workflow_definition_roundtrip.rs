@@ -231,7 +231,6 @@ fn task_definition_round_trips_with_every_field_populated() {
             name: "digest".to_string(),
             var_type: Some("string".to_string()),
         }],
-        loop_participant: true,
         direct_loop_id: None,
     };
     assert_eq!(original, round_trip(&original));
@@ -345,7 +344,6 @@ fn full_workflow_definition_round_trips_including_loop_gate_capture_routing() {
             name: "status".to_string(),
             var_type: Some("string".to_string()),
         }],
-        loop_participant: true,
         direct_loop_id: None,
     };
 
@@ -496,11 +494,18 @@ fn canonical_loop_regions_round_trip_and_decode_absent_fields() {
         members: vec![wf::LoopMember {
             member: Some(wf::loop_member::Member::TaskId(task_id.clone())),
         }],
-        entries: Vec::new(),
+        entries: vec![wf::LoopEntryDefinition {
+            to: Some(wf::LoopMember {
+                member: Some(wf::loop_member::Member::TaskId(task_id.clone())),
+            }),
+            ordinal: 0,
+            source: Some(wf::LoopEntrySource {
+                source: Some(wf::loop_entry_source::Source::ParentSelection(true)),
+            }),
+        }],
         max_iterations: 5,
         exit_to: None,
         exhausted_to: None,
-        legacy_control_task_id: None,
     };
     let root = wf::LoopRegionDefinition {
         loop_id: loop_id.clone(),
@@ -515,18 +520,19 @@ fn canonical_loop_regions_round_trip_and_decode_absent_fields() {
             },
         ],
         entries: vec![wf::LoopEntryDefinition {
-            from_task_id: uuid(),
             to: Some(wf::LoopMember {
                 member: Some(wf::loop_member::Member::TaskId(task_id)),
             }),
             ordinal: 0,
+            source: Some(wf::LoopEntrySource {
+                source: Some(wf::loop_entry_source::Source::WorkflowStart(true)),
+            }),
         }],
         max_iterations: 10,
         exit_to: Some(wf::LoopMember {
             member: Some(wf::loop_member::Member::TaskId(uuid())),
         }),
         exhausted_to: None,
-        legacy_control_task_id: None,
     };
     let definition = wf::WorkflowDefinition {
         id: workflow_id,

@@ -7,6 +7,8 @@ fn execution_context() -> tc::LoopExecutionContext {
         loop_id: Uuid::new_v4().to_string(),
         activation_id: Uuid::new_v4().to_string(),
         iteration: 7,
+        turn_id: Uuid::new_v4().to_string(),
+        execution_id: Uuid::new_v4().to_string(),
     }
 }
 

@@ -5363,6 +5363,8 @@ mod lite_relay_tests {
             loop_id: Uuid::new_v4().to_string(),
             activation_id: Uuid::new_v4().to_string(),
             iteration: 1,
+            turn_id: Uuid::new_v4().to_string(),
+            execution_id: Uuid::new_v4().to_string(),
         };
 
         let absent = validate_loop_dispatch_capability(Some(&context), None)
@@ -5898,6 +5900,8 @@ mod lite_relay_tests {
             loop_id: Uuid::new_v4().to_string(),
             activation_id: Uuid::new_v4().to_string(),
             iteration: 1,
+            turn_id: Uuid::new_v4().to_string(),
+            execution_id: Uuid::new_v4().to_string(),
         };
         let acknowledgement = tc::CancelTaskAck {
             task_instance_id: Uuid::new_v4().to_string(),

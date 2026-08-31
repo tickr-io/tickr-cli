@@ -249,6 +249,43 @@ fn region_leaf_tasks(
     Ok(tasks)
 }
 
+fn entry_boundary_sources(
+    entry: &wf::LoopEntryDefinition,
+    region: &wf::LoopRegionDefinition,
+    regions: &HashMap<&str, &wf::LoopRegionDefinition>,
+    workflow_start_id: &str,
+) -> Result<Vec<String>, String> {
+    match entry
+        .source
+        .as_ref()
+        .and_then(|source| source.source.as_ref())
+    {
+        Some(wf::loop_entry_source::Source::WorkflowStart(true)) => {
+            Ok(vec![workflow_start_id.to_owned()])
+        }
+        Some(wf::loop_entry_source::Source::TaskId(task_id)) => Ok(vec![task_id.clone()]),
+        Some(wf::loop_entry_source::Source::ParentSelection(true)) => {
+            let parent_id = region.parent_loop_id.as_deref().ok_or_else(|| {
+                format!(
+                    "root Loop `{}` cannot use a ParentSelection entry",
+                    region.name
+                )
+            })?;
+            let parent = regions.get(parent_id).ok_or_else(|| {
+                format!(
+                    "Loop `{}` references unknown parent `{parent_id}`",
+                    region.name
+                )
+            })?;
+            region_leaf_tasks(parent, regions)
+        }
+        _ => Err(format!(
+            "Loop `{}` entry {} has an invalid typed source",
+            region.name, entry.ordinal
+        )),
+    }
+}
+
 /// Require one exact, typed HyperEdge for every canonical Loop boundary and no
 /// orphan boundary metadata. This is safe to call both immediately after
 /// parser lowering and at registration admission.
@@ -285,7 +322,7 @@ pub fn validate_loop_boundary_authority(definition: &wf::WorkflowDefinition) -> 
                     Some(entry.ordinal),
                 )?,
                 (
-                    vec![entry.from_task_id.clone()],
+                    entry_boundary_sources(entry, region, &regions, &graph.start)?,
                     member_leaf_tasks(target, &regions)?,
                     boundary,
                 ),
@@ -915,7 +952,6 @@ mod tests {
             timeout_secs: None,
             emits: Vec::new(),
             routing_vars: Vec::new(),
-            loop_participant: false,
             direct_loop_id: None,
         }
     }
@@ -1316,7 +1352,6 @@ mod tests {
                 },
             )),
         }];
-        poll_task.loop_participant = true;
 
         let mut notify_task = task_def(notify, "notify");
         notify_task.task_type = wf::TaskType::Shadow as i32;

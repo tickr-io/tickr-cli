@@ -11,14 +11,14 @@ let finish = t "finish" in
 let left = tickr.mkLoop {
   name = "left-review",
   tasks = [ left_first, left_second ],
-  entries = [ { from = prepare, to = left_first } ],
+  entries = [ { source = { kind = "task", task = prepare }, to = left_first } ],
   maxIterations = 3,
   exitTo = left_complete,
 } in
 let right = tickr.mkLoop {
   name = "right-review",
   tasks = [ right_first, right_second ],
-  entries = [ { from = prepare, to = right_first } ],
+  entries = [ { source = { kind = "task", task = prepare }, to = right_first } ],
   maxIterations = 3,
   exitTo = right_complete,
 } in

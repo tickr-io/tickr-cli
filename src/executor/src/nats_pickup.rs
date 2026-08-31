@@ -1008,12 +1008,14 @@ const CANCELLATION_SCAN_LIMIT: usize = 256;
 pub fn cancellation_acknowledgement_identity(request: CancelRequest) -> String {
     match request.loop_execution_context {
         Some(context) => format!(
-            "cancel-task-ack-v1:{}:{}:{}:{}:{}",
+            "cancel-task-ack-v1:{}:{}:{}:{}:{}:{}:{}",
             request.workflow_instance_id,
             request.task_instance_id,
             context.loop_id,
             context.activation_id,
-            context.iteration
+            context.iteration,
+            context.turn_id,
+            context.execution_id
         ),
         None => format!(
             "cancel-task-ack-v1:{}:{}",
@@ -1251,15 +1253,29 @@ impl NatsCancellationFence {
         let task = parts
             .next()
             .ok_or_else(|| "invalid cancellation acknowledgement identity".to_owned())?;
-        let loop_execution_context = match (parts.next(), parts.next(), parts.next()) {
-            (None, None, None) => None,
-            (Some(loop_id), Some(activation_id), Some(iteration)) => {
+        let loop_execution_context = match (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) {
+            (None, None, None, None, None) => None,
+            (
+                Some(loop_id),
+                Some(activation_id),
+                Some(iteration),
+                Some(turn_id),
+                Some(execution_id),
+            ) => {
                 let context = tickr_proto::task::LoopExecutionContext {
                     loop_id: loop_id.to_owned(),
                     activation_id: activation_id.to_owned(),
                     iteration: iteration
                         .parse()
                         .map_err(|error| format!("decode cancellation Loop iteration: {error}"))?,
+                    turn_id: turn_id.to_owned(),
+                    execution_id: execution_id.to_owned(),
                 };
                 Some(
                     execution_context_from_proto(context, "cancellation acknowledgement identity")
@@ -1562,6 +1578,8 @@ mod tests {
         let task_instance_id = Uuid::new_v4();
         let loop_id = Uuid::new_v4();
         let activation_id = Uuid::new_v4();
+        let turn_id = Uuid::new_v4();
+        let execution_id = Uuid::new_v4();
         let request = |iteration| CancelRequest {
             workflow_instance_id,
             task_instance_id,
@@ -1569,6 +1587,8 @@ mod tests {
                 loop_id,
                 activation_id,
                 iteration: NonZeroU32::new(iteration).unwrap(),
+                turn_id,
+                execution_id,
             }),
         };
 
