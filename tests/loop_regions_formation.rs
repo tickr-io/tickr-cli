@@ -130,6 +130,13 @@ fn canonical_definition() -> wf::WorkflowDefinition {
                     vec![outer_done],
                 ),
                 boundary(
+                    child_loop,
+                    wf::LoopBoundaryKind::Entry,
+                    Some(0),
+                    vec![outer_task, child_task],
+                    vec![child_task],
+                ),
+                boundary(
                     other_loop,
                     wf::LoopBoundaryKind::Entry,
                     Some(0),
